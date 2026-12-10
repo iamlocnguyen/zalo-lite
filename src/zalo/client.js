@@ -992,13 +992,16 @@ export class ZaloClientManager extends EventEmitter {
       } catch {
         rawParsed = {};
       }
+      // Always quote as webchat text with a non-undefined propertyExt so Zalo's group /quote
+      // endpoint never fails on synced messages (numeric msgType) or missing propertyExt.
+      const safeQuoteText = target.text || target.fileName || target.url || "[Tin nhắn]";
       zcaQuote = {
-        content: target.text || target.fileName || "",
-        msgType: target.msgType || "webchat",
-        propertyExt: rawParsed.propertyExt,
+        content: safeQuoteText,
+        msgType: "webchat",
+        propertyExt: rawParsed.propertyExt && typeof rawParsed.propertyExt === "object" ? rawParsed.propertyExt : {},
         uidFrom: target.senderId || this.account.userId,
-        msgId: target.msgId,
-        cliMsgId: target.cliMsgId || target.msgId,
+        msgId: String(target.msgId),
+        cliMsgId: String(target.cliMsgId || target.msgId),
         ts: String(target.ts),
         ttl: Number(target.ttl) || 0,
       };
@@ -1006,7 +1009,7 @@ export class ZaloClientManager extends EventEmitter {
         msgId: target.msgId,
         senderId: target.senderId,
         senderName: target.senderName || (target.isSelf ? this.account.name : target.senderId),
-        text: target.text || target.fileName || "[Tin nhắn]",
+        text: safeQuoteText,
       };
     }
 
@@ -1019,7 +1022,14 @@ export class ZaloClientManager extends EventEmitter {
         }
       : cleanText;
 
-    const result = await this._enqueueSend(() => api.sendMessage(payload, cleanThreadId, numType));
+    let result;
+    try {
+      result = await this._enqueueSend(() => api.sendMessage(payload, cleanThreadId, numType));
+    } catch (cause) {
+      const err = new Error(cause?.message || "Zalo từ chối gửi tin nhắn.");
+      err.statusCode = 502;
+      throw err;
+    }
     const msgId = String(result?.message?.msgId || `local_${Date.now()}`);
 
     const msgObj = {
@@ -1135,9 +1145,15 @@ export class ZaloClientManager extends EventEmitter {
     }
 
     const api = this.api;
-    await this._enqueueSend(() =>
-      api.undo({ msgId: target.msgId, cliMsgId: target.cliMsgId || target.msgId }, cleanThreadId, numType),
-    );
+    try {
+      await this._enqueueSend(() =>
+        api.undo({ msgId: target.msgId, cliMsgId: target.cliMsgId || target.msgId }, cleanThreadId, numType),
+      );
+    } catch (cause) {
+      const err = new Error(cause?.message || "Zalo từ chối thu hồi tin nhắn này.");
+      err.statusCode = 502;
+      throw err;
+    }
     this.store.markMessageDeleted(this.account.userId, target.msgId);
     this.emit("undo", { globalMsgId: target.msgId });
     return { ok: true };

@@ -150,6 +150,13 @@ export class ChatStore {
           deleted, quote_json, msg_type, ttl, raw_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
       `),
+      refreshMessageMeta: this.db.prepare(`
+        UPDATE messages
+        SET cli_msg_id = CASE WHEN ? != '' THEN ? ELSE cli_msg_id END,
+            msg_type = CASE WHEN ? != '' THEN ? ELSE msg_type END,
+            raw_json = ?
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ? AND msg_id = ?
+      `),
       getMessageById: this.db.prepare(`
         SELECT thread_type, thread_id, msg_id, cli_msg_id, sender_id, sender_name,
                ts, is_self, kind, text, url, thumb, file_name, deleted, quote_json, msg_type, ttl, raw_json
@@ -346,6 +353,20 @@ export class ChatStore {
     );
 
     const inserted = res.changes > 0;
+    if (!inserted && options.live && msg.cliMsgId) {
+      // Refresh real server cliMsgId/msgType/propertyExt when selfListen echoes back our own sent message
+      this._stmts.refreshMessageMeta.run(
+        String(msg.cliMsgId),
+        String(msg.cliMsgId),
+        String(msg.msgType || ""),
+        String(msg.msgType || ""),
+        JSON.stringify(msg),
+        uid,
+        threadType,
+        threadId,
+        msgId,
+      );
+    }
     if (inserted) {
       const now = Date.now();
       const fallbackName = String(msg.fallbackTitle || msg.senderName || threadId);

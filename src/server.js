@@ -219,8 +219,8 @@ export async function startServer(options = {}) {
         await handleApiRequest(req, res, parsedUrl, { config, store, zalo });
       } catch (err) {
         const code = Number(err?.statusCode) || 500;
-        // Avoid leaking internal stack traces on 500 errors
-        const message = code >= 500 ? "Lỗi hệ thống nội bộ." : String(err?.message || "Yêu cầu không hợp lệ.");
+        // Avoid leaking internal stack traces on unexpected 500 errors; surface 4xx/502 API messages
+        const message = code === 500 ? "Lỗi hệ thống nội bộ." : String(err?.message || "Yêu cầu không hợp lệ.");
         sendJson(res, code, { error: message });
       }
       return;
