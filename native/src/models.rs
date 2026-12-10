@@ -45,6 +45,10 @@ pub struct Conversation {
     pub last_message_ts: i64,
     #[serde(default)]
     pub unread_count: i32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// Quoted message snippet attached to a reply.
@@ -159,6 +163,20 @@ pub struct FoundUser {
     pub phone: String,
 }
 
+/// Sticker metadata returned by `GET /api/stickers/search`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerItem {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub cate_id: i64,
+    #[serde(default)]
+    pub r#type: i64,
+    #[serde(default)]
+    pub url: String,
+}
+
 /// Asynchronous events pushed from background HTTP/WS threads into the egui main loop.
 #[derive(Debug)]
 pub enum UiEvent {
@@ -177,6 +195,9 @@ pub enum UiEvent {
     Undo {
         global_msg_id: String,
     },
+    DeletedLocal {
+        msg_id: String,
+    },
     Reaction {
         msg_id: String,
         reactions: Vec<ReactionCount>,
@@ -190,6 +211,12 @@ pub enum UiEvent {
         members: Vec<GroupMember>,
     },
     SearchResults(Vec<SearchResult>),
+    Stickers(Vec<StickerItem>),
+    ImageLoaded {
+        url: String,
+        size: [usize; 2],
+        rgba: Vec<u8>,
+    },
     PhoneFound(FoundUser),
     ContactsSynced,
     Toast(String),

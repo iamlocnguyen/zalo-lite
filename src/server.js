@@ -13,9 +13,18 @@ import { WebSocketServer } from "ws";
 import { loadConfig } from "./config.js";
 import { ChatStore } from "./db/store.js";
 import { ZaloClientManager } from "./zalo/client.js";
+import * as features from "./zalo/features.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, "..", "public");
+
+const MAX_PROXY_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_MEDIA_HOST_PATTERNS = [
+  /\.zdn\.vn$/i,
+  /\.zadn\.vn$/i,
+  /\.zaloapp\.com$/i,
+  /\.zalo\.me$/i,
+];
 
 const STATIC_ROUTES = new Map([
   ["/", { file: "index.html", contentType: "text/html; charset=utf-8" }],
@@ -500,6 +509,128 @@ async function handleApiRequest(req, res, parsedUrl, { config, store, zalo }) {
     const body = await readJson(req);
     const user = await zalo.findUserByPhone(body.phone);
     sendJson(res, 200, { user });
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/stickers/search") {
+    const q = searchParams.get("q") || "";
+    const stickers = await features.searchStickers(zalo, q);
+    sendJson(res, 200, { stickers });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/stickers/send") {
+    const body = await readJson(req);
+    const result = await features.sendSticker(zalo, body.threadId, body.threadType, body.sticker);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/messages/typing") {
+    const body = await readJson(req);
+    const result = await features.sendTypingThrottled(zalo, body.threadId, body.threadType);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/messages/delete") {
+    const body = await readJson(req);
+    const result = await features.deleteMessageForMe(zalo, body.threadId, body.threadType, body.msgId);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/conversations/pin") {
+    const body = await readJson(req);
+    const result = await features.togglePinConversation(zalo, body.threadId, body.threadType, body.pinned);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/conversations/mute") {
+    const body = await readJson(req);
+    const result = await features.toggleMuteConversation(zalo, body.threadId, body.threadType, body.muted);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/conversations/unread") {
+    const body = await readJson(req);
+    const result = await features.markUnreadConversation(zalo, body.threadId, body.threadType);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/friends/request") {
+    const body = await readJson(req);
+    const result = await features.sendFriendRequest(zalo, body.userId, body.message);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/polls/create") {
+    const body = await readJson(req);
+    const result = await features.createGroupPoll(zalo, body.groupId, body.question, body.options);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/messages/card") {
+    const body = await readJson(req);
+    const result = await features.sendContactCard(zalo, body.threadId, body.threadType, body.targetUserId);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/messages/link") {
+    const body = await readJson(req);
+    const result = await features.sendRichLink(zalo, body.threadId, body.threadType, body.link, body.msg);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  // Hardened image proxy for Rust Native inline images (strict Zalo CDN allowlist, anti-SSRF)
+  if (req.method === "GET" && pathname === "/api/media/proxy") {
+    const rawUrl = (searchParams.get("url") || "").trim();
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      sendJson(res, 400, { error: "URL ảnh không hợp lệ." });
+      return;
+    }
+    const allowed =
+      parsed.protocol === "https:" &&
+      ALLOWED_MEDIA_HOST_PATTERNS.some((re) => re.test(parsed.hostname));
+    if (!allowed) {
+      sendJson(res, 403, { error: "Domain ảnh không được phép." });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const upstream = await fetch(parsed.toString(), { signal: controller.signal, redirect: "follow" });
+      if (!upstream.ok) {
+        sendJson(res, 502, { error: "Không tải được ảnh từ máy chủ Zalo." });
+        return;
+      }
+      const contentType = upstream.headers.get("content-type") || "image/jpeg";
+      const arrBuf = await upstream.arrayBuffer();
+      if (arrBuf.byteLength === 0 || arrBuf.byteLength > MAX_PROXY_IMAGE_BYTES) {
+        sendJson(res, 413, { error: "Ảnh rỗng hoặc vượt quá 5 MB." });
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": contentType,
+        "Cache-Control": "private, max-age=3600",
+      });
+      res.end(Buffer.from(arrBuf));
+    } catch {
+      sendJson(res, 502, { error: "Tải ảnh quá thời gian chờ." });
+    } finally {
+      clearTimeout(timer);
+    }
     return;
   }
 

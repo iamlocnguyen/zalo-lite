@@ -13,7 +13,7 @@ use tungstenite::http::Request;
 
 use crate::models::{
     BackendState, ChatMessage, Conversation, FoundUser, GroupMember, MentionSpan, ReactionCount,
-    SearchResult, UiEvent,
+    SearchResult, StickerItem, UiEvent,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -49,10 +49,10 @@ pub struct BackendProcess {
 }
 
 impl BackendProcess {
-    /// Spawns `node --max-old-space-size=160 src/server.js --stdin-watch` hidden and reads its bootstrap URL.
+    /// Spawns `node --max-old-space-size=80 src/server.js --stdin-watch` hidden and reads its bootstrap URL.
     pub fn spawn(project_root: &Path) -> Result<Self, String> {
         let mut child = Command::new("node")
-            .args(["--max-old-space-size=160", "src/server.js", "--stdin-watch"])
+            .args(["--max-old-space-size=80", "src/server.js", "--stdin-watch"])
             .current_dir(project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -100,6 +100,11 @@ impl BackendProcess {
             origin: origin.to_string(),
             token: token.to_string(),
         })
+    }
+
+    /// Returns the OS PID of the managed `node.exe` child process (for memory trimming).
+    pub fn child_pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Creates a lightweight clonable HTTP/WS client handle bound to this backend instance.
@@ -365,6 +370,149 @@ impl ApiClient {
     pub fn find_user_by_phone(&self, phone: &str) -> Result<FoundUser, String> {
         let val = self.post_json("/api/users/find", json!({ "phone": phone }))?;
         serde_json::from_value(val["user"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn forward_message(
+        &self,
+        src_type: i32,
+        src_id: &str,
+        msg_id: &str,
+        dst_type: i32,
+        dst_ids: &[String],
+    ) -> Result<i64, String> {
+        let val = self.post_json(
+            "/api/messages/forward",
+            json!({
+                "sourceThreadType": src_type,
+                "sourceThreadId": src_id,
+                "msgId": msg_id,
+                "targetThreadType": dst_type,
+                "targetThreadIds": dst_ids,
+            }),
+        )?;
+        Ok(val["successCount"].as_i64().unwrap_or(0))
+    }
+
+    pub fn delete_message(&self, thread_type: i32, thread_id: &str, msg_id: &str) -> Result<(), String> {
+        self.post_json(
+            "/api/messages/delete",
+            json!({ "threadType": thread_type, "threadId": thread_id, "msgId": msg_id }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn toggle_pin(&self, thread_type: i32, thread_id: &str, pinned: bool) -> Result<bool, String> {
+        let val = self.post_json(
+            "/api/conversations/pin",
+            json!({ "threadType": thread_type, "threadId": thread_id, "pinned": pinned }),
+        )?;
+        Ok(val["pinned"].as_bool().unwrap_or(pinned))
+    }
+
+    pub fn toggle_mute(&self, thread_type: i32, thread_id: &str, muted: bool) -> Result<bool, String> {
+        let val = self.post_json(
+            "/api/conversations/mute",
+            json!({ "threadType": thread_type, "threadId": thread_id, "muted": muted }),
+        )?;
+        Ok(val["muted"].as_bool().unwrap_or(muted))
+    }
+
+    pub fn mark_unread(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        self.post_json(
+            "/api/conversations/unread",
+            json!({ "threadType": thread_type, "threadId": thread_id }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn send_typing(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        self.post_json(
+            "/api/messages/typing",
+            json!({ "threadType": thread_type, "threadId": thread_id }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn search_stickers(&self, keyword: &str) -> Result<Vec<StickerItem>, String> {
+        let val = self.get_json(&format!("/api/stickers/search?q={}", url_encode(keyword)))?;
+        serde_json::from_value(val["stickers"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn send_sticker(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        sticker: &StickerItem,
+    ) -> Result<(), String> {
+        self.post_json(
+            "/api/stickers/send",
+            json!({ "threadType": thread_type, "threadId": thread_id, "sticker": sticker }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn send_friend_request(&self, user_id: &str, message: &str) -> Result<(), String> {
+        self.post_json(
+            "/api/friends/request",
+            json!({ "userId": user_id, "message": message }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn create_poll(
+        &self,
+        group_id: &str,
+        question: &str,
+        options: &[String],
+    ) -> Result<(), String> {
+        self.post_json(
+            "/api/polls/create",
+            json!({ "groupId": group_id, "question": question, "options": options }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn send_card(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        target_user_id: &str,
+    ) -> Result<(), String> {
+        self.post_json(
+            "/api/messages/card",
+            json!({ "threadType": thread_type, "threadId": thread_id, "targetUserId": target_user_id }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn send_link(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        link: &str,
+        msg: &str,
+    ) -> Result<(), String> {
+        self.post_json(
+            "/api/messages/link",
+            json!({ "threadType": thread_type, "threadId": thread_id, "link": link, "msg": msg }),
+        )
+        .map(|_| ())
+    }
+
+    /// Downloads an allowlisted Zalo image via the localhost anti-SSRF media proxy.
+    pub fn fetch_image_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
+        let url = format!("{}/api/media/proxy?url={}", self.origin, url_encode(remote_url));
+        let resp = self
+            .agent
+            .get(&url)
+            .set("Host", &self.host)
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .call()
+            .map_err(extract_ureq_error)?;
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut resp.into_reader(), &mut buf)
+            .map_err(|e| format!("Đọc ảnh lỗi: {e}"))?;
+        Ok(buf)
     }
 }
 

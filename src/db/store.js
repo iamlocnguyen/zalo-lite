@@ -27,6 +27,8 @@ export class ChatStore {
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
       PRAGMA busy_timeout = 5000;
+      PRAGMA cache_size = -2000;
+      PRAGMA wal_autocheckpoint = 100;
 
       CREATE TABLE IF NOT EXISTS conversations (
         account_id TEXT NOT NULL,
@@ -118,6 +120,16 @@ export class ChatStore {
     if (!msgCols.has("ttl")) {
       this.db.exec("ALTER TABLE messages ADD COLUMN ttl INTEGER NOT NULL DEFAULT 0");
     }
+    if (!msgCols.has("delivery_status")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'sent'");
+    }
+    const convCols = new Set(this.db.prepare("PRAGMA table_info(conversations)").all().map((c) => c.name));
+    if (!convCols.has("pinned")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!convCols.has("muted")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN muted INTEGER NOT NULL DEFAULT 0");
+    }
 
     this._stmts = {
       upsertConversation: this.db.prepare(`
@@ -173,22 +185,41 @@ export class ChatStore {
         SET unread_count = 0
         WHERE account_id = ? AND thread_type = ? AND thread_id = ?
       `),
+      markUnread: this.db.prepare(`
+        UPDATE conversations
+        SET unread_count = MAX(unread_count, 1)
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+      `),
+      setPinned: this.db.prepare(`
+        UPDATE conversations
+        SET pinned = ?
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+      `),
+      setMuted: this.db.prepare(`
+        UPDATE conversations
+        SET muted = ?
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+      `),
+      deleteMessageLocal: this.db.prepare(`
+        DELETE FROM messages
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ? AND msg_id = ?
+      `),
       touchTimestamp: this.db.prepare(`
         UPDATE conversations
         SET last_message_ts = MAX(last_message_ts, ?), updated_at = ?
         WHERE account_id = ? AND thread_type = ? AND thread_id = ?
       `),
       listConversationsAll: this.db.prepare(`
-        SELECT thread_type, thread_id, name, avatar_url, last_message_preview, last_message_ts, unread_count
+        SELECT thread_type, thread_id, name, avatar_url, last_message_preview, last_message_ts, unread_count, pinned, muted
         FROM conversations
         WHERE account_id = ?
-        ORDER BY last_message_ts DESC, name COLLATE NOCASE ASC
+        ORDER BY pinned DESC, last_message_ts DESC, name COLLATE NOCASE ASC
       `),
       listConversationsSearch: this.db.prepare(`
-        SELECT thread_type, thread_id, name, avatar_url, last_message_preview, last_message_ts, unread_count
+        SELECT thread_type, thread_id, name, avatar_url, last_message_preview, last_message_ts, unread_count, pinned, muted
         FROM conversations
         WHERE account_id = ? AND (name LIKE ? OR thread_id LIKE ?)
-        ORDER BY last_message_ts DESC, name COLLATE NOCASE ASC
+        ORDER BY pinned DESC, last_message_ts DESC, name COLLATE NOCASE ASC
       `),
       getMessagesLatest: this.db.prepare(`
         SELECT thread_type, thread_id, msg_id, cli_msg_id, sender_id, sender_name,
@@ -434,6 +465,63 @@ export class ChatStore {
   }
 
   /**
+   * Marks a conversation as having at least 1 unread message locally.
+   *
+   * @param {string} accountId - Current Zalo user ID.
+   * @param {number} threadType - Zalo ThreadType.
+   * @param {string} threadId - Target conversation ID.
+   * @returns {void}
+   */
+  markConversationUnread(accountId, threadType, threadId) {
+    this._stmts.markUnread.run(String(accountId), Number(threadType), String(threadId));
+  }
+
+  /**
+   * Sets pinned flag on a conversation so pinned threads always sort to the top.
+   *
+   * @param {string} accountId - Current Zalo user ID.
+   * @param {number} threadType - Zalo ThreadType.
+   * @param {string} threadId - Target conversation ID.
+   * @param {boolean} pinned - Whether to pin the conversation.
+   * @returns {void}
+   */
+  setConversationPinned(accountId, threadType, threadId, pinned) {
+    this._stmts.setPinned.run(pinned ? 1 : 0, String(accountId), Number(threadType), String(threadId));
+  }
+
+  /**
+   * Sets muted flag on a conversation.
+   *
+   * @param {string} accountId - Current Zalo user ID.
+   * @param {number} threadType - Zalo ThreadType.
+   * @param {string} threadId - Target conversation ID.
+   * @param {boolean} muted - Whether to mute notifications for this thread.
+   * @returns {void}
+   */
+  setConversationMuted(accountId, threadType, threadId, muted) {
+    this._stmts.setMuted.run(muted ? 1 : 0, String(accountId), Number(threadType), String(threadId));
+  }
+
+  /**
+   * Deletes a single message row locally (after "delete for me" on Zalo).
+   *
+   * @param {string} accountId - Current Zalo user ID.
+   * @param {number} threadType - Zalo ThreadType.
+   * @param {string} threadId - Target conversation ID.
+   * @param {string} msgId - Message ID to delete.
+   * @returns {boolean} True if a row was removed.
+   */
+  deleteMessageLocal(accountId, threadType, threadId, msgId) {
+    const res = this._stmts.deleteMessageLocal.run(
+      String(accountId),
+      Number(threadType),
+      String(threadId),
+      String(msgId),
+    );
+    return res.changes > 0;
+  }
+
+  /**
    * Lists conversations for an account sorted by most recent message first.
    *
    * @param {string} accountId - Current Zalo user ID.
@@ -455,6 +543,8 @@ export class ChatStore {
       lastMessagePreview: r.last_message_preview,
       lastMessageTs: r.last_message_ts,
       unreadCount: r.unread_count,
+      pinned: Boolean(r.pinned),
+      muted: Boolean(r.muted),
     }));
   }
 

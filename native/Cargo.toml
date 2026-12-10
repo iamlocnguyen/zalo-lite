@@ -1,18 +1,18 @@
 [package]
 name = "zalo-lite-native"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Ultra-lightweight Rust egui native desktop frontend for Zalo Lite"
+description = "Ultra-lightweight Rust egui native desktop client for Zalo Lite (A-Z features, <200MB RAM)"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
-egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
+egui = { version = "0.31", default-features = false }
 ureq = { version = "2", default-features = false, features = ["json"] }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 rfd = "0.15"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
