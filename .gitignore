@@ -3,6 +3,7 @@
 
 # Dependencies
 node_modules/
+native/target/
 
 # Local runtime data & secrets (normally stored in %LOCALAPPDATA%\ZaloLite)
 *.db

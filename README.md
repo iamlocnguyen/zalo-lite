@@ -23,6 +23,17 @@ The official Zalo PC desktop client is built on Electron and often consumes **1.
 - Node.js `>= 22.13.0` (tested on `v24.14.0`)
 
 ## Usage
+
+### Option 1: Rust Native GUI (Lightest — ~183 MB Private / 224 MB WS, 2 processes)
+Requires Rust (`cargo`):
+```powershell
+npm install
+cd native
+cargo build --release
+.\target\release\zalo-lite-native.exe
+```
+
+### Option 2: MS Edge `--app` GUI (~264 MB Private / 584 MB WS)
 ```powershell
 npm install
 npm start
