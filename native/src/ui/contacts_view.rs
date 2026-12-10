@@ -70,8 +70,8 @@ pub fn render_contacts_workspace(
         .resizable(false)
         .frame(
             egui::Frame::NONE
-                .fill(egui::Color32::WHITE)
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(226, 232, 240)))
+                .fill(egui::Color32::from_rgb(24, 31, 42))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 58, 76)))
                 .inner_margin(egui::Margin::symmetric(12, 14)),
         )
         .show(ctx, |ui| {
@@ -98,12 +98,12 @@ pub fn render_contacts_workspace(
                 let resp = ui.add_sized(
                     [ui.available_width(), 36.0],
                     egui::Button::new(egui::RichText::new(title).color(if selected {
-                        egui::Color32::from_rgb(0, 104, 255)
+                        egui::Color32::from_rgb(96, 165, 250)
                     } else {
-                        egui::Color32::from_rgb(15, 23, 42)
+                        egui::Color32::from_rgb(226, 232, 240)
                     }))
                     .fill(if selected {
-                        egui::Color32::from_rgb(239, 246, 255)
+                        egui::Color32::from_rgb(23, 37, 64)
                     } else {
                         egui::Color32::TRANSPARENT
                     })
@@ -130,7 +130,7 @@ pub fn render_contacts_workspace(
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgb(248, 250, 252))
+                .fill(egui::Color32::from_rgb(15, 20, 28))
                 .inner_margin(egui::Margin::symmetric(20, 16)),
         )
         .show(ctx, |ui| match state.tab {
@@ -174,7 +174,7 @@ fn render_friends_tab(
             }
             let is_on = online_set.contains(f.thread_id.as_str());
             egui::Frame::NONE
-                .fill(egui::Color32::WHITE)
+                .fill(egui::Color32::from_rgb(24, 31, 42))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
@@ -234,7 +234,7 @@ fn render_groups_tab(
     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
         for g in groups {
             egui::Frame::NONE
-                .fill(egui::Color32::WHITE)
+                .fill(egui::Color32::from_rgb(24, 31, 42))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
@@ -277,7 +277,7 @@ fn render_requests_tab(
         }
         for req in &state.incoming_requests {
             egui::Frame::NONE
-                .fill(egui::Color32::WHITE)
+                .fill(egui::Color32::from_rgb(24, 31, 42))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
@@ -305,7 +305,7 @@ fn render_requests_tab(
         ui.label(egui::RichText::new(format!("Gợi ý kết bạn ({})", state.suggestions.len())).strong());
         for s in state.suggestions.iter().take(15) {
             egui::Frame::NONE
-                .fill(egui::Color32::WHITE)
+                .fill(egui::Color32::from_rgb(24, 31, 42))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::symmetric(12, 6))
                 .show(ui, |ui| {
@@ -353,7 +353,7 @@ fn render_group_invites_tab(
     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
         for inv in &state.group_invites {
             egui::Frame::NONE
-                .fill(egui::Color32::WHITE)
+                .fill(egui::Color32::from_rgb(24, 31, 42))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {

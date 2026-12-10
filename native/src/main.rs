@@ -51,18 +51,18 @@ enum ConvFilter {
     Archived,
 }
 
-// SaaS Neutral Slate + Zalo Blue Design System
-const C_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0, 104, 255);
-const C_PRIMARY_SOFT: egui::Color32 = egui::Color32::from_rgb(239, 246, 255);
-const C_BG_CANVAS: egui::Color32 = egui::Color32::from_rgb(248, 250, 252);
-const C_SURFACE: egui::Color32 = egui::Color32::WHITE;
-const C_INPUT_BG: egui::Color32 = egui::Color32::from_rgb(243, 244, 246);
-const C_BORDER: egui::Color32 = egui::Color32::from_rgb(229, 231, 235);
-const C_TEXT: egui::Color32 = egui::Color32::from_rgb(17, 24, 39);
-const C_SUBTEXT: egui::Color32 = egui::Color32::from_rgb(107, 114, 128);
-const C_MUTED: egui::Color32 = egui::Color32::from_rgb(156, 163, 175);
-const C_SELF_BUBBLE: egui::Color32 = egui::Color32::from_rgb(224, 238, 255);
-const C_SELF_BORDER: egui::Color32 = egui::Color32::from_rgb(191, 219, 254);
+// Zalo Dark Mode Design System (deep slate surfaces + vibrant Zalo Blue accents)
+const C_PRIMARY: egui::Color32 = egui::Color32::from_rgb(37, 132, 255);
+const C_PRIMARY_SOFT: egui::Color32 = egui::Color32::from_rgb(23, 37, 64);
+const C_BG_CANVAS: egui::Color32 = egui::Color32::from_rgb(15, 20, 28);
+const C_SURFACE: egui::Color32 = egui::Color32::from_rgb(24, 31, 42);
+const C_INPUT_BG: egui::Color32 = egui::Color32::from_rgb(32, 41, 55);
+const C_BORDER: egui::Color32 = egui::Color32::from_rgb(46, 58, 76);
+const C_TEXT: egui::Color32 = egui::Color32::from_rgb(241, 245, 249);
+const C_SUBTEXT: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
+const C_MUTED: egui::Color32 = egui::Color32::from_rgb(100, 116, 139);
+const C_SELF_BUBBLE: egui::Color32 = egui::Color32::from_rgb(24, 59, 108);
+const C_SELF_BORDER: egui::Color32 = egui::Color32::from_rgb(38, 86, 152);
 const C_ONLINE: egui::Color32 = egui::Color32::from_rgb(16, 185, 129);
 const C_WARN: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
 const C_BADGE: egui::Color32 = egui::Color32::from_rgb(239, 68, 68);
@@ -169,7 +169,7 @@ fn configure_vietnamese_fonts(ctx: &egui::Context) {
     }
 }
 
-/// Applies a clean SaaS light design system.
+/// Applies the default Zalo Dark Mode design system.
 fn configure_saas_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -193,10 +193,12 @@ fn configure_saas_theme(ctx: &egui::Context) {
         egui::FontId::new(11.5, egui::FontFamily::Proportional),
     );
 
-    let mut visuals = egui::Visuals::light();
+    let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = C_SURFACE;
     visuals.window_fill = C_SURFACE;
     visuals.extreme_bg_color = C_INPUT_BG;
+    visuals.faint_bg_color = C_BG_CANVAS;
+    visuals.override_text_color = Some(C_TEXT);
     visuals.selection.bg_fill = C_PRIMARY;
     visuals.hyperlink_color = C_PRIMARY;
     visuals.window_corner_radius = egui::CornerRadius::same(14);
@@ -2012,7 +2014,7 @@ impl ZaloLiteApp {
                                 ui.add_space(6.0);
                                 ui.vertical_centered(|ui| {
                                     egui::Frame::NONE
-                                        .fill(egui::Color32::from_rgb(226, 232, 240))
+                                        .fill(egui::Color32::from_rgb(36, 46, 62))
                                         .corner_radius(12.0)
                                         .inner_margin(egui::Margin::symmetric(12, 3))
                                         .show(ui, |ui| {

@@ -125,8 +125,8 @@ pub fn render_info_drawer(
         .max_width(380.0)
         .frame(
             egui::Frame::NONE
-                .fill(egui::Color32::WHITE)
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(226, 232, 240)))
+                .fill(egui::Color32::from_rgb(24, 31, 42))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 58, 76)))
                 .inner_margin(egui::Margin::symmetric(14, 12)),
         )
         .show(ctx, |ui| {
@@ -415,7 +415,7 @@ fn render_media_tab(
 
     for item in &state.shared_media {
         egui::Frame::NONE
-            .fill(egui::Color32::from_rgb(248, 250, 252))
+            .fill(egui::Color32::from_rgb(32, 41, 55))
             .corner_radius(6.0)
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
