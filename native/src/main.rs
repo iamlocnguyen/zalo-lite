@@ -22,6 +22,32 @@ use crate::models::{
 };
 
 const MAX_UI_MESSAGES: usize = 100;
+
+// Zalo-inspired clean light color palette
+const C_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0, 104, 255);
+const C_PRIMARY_SOFT: egui::Color32 = egui::Color32::from_rgb(229, 240, 255);
+const C_BG_CHAT: egui::Color32 = egui::Color32::from_rgb(238, 242, 247);
+const C_SURFACE: egui::Color32 = egui::Color32::WHITE;
+const C_BORDER: egui::Color32 = egui::Color32::from_rgb(224, 231, 240);
+const C_TEXT: egui::Color32 = egui::Color32::from_rgb(24, 34, 48);
+const C_MUTED: egui::Color32 = egui::Color32::from_rgb(107, 119, 138);
+const C_SELF_BUBBLE: egui::Color32 = egui::Color32::from_rgb(217, 234, 255);
+const C_SELF_BORDER: egui::Color32 = egui::Color32::from_rgb(188, 214, 252);
+const C_DANGER: egui::Color32 = egui::Color32::from_rgb(220, 38, 38);
+const C_ONLINE: egui::Color32 = egui::Color32::from_rgb(22, 163, 74);
+const C_WARN: egui::Color32 = egui::Color32::from_rgb(217, 119, 6);
+
+const AVATAR_PALETTE: &[egui::Color32] = &[
+    egui::Color32::from_rgb(0, 104, 255),
+    egui::Color32::from_rgb(16, 185, 129),
+    egui::Color32::from_rgb(245, 158, 11),
+    egui::Color32::from_rgb(139, 92, 246),
+    egui::Color32::from_rgb(236, 72, 153),
+    egui::Color32::from_rgb(14, 165, 233),
+    egui::Color32::from_rgb(239, 68, 68),
+    egui::Color32::from_rgb(20, 184, 166),
+];
+
 const REACTIONS: &[(&str, &str)] = &[
     ("/-heart", "Tim"),
     ("/-strong", "Like"),
@@ -31,17 +57,18 @@ const REACTIONS: &[(&str, &str)] = &[
     (":-h", "Giận"),
 ];
 
-/// Entry point: spawns hidden Node.js backend, configures Vietnamese fonts, and starts `eframe`.
+/// Entry point: spawns hidden Node.js backend, configures Vietnamese fonts + theme, and starts `eframe`.
 fn main() -> eframe::Result<()> {
     let project_root = resolve_project_root().expect("Không tìm thấy src/server.js");
-    let backend_proc = BackendProcess::spawn(&project_root).expect("Không khởi chạy được backend Node");
+    let backend_proc =
+        BackendProcess::spawn(&project_root).expect("Không khởi chạy được backend Node");
     let api = backend_proc.client();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Zalo Lite")
-            .with_inner_size([1060.0, 700.0])
-            .with_min_inner_size([720.0, 480.0]),
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([760.0, 500.0]),
         ..Default::default()
     };
 
@@ -50,7 +77,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             configure_vietnamese_fonts(&cc.egui_ctx);
-            configure_light_theme(&cc.egui_ctx);
+            configure_modern_theme(&cc.egui_ctx);
 
             let (tx, rx) = mpsc::channel();
             spawn_ws_listener(api.clone(), tx.clone(), cc.egui_ctx.clone());
@@ -60,7 +87,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-/// Loads Windows Segoe UI (fallback Arial) so Vietnamese diacritics render crisply without tofu boxes.
+/// Loads Windows Segoe UI (fallback Arial/Tahoma) so Vietnamese diacritics render crisply.
 fn configure_vietnamese_fonts(ctx: &egui::Context) {
     let candidates = [
         r"C:\Windows\Fonts\segoeui.ttf",
@@ -89,12 +116,90 @@ fn configure_vietnamese_fonts(ctx: &egui::Context) {
     }
 }
 
-/// Applies a clean light theme with Zalo blue accents.
-fn configure_light_theme(ctx: &egui::Context) {
+/// Applies a clean modern Zalo-style light theme with comfortable spacing and typography.
+fn configure_modern_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = 28.0;
+
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(18.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(14.5, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(13.5, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+    );
+
     let mut visuals = egui::Visuals::light();
-    visuals.selection.bg_fill = egui::Color32::from_rgb(0, 104, 255);
-    visuals.hyperlink_color = egui::Color32::from_rgb(0, 104, 255);
-    ctx.set_visuals(visuals);
+    visuals.panel_fill = C_SURFACE;
+    visuals.window_fill = C_SURFACE;
+    visuals.extreme_bg_color = egui::Color32::from_rgb(245, 247, 250);
+    visuals.selection.bg_fill = C_PRIMARY;
+    visuals.hyperlink_color = C_PRIMARY;
+    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, C_BORDER);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(243, 246, 251);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(243, 246, 251);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, C_BORDER);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.hovered.weak_bg_fill = C_PRIMARY_SOFT;
+    visuals.widgets.hovered.bg_fill = C_PRIMARY_SOFT;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, C_PRIMARY);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
+
+    style.visuals = visuals;
+    ctx.set_style(style);
+}
+
+/// Draws a crisp circular initial avatar using a deterministic color for a given name.
+fn draw_avatar(ui: &mut egui::Ui, name: &str, size: f32, is_group: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let mut hash: usize = 0;
+    for b in name.bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(b as usize);
+    }
+    let bg = AVATAR_PALETTE[hash % AVATAR_PALETTE.len()];
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), size * 0.5, bg);
+
+    let initial = if is_group {
+        "N".to_string()
+    } else {
+        name.trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "Z".to_string())
+    };
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::proportional(size * 0.44),
+        egui::Color32::WHITE,
+    );
+}
+
+/// Renders a prominent Zalo-blue primary action button.
+fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE).strong())
+            .fill(C_PRIMARY)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(8.0),
+    )
 }
 
 /// Main `eframe::App` state container.
@@ -115,6 +220,7 @@ struct ZaloLiteApp {
     messages: Vec<ChatMessage>,
     has_more_history: bool,
     scroll_to_bottom: bool,
+    expanded_action_msg_id: Option<String>,
 
     composer_text: String,
     reply_target: Option<(String, String, String)>, // (msgId, senderName, preview)
@@ -153,7 +259,7 @@ impl ZaloLiteApp {
             rx,
             state: BackendState {
                 status: "restoring".into(),
-                status_message: "Đang khởi động kết nối Zalo...".into(),
+                status_message: "Đang kết nối tới Zalo...".into(),
                 account: None,
                 qr_image: None,
             },
@@ -165,6 +271,7 @@ impl ZaloLiteApp {
             messages: Vec::new(),
             has_more_history: false,
             scroll_to_bottom: false,
+            expanded_action_msg_id: None,
             composer_text: String::new(),
             reply_target: None,
             pending_mentions: Vec::new(),
@@ -215,11 +322,18 @@ impl ZaloLiteApp {
     }
 
     /// Opens a conversation, resets unread counter, fetches latest 50 messages, and prefetches group members.
-    fn select_conversation(&mut self, ctx: &egui::Context, thread_type: i32, thread_id: String, name: String) {
+    fn select_conversation(
+        &mut self,
+        ctx: &egui::Context,
+        thread_type: i32,
+        thread_id: String,
+        name: String,
+    ) {
         self.active_thread = Some((thread_type, thread_id.clone(), name));
         self.messages.clear();
         self.reply_target = None;
         self.pending_mentions.clear();
+        self.expanded_action_msg_id = None;
         self.typing_until = None;
         self.has_more_history = false;
 
@@ -389,17 +503,14 @@ impl ZaloLiteApp {
                 let rgba = img.to_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                self.qr_texture = Some(ctx.load_texture(
-                    "zalo_qr",
-                    color_img,
-                    egui::TextureOptions::LINEAR,
-                ));
+                self.qr_texture =
+                    Some(ctx.load_texture("zalo_qr", color_img, egui::TextureOptions::LINEAR));
                 self.qr_cached_src = src.to_string();
             }
         }
     }
 
-    /// Computes mention offsets (in UTF-16 code units to match JavaScript string indices) and sends text.
+    /// Computes mention offsets (in UTF-16 code units matching JavaScript indices) and sends text.
     fn send_current_text(&mut self, ctx: &egui::Context) {
         let Some((tt, tid, _)) = self.active_thread.clone() else {
             return;
@@ -415,7 +526,6 @@ impl ZaloLiteApp {
             for (uid, label) in &self.pending_mentions {
                 if let Some(rel) = clean[search_byte..].find(label.as_str()) {
                     let abs_byte = search_byte + rel;
-                    // Backend Node.js validates pos/len against JS UTF-16 string length
                     let pos_utf16 = clean[..abs_byte].encode_utf16().count();
                     let len_utf16 = label.encode_utf16().count();
                     mentions.push(MentionSpan {
@@ -440,62 +550,102 @@ impl ZaloLiteApp {
         });
     }
 
-    /// Renders the QR login screen when not authenticated.
+    /// Renders a centered, clean QR login card when not authenticated.
     fn render_auth_screen(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(60.0);
-                ui.heading(egui::RichText::new("Zalo Lite (Rust Native)").size(24.0).strong());
-                ui.add_space(8.0);
-                ui.label(&self.state.status_message);
-                ui.add_space(16.0);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(C_BG_CHAT))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(70.0);
+                    egui::Frame::NONE
+                        .fill(C_SURFACE)
+                        .stroke(egui::Stroke::new(1.0_f32, C_BORDER))
+                        .corner_radius(16.0)
+                        .inner_margin(egui::Margin::same(28))
+                        .show(ui, |ui| {
+                            ui.set_width(340.0);
+                            ui.vertical_centered(|ui| {
+                                draw_avatar(ui, "Zalo", 52.0, false);
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new("Zalo Lite")
+                                        .size(22.0)
+                                        .strong()
+                                        .color(C_TEXT),
+                                );
+                                ui.add_space(4.0);
+                                ui.colored_label(C_MUTED, &self.state.status_message);
+                                ui.add_space(16.0);
 
-                if let Some(tex) = &self.qr_texture {
-                    ui.image((tex.id(), egui::vec2(220.0, 220.0)));
-                    ui.add_space(12.0);
-                }
-
-                let qr_active = matches!(
-                    self.state.status.as_str(),
-                    "qr_generating" | "qr_ready" | "qr_scanned"
-                );
-
-                ui.horizontal(|ui| {
-                    ui.add_space((ui.available_width() - 220.0).max(0.0) / 2.0);
-                    if !qr_active && self.state.status != "restoring" {
-                        if ui.button("Tạo mã QR đăng nhập").clicked() {
-                            self.spawn_task(ctx, |api, tx| {
-                                if let Err(e) = api.start_qr() {
-                                    let _ = tx.send(UiEvent::Toast(e));
+                                if let Some(tex) = &self.qr_texture {
+                                    egui::Frame::NONE
+                                        .fill(egui::Color32::WHITE)
+                                        .stroke(egui::Stroke::new(1.0_f32, C_BORDER))
+                                        .corner_radius(10.0)
+                                        .inner_margin(egui::Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.image((tex.id(), egui::vec2(210.0, 210.0)));
+                                        });
+                                    ui.add_space(14.0);
                                 }
+
+                                let qr_active = matches!(
+                                    self.state.status.as_str(),
+                                    "qr_generating" | "qr_ready" | "qr_scanned"
+                                );
+
+                                if !qr_active && self.state.status != "restoring" {
+                                    if primary_button(ui, "Tạo mã QR đăng nhập").clicked() {
+                                        self.spawn_task(ctx, |api, tx| {
+                                            if let Err(e) = api.start_qr() {
+                                                let _ = tx.send(UiEvent::Toast(e));
+                                            }
+                                        });
+                                    }
+                                }
+                                if qr_active && ui.button("Hủy mã QR").clicked() {
+                                    self.spawn_task(ctx, |api, _| {
+                                        let _ = api.cancel_qr();
+                                    });
+                                }
+                                if self.state.status == "error"
+                                    && ui.button("Thử kết nối lại").clicked()
+                                {
+                                    self.spawn_task(ctx, |api, _| {
+                                        let _ = api.reconnect();
+                                    });
+                                }
+
+                                ui.add_space(12.0);
+                                ui.colored_label(
+                                    C_MUTED,
+                                    egui::RichText::new(
+                                        "Phiên đăng nhập được mã hóa Windows DPAPI cục bộ.",
+                                    )
+                                    .small(),
+                                );
                             });
-                        }
-                    }
-                    if qr_active && ui.button("Hủy QR").clicked() {
-                        self.spawn_task(ctx, |api, _| {
-                            let _ = api.cancel_qr();
                         });
-                    }
-                    if self.state.status == "error" && ui.button("Thử kết nối lại").clicked() {
-                        self.spawn_task(ctx, |api, _| {
-                            let _ = api.reconnect();
-                        });
-                    }
                 });
             });
-        });
     }
 
-    /// Renders the left conversation sidebar.
+    /// Renders the left conversation sidebar with avatars, status, toolbar, and search.
     fn render_sidebar(&mut self, ctx: &egui::Context) {
         let mut clicked_conv: Option<(i32, String, String)> = None;
 
         egui::SidePanel::left("sidebar")
             .resizable(true)
-            .default_width(290.0)
-            .min_width(230.0)
+            .default_width(310.0)
+            .min_width(250.0)
+            .max_width(420.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(C_SURFACE)
+                    .inner_margin(egui::Margin::symmetric(12, 10)),
+            )
             .show(ctx, |ui| {
-                // Header: account name + connection status
+                // Own profile row
                 ui.horizontal(|ui| {
                     let name = self
                         .state
@@ -503,27 +653,39 @@ impl ZaloLiteApp {
                         .as_ref()
                         .map(|a| a.name.as_str())
                         .unwrap_or("Zalo Lite");
-                    ui.label(egui::RichText::new(name).strong().size(15.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    draw_avatar(ui, name, 36.0, false);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(name).strong().size(15.0).color(C_TEXT));
                         let online = self.state.status == "online";
-                        let color = if online {
-                            egui::Color32::from_rgb(22, 163, 74)
+                        let (color, label) = if online {
+                            (C_ONLINE, "● Trực tuyến")
+                        } else if self.state.status == "reconnecting" {
+                            (C_WARN, "● Đang nối lại...")
                         } else {
-                            egui::Color32::from_rgb(217, 119, 6)
+                            (C_WARN, "● Ngoại tuyến")
                         };
-                        let label = if online { "Trực tuyến" } else { "Ngoại tuyến" };
-                        ui.colored_label(color, label);
+                        ui.colored_label(color, egui::RichText::new(label).small());
                     });
                 });
 
-                // Quick toolbar
+                ui.add_space(6.0);
+
+                // Compact toolbar
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("Tìm SĐT").clicked() {
+                    if ui
+                        .button("+ Tìm SĐT")
+                        .on_hover_text("Tìm người qua số điện thoại")
+                        .clicked()
+                    {
                         self.show_phone_modal = true;
                         self.phone_input.clear();
                         self.phone_found = None;
                     }
-                    if ui.small_button("Đồng bộ 14N").clicked() {
+                    if ui
+                        .button("Đồng bộ 14N")
+                        .on_hover_text("Kéo lịch sử & thời gian 14 ngày từ điện thoại")
+                        .clicked()
+                    {
                         self.toast("Đang gửi yêu cầu đồng bộ 14 ngày... Bấm Xác nhận trên điện thoại.");
                         self.spawn_task(ctx, |api, tx| match api.sync_recent_messages(14) {
                             Ok((c, m)) => {
@@ -537,7 +699,11 @@ impl ZaloLiteApp {
                             }
                         });
                     }
-                    if ui.small_button("Danh bạ").clicked() {
+                    if ui
+                        .button("Danh bạ")
+                        .on_hover_text("Làm mới danh sách bạn bè & nhóm")
+                        .clicked()
+                    {
                         self.toast("Đang đồng bộ danh bạ & nhóm...");
                         self.spawn_task(ctx, |api, tx| match api.sync_contacts() {
                             Ok((f, g)) => {
@@ -551,7 +717,7 @@ impl ZaloLiteApp {
                             }
                         });
                     }
-                    if ui.small_button("Đăng xuất").clicked() {
+                    if ui.button("Thoát").on_hover_text("Đăng xuất tài khoản").clicked() {
                         self.spawn_task(ctx, |api, _| {
                             let _ = api.logout();
                         });
@@ -559,91 +725,143 @@ impl ZaloLiteApp {
                 });
 
                 if self.state.status != "online" {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(180, 83, 9),
-                            &self.state.status_message,
-                        );
-                        if ui.small_button("Nối lại").clicked() {
-                            self.spawn_task(ctx, |api, _| {
-                                let _ = api.reconnect();
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(254, 243, 199))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(146, 64, 14),
+                                    egui::RichText::new(&self.state.status_message).small(),
+                                );
+                                if ui.small_button("Nối lại").clicked() {
+                                    self.spawn_task(ctx, |api, _| {
+                                        let _ = api.reconnect();
+                                    });
+                                }
                             });
-                        }
-                    });
+                        });
                 }
 
-                ui.separator();
+                ui.add_space(8.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.conv_search)
-                        .hint_text("Tìm bạn bè hoặc nhóm...")
+                        .hint_text("Tìm tên bạn bè hoặc nhóm...")
+                        .margin(egui::Margin::symmetric(10, 7))
                         .desired_width(f32::INFINITY),
                 );
-                ui.add_space(4.0);
+                ui.add_space(8.0);
 
                 let q = self.conv_search.trim().to_lowercase();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for c in &self.conversations {
-                        if !q.is_empty()
-                            && !c.name.to_lowercase().contains(&q)
-                            && !c.thread_id.contains(&q)
-                        {
-                            continue;
-                        }
-                        let is_active = self
-                            .active_thread
-                            .as_ref()
-                            .map(|(t, id, _)| *t == c.thread_type && *id == c.thread_id)
-                            .unwrap_or(false);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        for c in &self.conversations {
+                            if !q.is_empty()
+                                && !c.name.to_lowercase().contains(&q)
+                                && !c.thread_id.contains(&q)
+                            {
+                                continue;
+                            }
+                            let is_active = self
+                                .active_thread
+                                .as_ref()
+                                .map(|(t, id, _)| *t == c.thread_type && *id == c.thread_id)
+                                .unwrap_or(false);
 
-                        let frame_fill = if is_active {
-                            egui::Color32::from_rgb(232, 241, 255)
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        };
+                            let fill = if is_active {
+                                C_PRIMARY_SOFT
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
 
-                        let resp = egui::Frame::NONE
-                            .fill(frame_fill)
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .corner_radius(6.0)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let prefix = if c.thread_type == 1 { "[Nhóm] " } else { "" };
-                                    ui.label(
-                                        egui::RichText::new(format!("{prefix}{}", c.name)).strong(),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.small(format_ts(c.last_message_ts));
-                                        },
-                                    );
-                                });
-                                ui.horizontal(|ui| {
-                                    let prev = truncate_chars(&c.last_message_preview, 34);
-                                    ui.colored_label(egui::Color32::from_rgb(100, 116, 139), prev);
-                                    if c.unread_count > 0 {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.colored_label(
-                                                    egui::Color32::from_rgb(220, 38, 38),
-                                                    format!("({})", c.unread_count),
+                            let resp = egui::Frame::NONE
+                                .fill(fill)
+                                .inner_margin(egui::Margin::symmetric(8, 8))
+                                .corner_radius(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        draw_avatar(ui, &c.name, 38.0, c.thread_type == 1);
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                let prefix =
+                                                    if c.thread_type == 1 { "[Nhóm] " } else { "" };
+                                                let title = truncate_chars(
+                                                    &format!("{prefix}{}", c.name),
+                                                    24,
                                                 );
-                                            },
-                                        );
-                                    }
-                                });
-                            })
-                            .response
-                            .interact(egui::Sense::click());
+                                                ui.label(
+                                                    egui::RichText::new(title)
+                                                        .strong()
+                                                        .color(C_TEXT),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.colored_label(
+                                                            C_MUTED,
+                                                            egui::RichText::new(format_ts(
+                                                                c.last_message_ts,
+                                                            ))
+                                                            .small(),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.horizontal(|ui| {
+                                                let prev =
+                                                    truncate_chars(&c.last_message_preview, 28);
+                                                ui.colored_label(
+                                                    C_MUTED,
+                                                    egui::RichText::new(prev).small(),
+                                                );
+                                                if c.unread_count > 0 {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let badge = if c.unread_count > 99 {
+                                                                "99+".to_string()
+                                                            } else {
+                                                                c.unread_count.to_string()
+                                                            };
+                                                            egui::Frame::NONE
+                                                                .fill(C_DANGER)
+                                                                .corner_radius(10.0)
+                                                                .inner_margin(
+                                                                    egui::Margin::symmetric(6, 1),
+                                                                )
+                                                                .show(ui, |ui| {
+                                                                    ui.colored_label(
+                                                                        egui::Color32::WHITE,
+                                                                        egui::RichText::new(badge)
+                                                                            .small()
+                                                                            .strong(),
+                                                                    );
+                                                                });
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
 
-                        if resp.clicked() {
-                            clicked_conv =
-                                Some((c.thread_type, c.thread_id.clone(), c.name.clone()));
+                            if resp.clicked() {
+                                clicked_conv =
+                                    Some((c.thread_type, c.thread_id.clone(), c.name.clone()));
+                            }
+                            ui.add_space(2.0);
                         }
-                    }
-                });
+                    });
             });
 
         if let Some((tt, tid, name)) = clicked_conv {
@@ -651,452 +869,655 @@ impl ZaloLiteApp {
         }
     }
 
-    /// Renders the chat header, message search bar, bottom composer, and scrollable message feed.
+    /// Renders the chat header, search drawer, composer, and clean message bubbles.
     fn render_chat_panel(&mut self, ctx: &egui::Context) {
-        // Shortcut Ctrl+F opens message search
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
             self.show_msg_search = !self.show_msg_search;
         }
 
-        // Top header + optional message search
-        egui::TopBottomPanel::top("chat_header").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if let Some((tt, tid, name)) = &self.active_thread {
-                    ui.label(egui::RichText::new(name).strong().size(16.0));
-                    let kind = if *tt == 1 { "Nhóm" } else { "Cá nhân" };
-                    ui.small(format!("{kind} • {tid}"));
-                    if let Some(until) = self.typing_until {
-                        if Instant::now() < until {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(0, 104, 255),
-                                "Đang soạn tin...",
-                            );
-                        } else {
-                            self.typing_until = None;
-                        }
-                    }
-                } else {
-                    ui.label(egui::RichText::new("Chọn một hội thoại để bắt đầu").strong());
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Tìm tin (Ctrl+F)").clicked() {
-                        self.show_msg_search = !self.show_msg_search;
-                    }
-                });
-            });
-
-            if self.show_msg_search {
-                ui.separator();
-                let mut trigger_search = false;
+        // Top header
+        egui::TopBottomPanel::top("chat_header")
+            .frame(
+                egui::Frame::NONE
+                    .fill(C_SURFACE)
+                    .stroke(egui::Stroke::new(1.0_f32, C_BORDER))
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.msg_search_query)
-                            .hint_text("Nhập từ khóa tìm tin nhắn...")
-                            .desired_width(260.0),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        trigger_search = true;
-                    }
-                    ui.checkbox(&mut self.msg_search_global, "Tất cả hội thoại");
-                    if ui.button("Tìm").clicked() {
-                        trigger_search = true;
-                    }
-                    if ui.small_button("Đóng").clicked() {
-                        self.show_msg_search = false;
-                    }
-                });
-
-                if trigger_search && !self.msg_search_query.trim().is_empty() {
-                    let q = self.msg_search_query.trim().to_string();
-                    let scope = if self.msg_search_global {
-                        None
+                    if let Some((tt, tid, name)) = &self.active_thread {
+                        draw_avatar(ui, name, 36.0, *tt == 1);
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(name).strong().size(16.0).color(C_TEXT));
+                            ui.horizontal(|ui| {
+                                let kind = if *tt == 1 { "Nhóm chat" } else { "Trò chuyện cá nhân" };
+                                ui.colored_label(
+                                    C_MUTED,
+                                    egui::RichText::new(format!("{kind} • {tid}")).small(),
+                                );
+                                if let Some(until) = self.typing_until {
+                                    if Instant::now() < until {
+                                        ui.colored_label(
+                                            C_PRIMARY,
+                                            egui::RichText::new("• Đang soạn tin...").small().italics(),
+                                        );
+                                    } else {
+                                        self.typing_until = None;
+                                    }
+                                }
+                            });
+                        });
                     } else {
-                        self.active_thread
-                            .as_ref()
-                            .map(|(tt, tid, _)| (*tt, tid.clone()))
-                    };
-                    self.spawn_task(ctx, move |api, tx| {
-                        let scope_ref = scope.as_ref().map(|(tt, tid)| (*tt, tid.as_str()));
-                        match api.search_messages(&q, scope_ref) {
-                            Ok(res) => {
-                                let _ = tx.send(UiEvent::SearchResults(res));
-                            }
-                            Err(e) => {
-                                let _ = tx.send(UiEvent::Toast(format!("Lỗi tìm kiếm: {e}")));
-                            }
+                        ui.label(
+                            egui::RichText::new("Chọn một hội thoại bên trái để bắt đầu")
+                                .color(C_MUTED)
+                                .size(15.0),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Tìm tin (Ctrl+F)").clicked() {
+                            self.show_msg_search = !self.show_msg_search;
                         }
                     });
-                }
-
-                if !self.msg_search_results.is_empty() {
-                    let mut jump_to: Option<(i32, String, String)> = None;
-                    egui::ScrollArea::vertical()
-                        .max_height(150.0)
-                        .show(ui, |ui| {
-                            for r in &self.msg_search_results {
-                                let text = format!(
-                                    "[{}] {} ({}): {}",
-                                    r.conv_name,
-                                    r.sender_name,
-                                    format_ts(r.ts),
-                                    truncate_chars(&r.text, 70)
-                                );
-                                if ui.selectable_label(false, text).clicked() {
-                                    jump_to = Some((
-                                        r.thread_type,
-                                        r.thread_id.clone(),
-                                        r.conv_name.clone(),
-                                    ));
-                                }
-                            }
-                        });
-                    if let Some((tt, tid, name)) = jump_to {
-                        self.select_conversation(ctx, tt, tid, name);
-                        self.show_msg_search = false;
-                    }
-                }
-            }
-            ui.add_space(4.0);
-        });
-
-        // Bottom composer + Reply bar + @mention picker
-        egui::TopBottomPanel::bottom("composer").show(ctx, |ui| {
-            ui.add_space(4.0);
-
-            if let Some((_, sender, prev)) = self.reply_target.clone() {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(0, 104, 255),
-                        format!("Trả lời {sender}: {}", truncate_chars(&prev, 60)),
-                    );
-                    if ui.small_button("Hủy").clicked() {
-                        self.reply_target = None;
-                    }
                 });
-            }
 
-            // Inline @mention suggestion bar for group chats
-            if let Some((1, gid, _)) = &self.active_thread {
-                if let Some((at_byte, query)) = detect_mention_query(&self.composer_text) {
-                    let own_id = self
-                        .state
-                        .account
-                        .as_ref()
-                        .map(|a| a.user_id.as_str())
-                        .unwrap_or("");
-                    let mut candidates: Vec<(String, String)> = vec![("-1".into(), "All".into())];
-                    if let Some(members) = self.group_members.get(gid) {
-                        for m in members {
-                            if m.user_id != own_id {
-                                candidates.push((m.user_id.clone(), m.display_name.clone()));
-                            }
+                if self.show_msg_search {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let mut trigger_search = false;
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.msg_search_query)
+                                .hint_text("Nhập từ khóa tìm tin nhắn...")
+                                .margin(egui::Margin::symmetric(10, 6))
+                                .desired_width(280.0),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            trigger_search = true;
                         }
-                    }
-                    let q_lower = query.to_lowercase();
-                    let filtered: Vec<(String, String)> = candidates
-                        .into_iter()
-                        .filter(|(_, n)| q_lower.is_empty() || n.to_lowercase().contains(&q_lower))
-                        .take(6)
-                        .collect();
+                        ui.checkbox(&mut self.msg_search_global, "Tất cả hội thoại");
+                        if primary_button(ui, "Tìm").clicked() {
+                            trigger_search = true;
+                        }
+                        if ui.button("Đóng").clicked() {
+                            self.show_msg_search = false;
+                        }
+                    });
 
-                    if !filtered.is_empty() {
-                        let mut picked: Option<(String, String)> = None;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.small("Tag:");
-                            for (uid, name) in &filtered {
-                                let label = if uid == "-1" {
-                                    "@All".to_string()
-                                } else {
-                                    format!("@{name}")
-                                };
-                                if ui.small_button(&label).clicked() {
-                                    picked = Some((uid.clone(), name.clone()));
+                    if trigger_search && !self.msg_search_query.trim().is_empty() {
+                        let q = self.msg_search_query.trim().to_string();
+                        let scope = if self.msg_search_global {
+                            None
+                        } else {
+                            self.active_thread
+                                .as_ref()
+                                .map(|(tt, tid, _)| (*tt, tid.clone()))
+                        };
+                        self.spawn_task(ctx, move |api, tx| {
+                            let scope_ref = scope.as_ref().map(|(tt, tid)| (*tt, tid.as_str()));
+                            match api.search_messages(&q, scope_ref) {
+                                Ok(res) => {
+                                    let _ = tx.send(UiEvent::SearchResults(res));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(UiEvent::Toast(format!("Lỗi tìm kiếm: {e}")));
                                 }
                             }
                         });
-                        if let Some((uid, name)) = picked {
-                            let label = format!("@{name}");
-                            self.composer_text.truncate(at_byte);
-                            self.composer_text.push_str(&label);
-                            self.composer_text.push(' ');
-                            self.pending_mentions.push((uid, label));
-                        }
                     }
-                }
-            }
 
-            let can_send = self.active_thread.is_some() && self.state.status == "online";
-            let mut send_now = false;
-
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(can_send, |ui| {
-                    if ui.button("Gửi tệp").clicked() {
-                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                            if let Some((tt, tid, _)) = self.active_thread.clone() {
-                                let limited: Vec<_> = paths.into_iter().take(5).collect();
-                                self.toast(format!("Đang gửi {} tệp...", limited.len()));
-                                self.spawn_task(ctx, move |api, tx| {
-                                    for p in limited {
-                                        match api.send_attachment(tt, &tid, &p) {
-                                            Ok(name) => {
-                                                let _ = tx.send(UiEvent::Toast(format!(
-                                                    "Đã gửi {name}"
-                                                )));
-                                            }
-                                            Err(e) => {
-                                                let _ = tx.send(UiEvent::Toast(format!(
-                                                    "Gửi tệp lỗi: {e}"
-                                                )));
+                    if !self.msg_search_results.is_empty() {
+                        ui.add_space(6.0);
+                        let mut jump_to: Option<(i32, String, String)> = None;
+                        egui::Frame::NONE
+                            .fill(C_BG_CHAT)
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(150.0)
+                                    .show(ui, |ui| {
+                                        for r in &self.msg_search_results {
+                                            let text = format!(
+                                                "[{}] {} ({}): {}",
+                                                r.conv_name,
+                                                r.sender_name,
+                                                format_ts(r.ts),
+                                                truncate_chars(&r.text, 75)
+                                            );
+                                            if ui.selectable_label(false, text).clicked() {
+                                                jump_to = Some((
+                                                    r.thread_type,
+                                                    r.thread_id.clone(),
+                                                    r.conv_name.clone(),
+                                                ));
                                             }
                                         }
-                                    }
-                                });
-                            }
+                                    });
+                            });
+                        if let Some((tt, tid, name)) = jump_to {
+                            self.select_conversation(ctx, tt, tid, name);
+                            self.show_msg_search = false;
                         }
                     }
-
-                    let enter_no_shift = ui.input(|i| {
-                        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
-                    });
-                    let te = ui.add(
-                        egui::TextEdit::multiline(&mut self.composer_text)
-                            .desired_rows(2)
-                            .desired_width((ui.available_width() - 72.0).max(120.0))
-                            .hint_text("Nhập tin nhắn... (@ để tag nhóm, Enter gửi, Shift+Enter xuống dòng)"),
-                    );
-                    if te.has_focus() && enter_no_shift {
-                        // Strip the trailing newline inserted by Enter
-                        if self.composer_text.ends_with('\n') {
-                            self.composer_text.pop();
-                        }
-                        send_now = true;
-                    }
-                    if ui.button("Gửi").clicked() {
-                        send_now = true;
-                    }
-                });
+                }
             });
-            ui.add_space(4.0);
 
-            if send_now {
-                self.send_current_text(ctx);
-            }
-        });
-
-        // Central scrollable message list
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let mut action_reply: Option<(String, String, String)> = None;
-            let mut action_react: Option<(String, String)> = None;
-            let mut action_undo: Option<String> = None;
-            let mut action_copy: Option<String> = None;
-            let mut load_older = false;
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false; 2])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if self.has_more_history {
-                        ui.vertical_centered(|ui| {
-                            if ui.small_button("Tải thêm tin cũ").clicked() {
-                                load_older = true;
-                            }
+        // Bottom composer
+        egui::TopBottomPanel::bottom("composer")
+            .frame(
+                egui::Frame::NONE
+                    .fill(C_SURFACE)
+                    .stroke(egui::Stroke::new(1.0_f32, C_BORDER))
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
+            .show(ctx, |ui| {
+                // Active Reply banner
+                if let Some((_, sender, prev)) = self.reply_target.clone() {
+                    egui::Frame::NONE
+                        .fill(C_PRIMARY_SOFT)
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    C_PRIMARY,
+                                    egui::RichText::new(format!(
+                                        "Đang trả lời {sender}: {}",
+                                        truncate_chars(&prev, 65)
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Hủy").clicked() {
+                                            self.reply_target = None;
+                                        }
+                                    },
+                                );
+                            });
                         });
-                        ui.add_space(6.0);
+                    ui.add_space(6.0);
+                }
+
+                // Inline @mention suggestion pills in group chats
+                if let Some((1, gid, _)) = &self.active_thread {
+                    if let Some((at_byte, query)) = detect_mention_query(&self.composer_text) {
+                        let own_id = self
+                            .state
+                            .account
+                            .as_ref()
+                            .map(|a| a.user_id.as_str())
+                            .unwrap_or("");
+                        let mut candidates: Vec<(String, String)> =
+                            vec![("-1".into(), "All".into())];
+                        if let Some(members) = self.group_members.get(gid) {
+                            for m in members {
+                                if m.user_id != own_id {
+                                    candidates.push((m.user_id.clone(), m.display_name.clone()));
+                                }
+                            }
+                        }
+                        let q_lower = query.to_lowercase();
+                        let filtered: Vec<(String, String)> = candidates
+                            .into_iter()
+                            .filter(|(_, n)| {
+                                q_lower.is_empty() || n.to_lowercase().contains(&q_lower)
+                            })
+                            .take(7)
+                            .collect();
+
+                        if !filtered.is_empty() {
+                            let mut picked: Option<(String, String)> = None;
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgb(245, 249, 255))
+                                .stroke(egui::Stroke::new(1.0_f32, C_SELF_BORDER))
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.colored_label(
+                                            C_MUTED,
+                                            egui::RichText::new("Tag thành viên:").small(),
+                                        );
+                                        for (uid, name) in &filtered {
+                                            let label = if uid == "-1" {
+                                                "@All".to_string()
+                                            } else {
+                                                format!("@{name}")
+                                            };
+                                            if ui.small_button(&label).clicked() {
+                                                picked = Some((uid.clone(), name.clone()));
+                                            }
+                                        }
+                                    });
+                                });
+                            ui.add_space(6.0);
+                            if let Some((uid, name)) = picked {
+                                let label = format!("@{name}");
+                                self.composer_text.truncate(at_byte);
+                                self.composer_text.push_str(&label);
+                                self.composer_text.push(' ');
+                                self.pending_mentions.push((uid, label));
+                            }
+                        }
                     }
+                }
 
-                    for m in &self.messages {
-                        let align = if m.is_self {
-                            egui::Layout::right_to_left(egui::Align::TOP)
-                        } else {
-                            egui::Layout::left_to_right(egui::Align::TOP)
-                        };
+                let can_send = self.active_thread.is_some() && self.state.status == "online";
+                let mut send_now = false;
 
-                        ui.with_layout(align, |ui| {
-                            let bubble_bg = if m.is_self {
-                                egui::Color32::from_rgb(219, 234, 254)
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(can_send, |ui| {
+                        if ui
+                            .button("Gửi tệp")
+                            .on_hover_text("Chọn tối đa 5 ảnh/tệp (≤ 25 MB/tệp)")
+                            .clicked()
+                        {
+                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                if let Some((tt, tid, _)) = self.active_thread.clone() {
+                                    let limited: Vec<_> = paths.into_iter().take(5).collect();
+                                    self.toast(format!("Đang gửi {} tệp...", limited.len()));
+                                    self.spawn_task(ctx, move |api, tx| {
+                                        for p in limited {
+                                            match api.send_attachment(tt, &tid, &p) {
+                                                Ok(name) => {
+                                                    let _ = tx.send(UiEvent::Toast(format!(
+                                                        "Đã gửi {name}"
+                                                    )));
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx.send(UiEvent::Toast(format!(
+                                                        "Gửi tệp lỗi: {e}"
+                                                    )));
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+
+                        let enter_no_shift = ui.input(|i| {
+                            i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                        });
+                        let te = ui.add(
+                            egui::TextEdit::multiline(&mut self.composer_text)
+                                .desired_rows(2)
+                                .margin(egui::Margin::symmetric(10, 7))
+                                .desired_width((ui.available_width() - 78.0).max(140.0))
+                                .hint_text(
+                                    "Nhập tin nhắn... (@ để tag nhóm, Enter gửi, Shift+Enter xuống dòng)",
+                                ),
+                        );
+                        if te.has_focus() && enter_no_shift {
+                            if self.composer_text.ends_with('\n') {
+                                self.composer_text.pop();
+                            }
+                            send_now = true;
+                        }
+                        if primary_button(ui, "Gửi").clicked() {
+                            send_now = true;
+                        }
+                    });
+                });
+
+                if send_now {
+                    self.send_current_text(ctx);
+                }
+            });
+
+        // Central scrollable message feed on soft cool canvas
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(C_BG_CHAT)
+                    .inner_margin(egui::Margin::symmetric(18, 12)),
+            )
+            .show(ctx, |ui| {
+                let mut action_reply: Option<(String, String, String)> = None;
+                let mut action_react: Option<(String, String)> = None;
+                let mut action_undo: Option<String> = None;
+                let mut action_copy: Option<String> = None;
+                let mut toggle_actions: Option<String> = None;
+                let mut load_older = false;
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.has_more_history {
+                            ui.vertical_centered(|ui| {
+                                if ui.button("Tải thêm tin cũ").clicked() {
+                                    load_older = true;
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
+
+                        let mut last_day = String::new();
+
+                        for m in &self.messages {
+                            // Date separator pill when day changes
+                            let day_label = format_day(m.ts);
+                            if !day_label.is_empty() && day_label != last_day {
+                                last_day = day_label.clone();
+                                ui.add_space(6.0);
+                                ui.vertical_centered(|ui| {
+                                    egui::Frame::NONE
+                                        .fill(egui::Color32::from_rgb(218, 226, 237))
+                                        .corner_radius(10.0)
+                                        .inner_margin(egui::Margin::symmetric(10, 3))
+                                        .show(ui, |ui| {
+                                            ui.colored_label(
+                                                C_MUTED,
+                                                egui::RichText::new(&day_label).small().strong(),
+                                            );
+                                        });
+                                });
+                                ui.add_space(8.0);
+                            }
+
+                            let align = if m.is_self {
+                                egui::Layout::right_to_left(egui::Align::TOP)
                             } else {
-                                egui::Color32::WHITE
+                                egui::Layout::left_to_right(egui::Align::TOP)
                             };
 
-                            egui::Frame::NONE
-                                .fill(bubble_bg)
-                                .stroke(egui::Stroke::new(
-                                    1.0_f32,
-                                    egui::Color32::from_rgb(219, 228, 240),
-                                ))
-                                .corner_radius(10.0)
-                                .inner_margin(egui::Margin::symmetric(10, 7))
-                                .show(ui, |ui| {
-                                    ui.set_max_width(520.0);
-                                    ui.with_layout(
-                                        egui::Layout::top_down(egui::Align::LEFT),
-                                        |ui| {
-                                            if !m.is_self
-                                                && m.thread_type == 1
-                                                && !m.sender_name.is_empty()
-                                            {
-                                                ui.colored_label(
-                                                    egui::Color32::from_rgb(0, 104, 255),
-                                                    egui::RichText::new(&m.sender_name).small().strong(),
-                                                );
-                                            }
+                            let is_expanded = self
+                                .expanded_action_msg_id
+                                .as_deref()
+                                == Some(m.msg_id.as_str());
 
-                                            if m.deleted {
-                                                ui.colored_label(
-                                                    egui::Color32::GRAY,
-                                                    "Tin nhắn đã bị thu hồi",
-                                                );
-                                            } else {
-                                                if let Some(q) = &m.quote {
-                                                    egui::Frame::NONE
-                                                        .fill(egui::Color32::from_rgb(241, 245, 249))
-                                                        .inner_margin(egui::Margin::symmetric(6, 4))
-                                                        .corner_radius(4.0)
-                                                        .show(ui, |ui| {
-                                                            ui.small(format!(
-                                                                "{}: {}",
-                                                                q.sender_name,
-                                                                truncate_chars(&q.text, 60)
-                                                            ));
-                                                        });
+                            ui.with_layout(align, |ui| {
+                                let (bubble_bg, bubble_border) = if m.is_self {
+                                    (C_SELF_BUBBLE, C_SELF_BORDER)
+                                } else {
+                                    (C_SURFACE, C_BORDER)
+                                };
+
+                                let bubble_resp = egui::Frame::NONE
+                                    .fill(bubble_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, bubble_border))
+                                    .corner_radius(12.0)
+                                    .inner_margin(egui::Margin::symmetric(12, 9))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(540.0);
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                if !m.is_self
+                                                    && m.thread_type == 1
+                                                    && !m.sender_name.is_empty()
+                                                {
+                                                    ui.colored_label(
+                                                        C_PRIMARY,
+                                                        egui::RichText::new(&m.sender_name)
+                                                            .small()
+                                                            .strong(),
+                                                    );
+                                                    ui.add_space(2.0);
                                                 }
 
-                                                if !m.text.is_empty() {
-                                                    ui.label(&m.text);
-                                                }
-                                                if !m.url.is_empty() && m.url.starts_with("https://") {
-                                                    let lbl = if m.kind == "image" {
-                                                        "Xem ảnh đính kèm".to_string()
-                                                    } else if !m.file_name.is_empty() {
-                                                        format!("Mở tệp: {}", m.file_name)
-                                                    } else {
-                                                        m.url.clone()
-                                                    };
-                                                    ui.hyperlink_to(lbl, &m.url);
-                                                } else if m.text.is_empty() && !m.file_name.is_empty() {
-                                                    ui.label(format!("[Tệp] {}", m.file_name));
-                                                }
-
-                                                if !m.reactions.is_empty() {
-                                                    ui.horizontal(|ui| {
-                                                        for r in &m.reactions {
-                                                            let name = reaction_label(&r.icon);
-                                                            ui.small(format!("[{name} {}]", r.count));
-                                                        }
-                                                    });
-                                                }
-
-                                                // Compact action row
-                                                ui.horizontal(|ui| {
-                                                    ui.small(format_ts(m.ts));
-                                                    if ui.small_button("Trả lời").clicked() {
-                                                        let who = if m.is_self {
-                                                            "Bạn".to_string()
-                                                        } else {
-                                                            m.sender_name.clone()
-                                                        };
-                                                        let body = if !m.text.is_empty() {
-                                                            m.text.clone()
-                                                        } else {
-                                                            m.file_name.clone()
-                                                        };
-                                                        action_reply =
-                                                            Some((m.msg_id.clone(), who, body));
+                                                if m.deleted {
+                                                    ui.colored_label(
+                                                        C_MUTED,
+                                                        egui::RichText::new(
+                                                            "Tin nhắn đã bị thu hồi",
+                                                        )
+                                                        .italics(),
+                                                    );
+                                                } else {
+                                                    if let Some(q) = &m.quote {
+                                                        egui::Frame::NONE
+                                                            .fill(egui::Color32::from_rgba_premultiplied(
+                                                                0, 104, 255, 16,
+                                                            ))
+                                                            .corner_radius(6.0)
+                                                            .inner_margin(egui::Margin::symmetric(
+                                                                8, 5,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                ui.colored_label(
+                                                                    C_PRIMARY,
+                                                                    egui::RichText::new(
+                                                                        &q.sender_name,
+                                                                    )
+                                                                    .small()
+                                                                    .strong(),
+                                                                );
+                                                                ui.colored_label(
+                                                                    C_MUTED,
+                                                                    egui::RichText::new(
+                                                                        truncate_chars(&q.text, 65),
+                                                                    )
+                                                                    .small(),
+                                                                );
+                                                            });
+                                                        ui.add_space(4.0);
                                                     }
-                                                    if ui.small_button("Tim").clicked() {
-                                                        action_react = Some((
-                                                            m.msg_id.clone(),
-                                                            "/-heart".to_string(),
-                                                        ));
+
+                                                    if !m.text.is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new(&m.text)
+                                                                .color(C_TEXT),
+                                                        );
                                                     }
-                                                    if ui.small_button("Like").clicked() {
-                                                        action_react = Some((
-                                                            m.msg_id.clone(),
-                                                            "/-strong".to_string(),
-                                                        ));
-                                                    }
-                                                    if ui.small_button("Copy").clicked() {
-                                                        let c = if !m.text.is_empty() {
-                                                            m.text.clone()
+                                                    if !m.url.is_empty()
+                                                        && m.url.starts_with("https://")
+                                                    {
+                                                        let lbl = if m.kind == "image" {
+                                                            "Mở xem ảnh đính kèm".to_string()
+                                                        } else if !m.file_name.is_empty() {
+                                                            format!("Tệp: {}", m.file_name)
                                                         } else {
                                                             m.url.clone()
                                                         };
-                                                        if !c.is_empty() {
-                                                            action_copy = Some(c);
+                                                        ui.hyperlink_to(lbl, &m.url);
+                                                    } else if m.text.is_empty()
+                                                        && !m.file_name.is_empty()
+                                                    {
+                                                        ui.label(format!("[Tệp] {}", m.file_name));
+                                                    }
+
+                                                    if !m.reactions.is_empty() {
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            for r in &m.reactions {
+                                                                egui::Frame::NONE
+                                                                    .fill(C_SURFACE)
+                                                                    .stroke(egui::Stroke::new(
+                                                                        1.0_f32, C_BORDER,
+                                                                    ))
+                                                                    .corner_radius(10.0)
+                                                                    .inner_margin(
+                                                                        egui::Margin::symmetric(
+                                                                            6, 1,
+                                                                        ),
+                                                                    )
+                                                                    .show(ui, |ui| {
+                                                                        ui.small(format!(
+                                                                            "{} {}",
+                                                                            reaction_label(&r.icon),
+                                                                            r.count
+                                                                        ));
+                                                                    });
+                                                            }
+                                                        });
+                                                    }
+
+                                                    // Subtle footer: timestamp + tiny "..." trigger to keep bubbles clean
+                                                    ui.add_space(3.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.colored_label(
+                                                            C_MUTED,
+                                                            egui::RichText::new(format_hhmm(m.ts))
+                                                                .small(),
+                                                        );
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("•••")
+                                                                        .small()
+                                                                        .color(C_MUTED),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .on_hover_text("Thao tác tin nhắn")
+                                                            .clicked()
+                                                        {
+                                                            toggle_actions =
+                                                                Some(m.msg_id.clone());
                                                         }
-                                                    }
-                                                    if m.is_self && ui.small_button("Thu hồi").clicked() {
-                                                        action_undo = Some(m.msg_id.clone());
-                                                    }
-                                                });
-                                            }
-                                        },
-                                    );
-                                });
-                        });
-                        ui.add_space(6.0);
-                    }
+                                                    });
 
-                    if self.scroll_to_bottom {
-                        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                        self.scroll_to_bottom = false;
-                    }
-                });
+                                                    // Expanded action toolbar (only shown when user clicks "•••")
+                                                    if is_expanded {
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            if ui.small_button("Trả lời").clicked()
+                                                            {
+                                                                let who = if m.is_self {
+                                                                    "Bạn".to_string()
+                                                                } else {
+                                                                    m.sender_name.clone()
+                                                                };
+                                                                let body = if !m.text.is_empty() {
+                                                                    m.text.clone()
+                                                                } else {
+                                                                    m.file_name.clone()
+                                                                };
+                                                                action_reply = Some((
+                                                                    m.msg_id.clone(),
+                                                                    who,
+                                                                    body,
+                                                                ));
+                                                            }
+                                                            if ui.small_button("Tim").clicked() {
+                                                                action_react = Some((
+                                                                    m.msg_id.clone(),
+                                                                    "/-heart".to_string(),
+                                                                ));
+                                                            }
+                                                            if ui.small_button("Like").clicked() {
+                                                                action_react = Some((
+                                                                    m.msg_id.clone(),
+                                                                    "/-strong".to_string(),
+                                                                ));
+                                                            }
+                                                            if ui.small_button("Haha").clicked() {
+                                                                action_react = Some((
+                                                                    m.msg_id.clone(),
+                                                                    ":>".to_string(),
+                                                                ));
+                                                            }
+                                                            if ui.small_button("Copy").clicked() {
+                                                                let c = if !m.text.is_empty() {
+                                                                    m.text.clone()
+                                                                } else {
+                                                                    m.url.clone()
+                                                                };
+                                                                if !c.is_empty() {
+                                                                    action_copy = Some(c);
+                                                                }
+                                                            }
+                                                            if m.is_self
+                                                                && ui
+                                                                    .small_button("Thu hồi")
+                                                                    .clicked()
+                                                            {
+                                                                action_undo =
+                                                                    Some(m.msg_id.clone());
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    })
+                                    .response;
 
-            if load_older {
-                if let (Some((tt, tid, _)), Some(first)) =
-                    (self.active_thread.clone(), self.messages.first())
-                {
-                    let before_ts = first.ts;
-                    self.spawn_task(ctx, move |api, tx| {
-                        if let Ok(older) = api.get_messages(tt, &tid, Some(before_ts), 50) {
-                            let _ = tx.send(UiEvent::Messages {
-                                thread_type: tt,
-                                thread_id: tid,
-                                messages: older,
-                                prepend: true,
+                                // Right-click on bubble also toggles its action bar
+                                if bubble_resp.secondary_clicked() && !m.deleted {
+                                    toggle_actions = Some(m.msg_id.clone());
+                                }
                             });
+                            ui.add_space(6.0);
+                        }
+
+                        if self.scroll_to_bottom {
+                            ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                            self.scroll_to_bottom = false;
+                        }
+                    });
+
+                if let Some(mid) = toggle_actions {
+                    if self.expanded_action_msg_id.as_deref() == Some(mid.as_str()) {
+                        self.expanded_action_msg_id = None;
+                    } else {
+                        self.expanded_action_msg_id = Some(mid);
+                    }
+                }
+                if load_older {
+                    if let (Some((tt, tid, _)), Some(first)) =
+                        (self.active_thread.clone(), self.messages.first())
+                    {
+                        let before_ts = first.ts;
+                        self.spawn_task(ctx, move |api, tx| {
+                            if let Ok(older) = api.get_messages(tt, &tid, Some(before_ts), 50) {
+                                let _ = tx.send(UiEvent::Messages {
+                                    thread_type: tt,
+                                    thread_id: tid,
+                                    messages: older,
+                                    prepend: true,
+                                });
+                            }
+                        });
+                    }
+                }
+                if let Some(r) = action_reply {
+                    self.reply_target = Some(r);
+                    self.expanded_action_msg_id = None;
+                }
+                if let Some(txt) = action_copy {
+                    ctx.copy_text(txt);
+                    self.expanded_action_msg_id = None;
+                    self.toast("Đã sao chép tin nhắn.");
+                }
+                if let (Some((tt, tid, _)), Some((mid, icon))) =
+                    (self.active_thread.clone(), action_react)
+                {
+                    self.expanded_action_msg_id = None;
+                    self.spawn_task(ctx, move |api, tx| {
+                        match api.add_reaction(tt, &tid, &mid, &icon) {
+                            Ok(reactions) => {
+                                let _ = tx.send(UiEvent::Reaction {
+                                    msg_id: mid,
+                                    reactions,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(format!("Thả cảm xúc lỗi: {e}")));
+                            }
                         }
                     });
                 }
-            }
-            if let Some(r) = action_reply {
-                self.reply_target = Some(r);
-            }
-            if let Some(txt) = action_copy {
-                ctx.copy_text(txt);
-                self.toast("Đã sao chép tin nhắn.");
-            }
-            if let (Some((tt, tid, _)), Some((mid, icon))) =
-                (self.active_thread.clone(), action_react)
-            {
-                self.spawn_task(ctx, move |api, tx| {
-                    match api.add_reaction(tt, &tid, &mid, &icon) {
-                        Ok(reactions) => {
-                            let _ = tx.send(UiEvent::Reaction {
-                                msg_id: mid,
-                                reactions,
-                            });
+                if let (Some((tt, tid, _)), Some(mid)) = (self.active_thread.clone(), action_undo) {
+                    self.expanded_action_msg_id = None;
+                    self.spawn_task(ctx, move |api, tx| match api.undo_message(tt, &tid, &mid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::Undo { global_msg_id: mid });
                         }
                         Err(e) => {
-                            let _ = tx.send(UiEvent::Toast(format!("Thả cảm xúc lỗi: {e}")));
+                            let _ = tx.send(UiEvent::Toast(format!("Thu hồi lỗi: {e}")));
                         }
-                    }
-                });
-            }
-            if let (Some((tt, tid, _)), Some(mid)) = (self.active_thread.clone(), action_undo) {
-                self.spawn_task(ctx, move |api, tx| match api.undo_message(tt, &tid, &mid) {
-                    Ok(()) => {
-                        let _ = tx.send(UiEvent::Undo { global_msg_id: mid });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(UiEvent::Toast(format!("Thu hồi lỗi: {e}")));
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
     }
 
     /// Renders the Find-by-Phone modal dialog when open.
@@ -1111,23 +1532,29 @@ impl ZaloLiteApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                ui.set_min_width(340.0);
                 ui.horizontal(|ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.phone_input)
+                            .margin(egui::Margin::symmetric(10, 6))
+                            .desired_width(240.0)
                             .hint_text("Nhập SĐT (vd: 0912345678)..."),
                     );
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("Tìm").clicked() || enter {
+                    if primary_button(ui, "Tìm").clicked() || enter {
                         let phone = self.phone_input.trim().to_string();
                         if !phone.is_empty() {
                             self.phone_found = None;
-                            self.spawn_task(ctx, move |api, tx| match api.find_user_by_phone(&phone) {
-                                Ok(u) => {
-                                    let _ = tx.send(UiEvent::PhoneFound(u));
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(UiEvent::Toast(e));
+                            self.spawn_task(ctx, move |api, tx| {
+                                match api.find_user_by_phone(&phone) {
+                                    Ok(u) => {
+                                        let _ = tx.send(UiEvent::PhoneFound(u));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(UiEvent::Toast(e));
+                                    }
                                 }
                             });
                         }
@@ -1135,14 +1562,29 @@ impl ZaloLiteApp {
                 });
 
                 if let Some(u) = &self.phone_found {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&u.display_name).strong());
-                        ui.small(&u.phone);
-                        if ui.button("Nhắn tin").clicked() {
-                            open_chat = Some((u.user_id.clone(), u.display_name.clone()));
-                        }
-                    });
+                    ui.add_space(8.0);
+                    egui::Frame::NONE
+                        .fill(C_BG_CHAT)
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                draw_avatar(ui, &u.display_name, 36.0, false);
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(&u.display_name).strong());
+                                    ui.colored_label(C_MUTED, egui::RichText::new(&u.phone).small());
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if primary_button(ui, "Nhắn tin").clicked() {
+                                            open_chat =
+                                                Some((u.user_id.clone(), u.display_name.clone()));
+                                        }
+                                    },
+                                );
+                            });
+                        });
                 }
             });
 
@@ -1170,12 +1612,12 @@ impl eframe::App for ZaloLiteApp {
         if let Some(until) = self.toast_until {
             if Instant::now() < until {
                 egui::Area::new(egui::Id::new("toast_overlay"))
-                    .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
+                    .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -18.0])
                     .show(ctx, |ui| {
                         egui::Frame::NONE
                             .fill(egui::Color32::from_rgb(30, 41, 59))
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .corner_radius(10.0)
+                            .inner_margin(egui::Margin::symmetric(14, 9))
                             .show(ui, |ui| {
                                 ui.colored_label(egui::Color32::WHITE, &self.toast_text);
                             });
@@ -1213,7 +1655,7 @@ fn reaction_label(code: &str) -> &'static str {
     "+"
 }
 
-/// Formats a Unix millisecond timestamp as `HH:MM` (today) or `DD/MM HH:MM`.
+/// Formats a Unix millisecond timestamp concisely for the sidebar (`HH:MM` or `DD/MM`).
 fn format_ts(ts_ms: i64) -> String {
     if ts_ms <= 0 {
         return String::new();
@@ -1225,7 +1667,35 @@ fn format_ts(ts_ms: i64) -> String {
     if dt.date_naive() == now.date_naive() {
         dt.format("%H:%M").to_string()
     } else {
-        dt.format("%d/%m %H:%M").to_string()
+        dt.format("%d/%m").to_string()
+    }
+}
+
+/// Formats a Unix millisecond timestamp as `HH:MM` inside message bubbles.
+fn format_hhmm(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    Local
+        .timestamp_millis_opt(ts_ms)
+        .single()
+        .map(|dt| dt.format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// Formats a day separator label (`Hôm nay` or `DD/MM/YYYY`).
+fn format_day(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
+        return String::new();
+    };
+    let now = Local::now();
+    if dt.date_naive() == now.date_naive() {
+        "Hôm nay".to_string()
+    } else {
+        dt.format("%d/%m/%Y").to_string()
     }
 }
 
