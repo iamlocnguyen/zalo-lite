@@ -1,0 +1,19 @@
+{
+  "name": "zalo-lite",
+  "version": "0.1.0",
+  "description": "Lightweight Windows desktop client for Zalo built with Node.js, zca-js, node:sqlite, and Vanilla UI in Edge app-mode",
+  "type": "module",
+  "main": "src/launch.js",
+  "scripts": {
+    "start": "node --max-old-space-size=160 src/launch.js",
+    "server": "node --max-old-space-size=160 src/server.js",
+    "check": "node --check src/config.js src/security/dpapi.js src/db/store.js src/zalo/client.js src/server.js src/launch.js"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "ws": "8.23.2",
+    "zca-js": "2.4.0"
+  }
+}

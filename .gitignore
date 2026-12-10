@@ -1,0 +1,15 @@
+# Project memory (internal, never commit)
+.project-memory/
+
+# Dependencies
+node_modules/
+
+# Local runtime data & secrets (normally stored in %LOCALAPPDATA%\ZaloLite)
+*.db
+*.db-wal
+*.db-shm
+*.enc
+*.log
+session.json
+cookies.json
+qr.png

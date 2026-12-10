@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zalo Lite</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Login / QR Overlay -->
+  <div id="auth-screen" class="auth-screen">
+    <div class="auth-card">
+      <div class="brand-badge">ZL</div>
+      <h1>Zalo Lite</h1>
+      <p id="auth-status" class="auth-status">Đang khởi động...</p>
+
+      <div id="qr-box" class="qr-box hidden">
+        <img id="qr-img" alt="Mã QR đăng nhập Zalo" />
+      </div>
+
+      <div class="auth-actions">
+        <button id="btn-start-qr" class="btn primary">Tạo mã QR đăng nhập</button>
+        <button id="btn-cancel-qr" class="btn secondary hidden">Hủy QR</button>
+        <button id="btn-reconnect-auth" class="btn secondary hidden">Thử kết nối lại</button>
+      </div>
+      <p class="auth-hint">
+        Dùng Zalo trên điện thoại để quét mã QR. Phiên đăng nhập được mã hóa Windows DPAPI cục bộ.
+      </p>
+    </div>
+  </div>
+
+  <!-- Main Chat Workspace -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <header class="sidebar-header">
+        <div class="me-info">
+          <div id="me-avatar" class="avatar">Z</div>
+          <div class="me-meta">
+            <div id="me-name" class="me-name">Zalo Lite</div>
+            <div id="conn-badge" class="conn-badge online">Trực tuyến</div>
+          </div>
+        </div>
+        <div class="sidebar-tools">
+          <button id="btn-find-phone" class="icon-btn" title="Tìm người qua số điện thoại">📞</button>
+          <button id="btn-sync-msgs" class="icon-btn" title="Đồng bộ tin nhắn 14 ngày từ điện thoại (xếp theo thời gian)">⬇</button>
+          <button id="btn-sync" class="icon-btn" title="Đồng bộ bạn bè & nhóm">↻</button>
+          <button id="btn-logout" class="icon-btn danger" title="Đăng xuất">⎋</button>
+        </div>
+      </header>
+
+      <div id="status-banner" class="status-banner hidden">
+        <span id="status-banner-text"></span>
+        <button id="btn-reconnect-banner" class="btn-mini">Kết nối lại</button>
+      </div>
+
+      <div class="search-wrap">
+        <input id="search-input" type="search" placeholder="Tìm bạn bè hoặc nhóm..." autocomplete="off" />
+      </div>
+
+      <ul id="conv-list" class="conv-list"></ul>
+    </aside>
+
+    <main class="chat-main">
+      <header id="chat-header" class="chat-header">
+        <div class="chat-header-row">
+          <div>
+            <div id="chat-title" class="chat-title">Chọn một hội thoại để bắt đầu</div>
+            <div class="chat-subrow">
+              <div id="chat-subtitle" class="chat-subtitle"></div>
+              <div id="typing-indicator" class="typing-indicator hidden">Đang soạn tin...</div>
+            </div>
+          </div>
+          <button id="btn-toggle-msg-search" class="icon-btn" title="Tìm nội dung tin nhắn (Ctrl+F)">🔍</button>
+        </div>
+        <div id="msg-search-panel" class="msg-search-panel hidden">
+          <div class="msg-search-bar">
+            <input id="msg-search-input" type="search" placeholder="Nhập từ khóa tìm tin nhắn..." autocomplete="off" />
+            <label class="msg-search-scope">
+              <input id="msg-search-global" type="checkbox" />
+              <span>Tất cả hội thoại</span>
+            </label>
+            <button id="btn-close-msg-search" class="btn-mini">✕</button>
+          </div>
+          <ul id="msg-search-results" class="msg-search-results hidden"></ul>
+        </div>
+      </header>
+
+      <section id="msg-area" class="msg-area">
+        <div id="load-more-wrap" class="load-more-wrap hidden">
+          <button id="btn-load-more" class="btn-mini">Tải thêm tin cũ</button>
+        </div>
+        <div id="msg-list" class="msg-list"></div>
+      </section>
+
+      <div id="reply-bar" class="reply-bar hidden">
+        <div class="reply-bar-body">
+          <div id="reply-bar-sender" class="reply-bar-sender"></div>
+          <div id="reply-bar-text" class="reply-bar-text"></div>
+        </div>
+        <button id="btn-cancel-reply" class="btn-mini" title="Hủy trả lời">✕</button>
+      </div>
+
+      <div class="composer-wrap">
+        <div id="mention-popup" class="mention-popup hidden"></div>
+        <footer class="composer">
+          <input id="file-input" type="file" multiple class="hidden" />
+          <button id="btn-attach" class="icon-btn" title="Gửi ảnh hoặc tệp (tối đa 25 MB, hỗ trợ dán Ctrl+V hoặc kéo-thả)" disabled>📎</button>
+          <textarea id="msg-input" rows="1" placeholder="Nhập tin nhắn... (@ để tag trong nhóm, Ctrl+V dán ảnh, Enter để gửi)" disabled></textarea>
+          <button id="btn-send" class="btn primary" disabled>Gửi</button>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+  <!-- Forward Modal -->
+  <div id="forward-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <strong>Chuyển tiếp tin nhắn (tối đa 5)</strong>
+        <button id="btn-close-forward" class="btn-mini">✕</button>
+      </div>
+      <input id="forward-search" type="search" class="modal-search" placeholder="Tìm người nhận hoặc nhóm..." autocomplete="off" />
+      <ul id="forward-list" class="forward-list"></ul>
+      <div class="modal-footer">
+        <span id="forward-count" class="muted-text">Đã chọn: 0/5</span>
+        <button id="btn-confirm-forward" class="btn primary" disabled>Chuyển tiếp</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Find User by Phone Modal -->
+  <div id="phone-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <strong>Tìm người qua số điện thoại</strong>
+        <button id="btn-close-phone" class="btn-mini">✕</button>
+      </div>
+      <div class="phone-search-row">
+        <input id="phone-input" type="tel" class="modal-search" placeholder="Nhập SĐT (vd: 0912345678)..." autocomplete="off" />
+        <button id="btn-submit-phone" class="btn primary">Tìm</button>
+      </div>
+      <div id="phone-result" class="phone-result hidden"></div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox -->
+  <div id="lightbox" class="lightbox hidden">
+    <img id="lightbox-img" alt="Xem ảnh phóng to" />
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
