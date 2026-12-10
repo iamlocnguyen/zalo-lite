@@ -231,7 +231,8 @@ struct ZaloLiteApp {
     scroll_to_bottom: bool,
 
     composer_text: String,
-    pending_mentions: Vec<(String, String)>, // (uid, "@DisplayName")
+    reply_target: Option<(String, String, String)>, // (msgId, senderName, preview)
+    pending_mentions: Vec<(String, String)>,        // (uid, "@DisplayName")
     group_members: HashMap<String, Vec<GroupMember>>,
     typing_until: Option<Instant>,
 
@@ -273,6 +274,7 @@ impl ZaloLiteApp {
             has_more_history: false,
             scroll_to_bottom: false,
             composer_text: String::new(),
+            reply_target: None,
             pending_mentions: Vec::new(),
             group_members: HashMap::new(),
             typing_until: None,
@@ -326,6 +328,7 @@ impl ZaloLiteApp {
     ) {
         self.active_thread = Some((thread_type, thread_id.clone(), name));
         self.messages.clear();
+        self.reply_target = None;
         self.pending_mentions.clear();
         self.typing_until = None;
         self.has_more_history = false;
@@ -524,11 +527,13 @@ impl ZaloLiteApp {
             }
         }
 
+        let quote_id = self.reply_target.as_ref().map(|(id, _, _)| id.clone());
         self.composer_text.clear();
         self.pending_mentions.clear();
+        self.reply_target = None;
 
         self.spawn_task(ctx, move |api, tx| {
-            if let Err(e) = api.send_text(tt, &tid, &clean, &mentions, None) {
+            if let Err(e) = api.send_text(tt, &tid, &clean, &mentions, quote_id.as_deref()) {
                 let _ = tx.send(UiEvent::Toast(format!("Gửi thất bại: {e}")));
             }
         });
@@ -930,6 +935,37 @@ impl ZaloLiteApp {
                     .inner_margin(egui::Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| {
+                // Sleek SaaS reply preview banner when replying to a message
+                if let Some((_, sender, prev)) = self.reply_target.clone() {
+                    egui::Frame::NONE
+                        .fill(C_PRIMARY_SOFT)
+                        .stroke(egui::Stroke::new(1.0_f32, C_SELF_BORDER))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    C_PRIMARY,
+                                    egui::RichText::new(format!(
+                                        "Phản hồi {sender}: {}",
+                                        truncate_chars(&prev, 68)
+                                    ))
+                                    .small()
+                                    .strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ghost_button(ui, "Hủy").clicked() {
+                                            self.reply_target = None;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+
                 // Silent @mention pills only appear when user actually types '@' in a group
                 if let Some((1, gid, _)) = &self.active_thread {
                     if let Some((at_byte, query)) = detect_mention_query(&self.composer_text) {
@@ -1065,6 +1101,8 @@ impl ZaloLiteApp {
             .show(ctx, |ui| {
                 let mut load_older = false;
                 let mut copy_text: Option<String> = None;
+                let mut action_reply: Option<(String, String, String)> = None;
+                let mut action_undo: Option<String> = None;
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false; 2])
@@ -1146,6 +1184,35 @@ impl ZaloLiteApp {
                                                         .italics(),
                                                     );
                                                 } else {
+                                                    if let Some(q) = &m.quote {
+                                                        egui::Frame::NONE
+                                                            .fill(egui::Color32::from_rgba_premultiplied(
+                                                                0, 104, 255, 16,
+                                                            ))
+                                                            .corner_radius(6.0)
+                                                            .inner_margin(egui::Margin::symmetric(
+                                                                8, 5,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                ui.colored_label(
+                                                                    C_PRIMARY,
+                                                                    egui::RichText::new(
+                                                                        &q.sender_name,
+                                                                    )
+                                                                    .small()
+                                                                    .strong(),
+                                                                );
+                                                                ui.colored_label(
+                                                                    C_SUBTEXT,
+                                                                    egui::RichText::new(
+                                                                        truncate_chars(&q.text, 65),
+                                                                    )
+                                                                    .small(),
+                                                                );
+                                                            });
+                                                        ui.add_space(5.0);
+                                                    }
+
                                                     if !m.text.is_empty() {
                                                         ui.label(
                                                             egui::RichText::new(&m.text)
@@ -1170,20 +1237,59 @@ impl ZaloLiteApp {
                                                     }
 
                                                     ui.add_space(3.0);
-                                                    ui.colored_label(
-                                                        C_MUTED,
-                                                        egui::RichText::new(format_hhmm(m.ts))
-                                                            .small(),
-                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        ui.colored_label(
+                                                            C_MUTED,
+                                                            egui::RichText::new(format_hhmm(m.ts))
+                                                                .small(),
+                                                        );
+                                                        if ghost_button(ui, "Phản hồi").clicked() {
+                                                            let who = if m.is_self {
+                                                                "Bạn".to_string()
+                                                            } else if !m.sender_name.is_empty() {
+                                                                m.sender_name.clone()
+                                                            } else {
+                                                                "Người gửi".to_string()
+                                                            };
+                                                            let body = if !m.text.is_empty() {
+                                                                m.text.clone()
+                                                            } else {
+                                                                m.file_name.clone()
+                                                            };
+                                                            action_reply =
+                                                                Some((m.msg_id.clone(), who, body));
+                                                        }
+                                                        if m.is_self
+                                                            && ghost_button(ui, "Thu hồi").clicked()
+                                                        {
+                                                            action_undo = Some(m.msg_id.clone());
+                                                        }
+                                                    });
                                                 }
                                             },
                                         );
                                     })
                                     .response;
 
-                                // Subtle right-click copy without cluttering bubbles with buttons
+                                // Right-click context menu: Phản hồi / Sao chép / Thu hồi
                                 resp.context_menu(|ui| {
                                     if !m.deleted {
+                                        if ui.button("Phản hồi").clicked() {
+                                            let who = if m.is_self {
+                                                "Bạn".to_string()
+                                            } else if !m.sender_name.is_empty() {
+                                                m.sender_name.clone()
+                                            } else {
+                                                "Người gửi".to_string()
+                                            };
+                                            let body = if !m.text.is_empty() {
+                                                m.text.clone()
+                                            } else {
+                                                m.file_name.clone()
+                                            };
+                                            action_reply = Some((m.msg_id.clone(), who, body));
+                                            ui.close_menu();
+                                        }
                                         let content = if !m.text.is_empty() {
                                             m.text.clone()
                                         } else {
@@ -1191,6 +1297,10 @@ impl ZaloLiteApp {
                                         };
                                         if !content.is_empty() && ui.button("Sao chép").clicked() {
                                             copy_text = Some(content);
+                                            ui.close_menu();
+                                        }
+                                        if m.is_self && ui.button("Thu hồi tin nhắn").clicked() {
+                                            action_undo = Some(m.msg_id.clone());
                                             ui.close_menu();
                                         }
                                     }
@@ -1205,6 +1315,19 @@ impl ZaloLiteApp {
                         }
                     });
 
+                if let Some(r) = action_reply {
+                    self.reply_target = Some(r);
+                }
+                if let (Some((tt, tid, _)), Some(mid)) = (self.active_thread.clone(), action_undo) {
+                    self.spawn_task(ctx, move |api, tx| match api.undo_message(tt, &tid, &mid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::Undo { global_msg_id: mid });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(format!("Thu hồi lỗi: {e}")));
+                        }
+                    });
+                }
                 if let Some(txt) = copy_text {
                     ctx.copy_text(txt);
                     self.toast("Đã sao chép tin nhắn.");
