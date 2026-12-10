@@ -1052,7 +1052,8 @@ export class ZaloClientManager extends EventEmitter {
 
     const msgObj = {
       msgId,
-      cliMsgId: msgId,
+      // Leave cliMsgId empty so selfListen's real server cliMsgId is never clobbered
+      cliMsgId: "",
       threadId: cleanThreadId,
       threadType: numType,
       senderId: this.account.userId,
@@ -1150,7 +1151,7 @@ export class ZaloClientManager extends EventEmitter {
       throw err;
     }
 
-    const target = this.store.getMessageById(this.account.userId, numType, cleanThreadId, cleanMsgId);
+    let target = this.store.getMessageById(this.account.userId, numType, cleanThreadId, cleanMsgId);
     if (!target) {
       const err = new Error("Không tìm thấy tin nhắn.");
       err.statusCode = 404;
@@ -1160,6 +1161,13 @@ export class ZaloClientManager extends EventEmitter {
       const err = new Error("Chỉ có thể thu hồi tin nhắn do chính bạn gửi.");
       err.statusCode = 403;
       throw err;
+    }
+
+    // If selfListen hasn't arrived yet with the real server cliMsgId, wait briefly and re-read
+    if (!target.cliMsgId || target.cliMsgId === target.msgId) {
+      await sleep(450);
+      const refreshed = this.store.getMessageById(this.account.userId, numType, cleanThreadId, cleanMsgId);
+      if (refreshed) target = refreshed;
     }
 
     const api = this.api;
@@ -1175,7 +1183,11 @@ export class ZaloClientManager extends EventEmitter {
         code: cause?.code,
         message: cause?.message || String(cause),
       });
-      const err = new Error(cause?.message || "Zalo từ chối thu hồi tin nhắn này.");
+      const isCode112 = Number(cause?.code) === 112;
+      const friendlyMsg = isCode112
+        ? "Zalo từ chối thu hồi (mã 112: tin nhắn cũ gửi trước khi sửa lỗi thiếu cliMsgId hoặc đã quá hạn thu hồi)."
+        : (cause?.message || "Zalo từ chối thu hồi tin nhắn này.");
+      const err = new Error(friendlyMsg);
       err.statusCode = 502;
       throw err;
     }
@@ -1360,7 +1372,8 @@ export class ZaloClientManager extends EventEmitter {
 
     const msgObj = {
       msgId,
-      cliMsgId: msgId,
+      // Leave cliMsgId empty so selfListen's real server cliMsgId is never clobbered
+      cliMsgId: "",
       threadId: cleanThreadId,
       threadType: numType,
       senderId: this.account.userId,

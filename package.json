@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node --max-old-space-size=160 src/launch.js",
     "server": "node --max-old-space-size=160 src/server.js",
-    "check": "node --check src/config.js src/security/dpapi.js src/db/store.js src/zalo/client.js src/server.js src/launch.js"
+    "check": "node --check src/config.js src/security/dpapi.js src/db/store.js src/zalo/client.js src/zalo/features.js src/zalo/features/shared.js src/zalo/features/conversations.js src/zalo/features/groups.js src/zalo/features/board.js src/zalo/features/friends.js src/zalo/features/media.js src/zalo/features/account.js src/server.js src/launch.js"
   },
   "engines": {
     "node": ">=22.13.0"

@@ -130,6 +130,12 @@ export class ChatStore {
     if (!convCols.has("muted")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN muted INTEGER NOT NULL DEFAULT 0");
     }
+    if (!convCols.has("archived")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!convCols.has("auto_delete_ms")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN auto_delete_ms INTEGER NOT NULL DEFAULT 0");
+    }
 
     this._stmts = {
       upsertConversation: this.db.prepare(`
@@ -200,6 +206,66 @@ export class ChatStore {
         SET muted = ?
         WHERE account_id = ? AND thread_type = ? AND thread_id = ?
       `),
+      setArchived: this.db.prepare(`
+        UPDATE conversations
+        SET archived = ?
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+      `),
+      setAutoDelete: this.db.prepare(`
+        UPDATE conversations
+        SET auto_delete_ms = ?
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+      `),
+      renameConversation: this.db.prepare(`
+        UPDATE conversations
+        SET name = ?, updated_at = ?
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+      `),
+      deleteThreadMessages: this.db.prepare(`
+        DELETE FROM messages
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+      `),
+      resetConversationPreview: this.db.prepare(`
+        UPDATE conversations
+        SET last_message_preview = '', unread_count = 0, updated_at = ?
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+      `),
+      deleteConversationRow: this.db.prepare(`
+        DELETE FROM conversations
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+      `),
+      getLatestMessage: this.db.prepare(`
+        SELECT thread_type, thread_id, msg_id, cli_msg_id, sender_id, sender_name,
+               ts, is_self, kind, text, msg_type
+        FROM messages
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+        ORDER BY ts DESC, msg_id DESC
+        LIMIT 1
+      `),
+      getSharedImages: this.db.prepare(`
+        SELECT msg_id, sender_name, ts, kind, text, url, thumb, file_name
+        FROM messages
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+          AND deleted = 0 AND kind = 'image' AND (url != '' OR thumb != '')
+        ORDER BY ts DESC
+        LIMIT ?
+      `),
+      getSharedFiles: this.db.prepare(`
+        SELECT msg_id, sender_name, ts, kind, text, url, thumb, file_name
+        FROM messages
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+          AND deleted = 0 AND kind IN ('file', 'video', 'voice')
+        ORDER BY ts DESC
+        LIMIT ?
+      `),
+      getSharedLinks: this.db.prepare(`
+        SELECT msg_id, sender_name, ts, kind, text, url, thumb, file_name
+        FROM messages
+        WHERE account_id = ? AND thread_type = ? AND thread_id = ?
+          AND deleted = 0 AND (kind = 'link' OR text LIKE '%http://%' OR text LIKE '%https://%')
+        ORDER BY ts DESC
+        LIMIT ?
+      `),
       deleteMessageLocal: this.db.prepare(`
         DELETE FROM messages
         WHERE account_id = ? AND thread_type = ? AND thread_id = ? AND msg_id = ?
@@ -210,13 +276,13 @@ export class ChatStore {
         WHERE account_id = ? AND thread_type = ? AND thread_id = ?
       `),
       listConversationsAll: this.db.prepare(`
-        SELECT thread_type, thread_id, name, avatar_url, last_message_preview, last_message_ts, unread_count, pinned, muted
+        SELECT thread_type, thread_id, name, avatar_url, last_message_preview, last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms
         FROM conversations
         WHERE account_id = ?
         ORDER BY pinned DESC, last_message_ts DESC, name COLLATE NOCASE ASC
       `),
       listConversationsSearch: this.db.prepare(`
-        SELECT thread_type, thread_id, name, avatar_url, last_message_preview, last_message_ts, unread_count, pinned, muted
+        SELECT thread_type, thread_id, name, avatar_url, last_message_preview, last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms
         FROM conversations
         WHERE account_id = ? AND (name LIKE ? OR thread_id LIKE ?)
         ORDER BY pinned DESC, last_message_ts DESC, name COLLATE NOCASE ASC
@@ -384,11 +450,12 @@ export class ChatStore {
     );
 
     const inserted = res.changes > 0;
-    if (!inserted && options.live && msg.cliMsgId) {
+    const incomingCliId = String(msg.cliMsgId || "");
+    if (!inserted && options.live && incomingCliId && incomingCliId !== msgId) {
       // Refresh real server cliMsgId/msgType/propertyExt when selfListen echoes back our own sent message
       this._stmts.refreshMessageMeta.run(
-        String(msg.cliMsgId),
-        String(msg.cliMsgId),
+        incomingCliId,
+        incomingCliId,
         String(msg.msgType || ""),
         String(msg.msgType || ""),
         JSON.stringify(msg),
@@ -503,6 +570,142 @@ export class ChatStore {
   }
 
   /**
+   * Sets archived flag on a conversation.
+   *
+   * @param {string} accountId - Current Zalo user ID.
+   * @param {number} threadType - Zalo ThreadType.
+   * @param {string} threadId - Target conversation ID.
+   * @param {boolean} archived - Whether the conversation is archived.
+   * @returns {void}
+   */
+  setConversationArchived(accountId, threadType, threadId, archived) {
+    this._stmts.setArchived.run(archived ? 1 : 0, String(accountId), Number(threadType), String(threadId));
+  }
+
+  /**
+   * Persists the disappearing-message TTL (milliseconds, 0 = disabled) on a conversation.
+   *
+   * @param {string} accountId - Current Zalo user ID.
+   * @param {number} threadType - Zalo ThreadType.
+   * @param {string} threadId - Target conversation ID.
+   * @param {number} ttlMs - Auto-delete duration in milliseconds (0 = off).
+   * @returns {void}
+   */
+  setConversationAutoDelete(accountId, threadType, threadId, ttlMs) {
+    this._stmts.setAutoDelete.run(Number(ttlMs) || 0, String(accountId), Number(threadType), String(threadId));
+  }
+
+  /**
+   * Updates the cached display name of a conversation (e.g., after renaming a group or friend alias).
+   *
+   * @param {string} accountId - Current Zalo user ID.
+   * @param {number} threadType - Zalo ThreadType.
+   * @param {string} threadId - Target conversation ID.
+   * @param {string} newName - Updated display name.
+   * @returns {void}
+   */
+  renameConversation(accountId, threadType, threadId, newName) {
+    this._stmts.renameConversation.run(
+      String(newName || "").trim(),
+      Date.now(),
+      String(accountId),
+      Number(threadType),
+      String(threadId),
+    );
+  }
+
+  /**
+   * Clears local messages for a conversation and optionally removes the conversation row itself.
+   *
+   * @param {string} accountId - Current Zalo user ID.
+   * @param {number} threadType - Zalo ThreadType.
+   * @param {string} threadId - Target conversation ID.
+   * @param {boolean} [removeConversation] - When true, also removes the conversation from sidebar.
+   * @returns {void}
+   */
+  deleteConversationHistoryLocal(accountId, threadType, threadId, removeConversation = false) {
+    const uid = String(accountId);
+    const type = Number(threadType);
+    const tid = String(threadId);
+    this.db.exec("BEGIN");
+    try {
+      this._stmts.deleteThreadMessages.run(uid, type, tid);
+      if (removeConversation) {
+        this._stmts.deleteConversationRow.run(uid, type, tid);
+      } else {
+        this._stmts.resetConversationPreview.run(Date.now(), uid, type, tid);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /**
+   * Returns the latest stored message in a conversation (used for `deleteChat` and `sendSeenEvent`).
+   *
+   * @param {string} accountId - Current Zalo user ID.
+   * @param {number} threadType - Zalo ThreadType.
+   * @param {string} threadId - Conversation ID.
+   * @returns {object | null} Latest message row or null if empty.
+   */
+  getLatestMessage(accountId, threadType, threadId) {
+    const r = this._stmts.getLatestMessage.get(String(accountId), Number(threadType), String(threadId));
+    if (!r) return null;
+    return {
+      threadType: r.thread_type,
+      threadId: r.thread_id,
+      msgId: r.msg_id,
+      cliMsgId: r.cli_msg_id,
+      senderId: r.sender_id,
+      senderName: r.sender_name,
+      ts: r.ts,
+      isSelf: Boolean(r.is_self),
+      kind: r.kind,
+      text: r.text,
+      msgType: r.msg_type,
+    };
+  }
+
+  /**
+   * Queries shared media (images, files, or links) directly from local SQLite for the Info Drawer.
+   *
+   * @param {string} accountId - Current Zalo user ID.
+   * @param {number} threadType - Zalo ThreadType.
+   * @param {string} threadId - Conversation ID.
+   * @param {"images" | "files" | "links"} kind - Media category to query.
+   * @param {number} [limit] - Maximum items (clamped 1..100).
+   * @returns {Array<object>} Shared media entries ordered newest first.
+   */
+  getSharedMedia(accountId, threadType, threadId, kind, limit = 60) {
+    const clamped = Math.max(1, Math.min(MAX_PAGE_LIMIT, Math.floor(Number(limit) || 60)));
+    const uid = String(accountId);
+    const type = Number(threadType);
+    const tid = String(threadId);
+    let stmt;
+    if (kind === "images") {
+      stmt = this._stmts.getSharedImages;
+    } else if (kind === "files") {
+      stmt = this._stmts.getSharedFiles;
+    } else if (kind === "links") {
+      stmt = this._stmts.getSharedLinks;
+    } else {
+      return [];
+    }
+    return stmt.all(uid, type, tid, clamped).map((r) => ({
+      msgId: r.msg_id,
+      senderName: r.sender_name,
+      ts: r.ts,
+      kind: r.kind,
+      text: r.text,
+      url: r.url,
+      thumb: r.thumb,
+      fileName: r.file_name,
+    }));
+  }
+
+  /**
    * Deletes a single message row locally (after "delete for me" on Zalo).
    *
    * @param {string} accountId - Current Zalo user ID.
@@ -545,6 +748,8 @@ export class ChatStore {
       unreadCount: r.unread_count,
       pinned: Boolean(r.pinned),
       muted: Boolean(r.muted),
+      archived: Boolean(r.archived),
+      autoDeleteMs: Number(r.auto_delete_ms) || 0,
     }));
   }
 

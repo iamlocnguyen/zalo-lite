@@ -1,0 +1,608 @@
+//! Zero-dependency Windows System Tray (`Shell_NotifyIconW`), native Windows Toast/Balloon
+//! notification helper, and single-instance enforcement using `shell32.dll`, `user32.dll`,
+//! and `kernel32.dll` FFI (~0 MB extra RAM).
+//!
+//! Features:
+//! - Per-user single-instance Win32 named mutex (`Local\ZaloLiteNativeSingleInstanceMutex`)
+//!   that wakes and foregrounds the existing window (visible, minimized, or hidden in tray)
+//! - Persistent System Tray icon with tooltip "Zalo Lite"
+//! - Left-click / double-click / notification-click restores the main window
+//! - Right-click context menu: "Mở Zalo Lite" / "Thoát hẳn"
+//! - Native Windows popup notifications (`NIF_INFO`) for new messages & missed calls
+//! - Clean `NIM_DELETE` removal on drop so no ghost tray icon remains after exit
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use eframe::egui;
+
+const WM_APP: u32 = 0x8000;
+const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_NOTIFY_PAYLOAD: u32 = WM_APP + 2;
+const WM_ACTIVATE_EXISTING: u32 = WM_APP + 3;
+const WM_CLOSE: u32 = 0x0010;
+const WM_DESTROY: u32 = 0x0002;
+const WM_COMMAND: u32 = 0x0111;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_RBUTTONUP: u32 = 0x0205;
+const NIN_BALLOONUSERCLICK: u32 = 0x0405;
+
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
+
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\ZaloLiteNativeSingleInstanceMutex";
+const TRAY_CLASS_NAME: &str = "ZaloLiteTrayWindowClass";
+const TRAY_WINDOW_TITLE: &str = "Zalo Lite Tray";
+const MAIN_WINDOW_TITLE: &str = "Zalo Lite";
+const ACTIVATE_RETRY_ATTEMPTS: usize = 40;
+const ACTIVATE_RETRY_DELAY_MS: u64 = 50;
+
+const NIM_ADD: u32 = 0x0000_0000;
+const NIM_MODIFY: u32 = 0x0000_0001;
+const NIM_DELETE: u32 = 0x0000_0002;
+
+const NIF_MESSAGE: u32 = 0x0000_0001;
+const NIF_ICON: u32 = 0x0000_0002;
+const NIF_TIP: u32 = 0x0000_0004;
+const NIF_INFO: u32 = 0x0000_0010;
+const NIIF_USER: u32 = 0x0000_0004;
+const NIIF_LARGE_ICON: u32 = 0x0000_0020;
+
+const MF_STRING: u32 = 0x0000_0000;
+const TPM_BOTTOMALIGN: u32 = 0x0020;
+const TPM_LEFTALIGN: u32 = 0x0000;
+const IDI_APPLICATION: usize = 32512;
+
+const MENU_ID_OPEN: usize = 1001;
+const MENU_ID_QUIT: usize = 1002;
+
+#[repr(C)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: *mut c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: *mut c_void,
+    h_icon: *mut c_void,
+    h_cursor: *mut c_void,
+    hbr_background: *mut c_void,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+}
+
+#[repr(C)]
+struct NotifyIconDataW {
+    cb_size: u32,
+    hwnd: *mut c_void,
+    uid: u32,
+    u_flags: u32,
+    u_callback_message: u32,
+    h_icon: *mut c_void,
+    sz_tip: [u16; 128],
+    dw_state: u32,
+    dw_state_mask: u32,
+    sz_info: [u16; 256],
+    u_timeout_or_version: u32,
+    sz_info_title: [u16; 64],
+    dw_info_flags: u32,
+    guid_item: [u8; 16],
+    h_balloon_icon: *mut c_void,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    fn CreateMutexW(
+        lp_mutex_attributes: *const c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn GetCurrentProcessId() -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
+    fn CreateWindowExW(
+        dw_ex_style: u32,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: u32,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        hwnd_parent: *mut c_void,
+        h_menu: *mut c_void,
+        h_instance: *mut c_void,
+        lp_param: *mut c_void,
+    ) -> *mut c_void;
+    fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetMessageW(lp_msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+    fn TranslateMessage(lp_msg: *const Msg) -> i32;
+    fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    fn PostQuitMessage(exit_code: i32);
+    fn LoadIconW(h_instance: *mut c_void, lp_icon_name: *const u16) -> *mut c_void;
+    fn DestroyIcon(h_icon: *mut c_void) -> i32;
+    fn CreatePopupMenu() -> *mut c_void;
+    fn AppendMenuW(h_menu: *mut c_void, u_flags: u32, u_id_new_item: usize, lp_new_item: *const u16) -> i32;
+    fn TrackPopupMenu(
+        h_menu: *mut c_void,
+        u_flags: u32,
+        x: i32,
+        y: i32,
+        n_reserved: i32,
+        hwnd: *mut c_void,
+        prc_rect: *const c_void,
+    ) -> i32;
+    fn DestroyMenu(h_menu: *mut c_void) -> i32;
+    fn GetCursorPos(lp_point: *mut Point) -> i32;
+    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn BringWindowToTop(hwnd: *mut c_void) -> i32;
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+    fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+        lparam: isize,
+    ) -> i32;
+    fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    fn IsIconic(hwnd: *mut c_void) -> i32;
+    fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+    fn MessageBeep(u_type: u32) -> i32;
+}
+
+const MB_ICONASTERISK: u32 = 0x0000_0040;
+
+#[link(name = "shell32")]
+extern "system" {
+    fn Shell_NotifyIconW(dw_message: u32, lp_data: *mut NotifyIconDataW) -> i32;
+}
+
+/// RAII guard holding the Win32 per-user named mutex for the primary app instance.
+/// Closing the handle on `Drop` (or OS process termination) releases the single-instance lock.
+pub struct SingleInstanceGuard {
+    handle_raw: usize,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if self.handle_raw != 0 {
+            unsafe {
+                let _ = CloseHandle(self.handle_raw as *mut c_void);
+            }
+            self.handle_raw = 0;
+        }
+    }
+}
+
+/// Outcome of checking whether another Zalo Lite instance is already running.
+pub enum SingleInstanceResult {
+    /// This process is the primary instance and owns the mutex guard until exit.
+    Primary(SingleInstanceGuard),
+    /// An existing instance was detected and signaled to restore/focus its window; caller should exit.
+    ActivatedExisting,
+}
+
+/// Enforces single-instance execution per Windows user session before spawning the backend or GUI.
+///
+/// - Creates `Local\ZaloLiteNativeSingleInstanceMutex` via `CreateMutexW`.
+/// - If `GetLastError() == ERROR_ALREADY_EXISTS`, signals the existing instance's hidden tray window
+///   with `WM_ACTIVATE_EXISTING` (granting foreground focus via `AllowSetForegroundWindow`) and
+///   returns `SingleInstanceResult::ActivatedExisting`.
+/// - Edge case: if `CreateMutexW` returns `NULL`, falls back to `Primary` with an empty guard so
+///   the user is not permanently locked out by an unexpected OS error.
+pub fn acquire_or_activate_existing() -> SingleInstanceResult {
+    let mutex_name = to_wide(SINGLE_INSTANCE_MUTEX);
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return SingleInstanceResult::Primary(SingleInstanceGuard { handle_raw: 0 });
+    }
+
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        signal_existing_instance();
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return SingleInstanceResult::ActivatedExisting;
+    }
+
+    SingleInstanceResult::Primary(SingleInstanceGuard {
+        handle_raw: handle as usize,
+    })
+}
+
+/// Finds the existing instance's hidden Win32 tray window and posts `WM_ACTIVATE_EXISTING`.
+/// Retries briefly (up to ~2 seconds) to cover rapid double-launch while the 1st instance is still booting.
+fn signal_existing_instance() {
+    let class_name = to_wide(TRAY_CLASS_NAME);
+    let title = to_wide(TRAY_WINDOW_TITLE);
+
+    for attempt in 0..ACTIVATE_RETRY_ATTEMPTS {
+        let tray_hwnd = unsafe { FindWindowW(class_name.as_ptr(), title.as_ptr()) };
+        if !tray_hwnd.is_null() {
+            unsafe {
+                let mut pid: u32 = 0;
+                let _ = GetWindowThreadProcessId(tray_hwnd, &mut pid);
+                // Windows blocks background processes from stealing focus unless the launching
+                // foreground process explicitly grants permission to the target PID.
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                let _ = PostMessageW(tray_hwnd, WM_ACTIVATE_EXISTING, 0, 0);
+            }
+            return;
+        }
+        if attempt + 1 < ACTIVATE_RETRY_ATTEMPTS {
+            thread::sleep(Duration::from_millis(ACTIVATE_RETRY_DELAY_MS));
+        }
+    }
+}
+
+/// Commands emitted from the Win32 System Tray thread to the `egui` UI loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayCommand {
+    ShowWindow,
+    OpenConversation(i32, String, String),
+    QuitApp,
+}
+
+struct SharedTrayBus {
+    cmd_tx: Sender<TrayCommand>,
+    egui_ctx: egui::Context,
+    pending_notif: Mutex<Option<(String, String)>>,
+    last_notif_target: Mutex<Option<(i32, String, String)>>,
+}
+
+static TRAY_BUS: OnceLock<Arc<SharedTrayBus>> = OnceLock::new();
+static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+static TRAY_HICON: AtomicUsize = AtomicUsize::new(0);
+
+/// Thread-safe global notification trigger callable directly from the 24/7 WebSocket thread
+/// even while the `eframe` GUI window is hidden in the System Tray.
+/// Optionally records `(thread_type, thread_id, conv_name)` so clicking the notification jumps straight to that chat.
+pub fn notify_global(title: &str, body: &str, target: Option<(i32, String, String)>) {
+    let hwnd_raw = TRAY_HWND.load(Ordering::Relaxed);
+    if hwnd_raw == 0 {
+        return;
+    }
+    if let Some(bus) = TRAY_BUS.get() {
+        if let Ok(mut guard) = bus.pending_notif.lock() {
+            *guard = Some((title.to_string(), body.to_string()));
+        }
+        if let Ok(mut tgt) = bus.last_notif_target.lock() {
+            *tgt = target;
+        }
+        unsafe {
+            let _ = MessageBeep(MB_ICONASTERISK);
+            let _ = PostMessageW(hwnd_raw as *mut c_void, WM_NOTIFY_PAYLOAD, 0, 0);
+        }
+    }
+}
+
+/// Handle owning the hidden Win32 System Tray window. Removes the tray icon on `Drop`.
+pub struct TrayHandle {
+    hwnd_raw: usize,
+}
+
+impl TrayHandle {
+    /// Spawns the Win32 System Tray thread and returns `(TrayHandle, Receiver<TrayCommand>)`.
+    pub fn spawn(egui_ctx: egui::Context) -> Option<(Self, Receiver<TrayCommand>)> {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<TrayCommand>();
+        let bus = Arc::new(SharedTrayBus {
+            cmd_tx,
+            egui_ctx,
+            pending_notif: Mutex::new(None),
+            last_notif_target: Mutex::new(None),
+        });
+        let _ = TRAY_BUS.set(bus);
+
+        let (ready_tx, ready_rx) = mpsc::channel::<usize>();
+        thread::spawn(move || unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let class_name = to_wide(TRAY_CLASS_NAME);
+            let wc = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: tray_wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinst,
+                h_icon: std::ptr::null_mut(),
+                h_cursor: std::ptr::null_mut(),
+                hbr_background: std::ptr::null_mut(),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            let _ = RegisterClassW(&wc);
+
+            let title = to_wide(TRAY_WINDOW_TITLE);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                let _ = ready_tx.send(0);
+                return;
+            }
+
+            let mut nid = make_base_nid(hwnd);
+            nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.u_callback_message = WM_TRAYICON;
+            let custom_icon = crate::zalo_icon::create_zalo_hicon(32);
+            let balloon_icon = crate::zalo_icon::create_zalo_hicon(64);
+            TRAY_HICON.store(balloon_icon as usize, Ordering::Relaxed);
+            nid.h_icon = if !custom_icon.is_null() {
+                custom_icon
+            } else {
+                LoadIconW(std::ptr::null_mut(), IDI_APPLICATION as *const u16)
+            };
+            write_wide_buf(&mut nid.sz_tip, "Zalo Lite");
+            let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
+
+            let _ = ready_tx.send(hwnd as usize);
+
+            let mut msg: Msg = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            TRAY_HICON.store(0, Ordering::Relaxed);
+            if !custom_icon.is_null() {
+                let _ = DestroyIcon(custom_icon);
+            }
+            if !balloon_icon.is_null() {
+                let _ = DestroyIcon(balloon_icon);
+            }
+        });
+
+        let hwnd_raw = ready_rx.recv().ok()?;
+        if hwnd_raw == 0 {
+            return None;
+        }
+        TRAY_HWND.store(hwnd_raw, Ordering::Relaxed);
+        Some((Self { hwnd_raw }, cmd_rx))
+    }
+
+    /// Displays a native Windows tray/toast notification with title and body text.
+    #[allow(dead_code)]
+    pub fn notify(&self, title: &str, body: &str) {
+        notify_global(title, body, None);
+    }
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        TRAY_HWND.store(0, Ordering::Relaxed);
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(self.hwnd_raw as *mut c_void, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    match msg {
+        WM_TRAYICON => {
+            let ev = (lparam as u32) & 0xFFFF;
+            match ev {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    dispatch_tray_cmd(TrayCommand::ShowWindow);
+                }
+                NIN_BALLOONUSERCLICK => {
+                    let target = TRAY_BUS
+                        .get()
+                        .and_then(|b| b.last_notif_target.lock().ok())
+                        .and_then(|mut g| g.take());
+                    if let Some((tt, tid, name)) = target {
+                        dispatch_tray_cmd(TrayCommand::OpenConversation(tt, tid, name));
+                    } else {
+                        dispatch_tray_cmd(TrayCommand::ShowWindow);
+                    }
+                }
+                WM_RBUTTONUP => {
+                    show_context_menu(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_COMMAND => {
+            let cmd_id = wparam & 0xFFFF;
+            if cmd_id == MENU_ID_OPEN {
+                dispatch_tray_cmd(TrayCommand::ShowWindow);
+            } else if cmd_id == MENU_ID_QUIT {
+                dispatch_tray_cmd(TrayCommand::QuitApp);
+            }
+            0
+        }
+        WM_NOTIFY_PAYLOAD => {
+            if let Some(bus) = TRAY_BUS.get() {
+                let payload = bus.pending_notif.lock().ok().and_then(|mut g| g.take());
+                if let Some((title, body)) = payload {
+                    let mut nid = make_base_nid(hwnd);
+                    nid.u_flags = NIF_INFO;
+                    let hicon = TRAY_HICON.load(Ordering::Relaxed) as *mut c_void;
+                    if !hicon.is_null() {
+                        nid.dw_info_flags = NIIF_USER | NIIF_LARGE_ICON;
+                        nid.h_balloon_icon = hicon;
+                    }
+                    write_wide_buf(&mut nid.sz_info_title, &title);
+                    write_wide_buf(&mut nid.sz_info, &body);
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+                }
+            }
+            0
+        }
+        WM_ACTIVATE_EXISTING => {
+            dispatch_tray_cmd(TrayCommand::ShowWindow);
+            focus_current_process_main_window(hwnd);
+            0
+        }
+        WM_CLOSE => {
+            let mut nid = make_base_nid(hwnd);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+            let _ = DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn show_context_menu(hwnd: *mut c_void) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let open_lbl = to_wide("Mở Zalo Lite");
+    let quit_lbl = to_wide("Thoát hẳn");
+    AppendMenuW(menu, MF_STRING, MENU_ID_OPEN, open_lbl.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_ID_QUIT, quit_lbl.as_ptr());
+
+    let mut pt = Point { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, std::ptr::null());
+    DestroyMenu(menu);
+}
+
+fn dispatch_tray_cmd(cmd: TrayCommand) {
+    if let Some(bus) = TRAY_BUS.get() {
+        let should_show = matches!(cmd, TrayCommand::ShowWindow | TrayCommand::OpenConversation(..));
+        let _ = bus.cmd_tx.send(cmd);
+        // Immediately wake the viewport even when hidden so eframe processes the command right away
+        if should_show {
+            bus.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            bus.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            bus.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else {
+            bus.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        bus.egui_ctx.request_repaint();
+    }
+}
+
+struct MainWindowSearch {
+    target_pid: u32,
+    tray_hwnd: *mut c_void,
+    found_hwnd: *mut c_void,
+}
+
+/// Win32 `EnumWindows` callback that locates this process's main `"Zalo Lite"` window.
+/// Filtering by `target_pid == GetCurrentProcessId()` prevents matching unrelated apps.
+unsafe extern "system" fn enum_main_window_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
+    let ctx = &mut *(lparam as *mut MainWindowSearch);
+    if hwnd == ctx.tray_hwnd {
+        return 1;
+    }
+    let mut pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != ctx.target_pid {
+        return 1;
+    }
+
+    let mut title_buf = [0u16; 64];
+    let len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+    if len > 0 {
+        let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+        // Match both "Zalo Lite" and unread-badge titles like "(3) Zalo Lite"
+        // while excluding the hidden "Zalo Lite Tray" window.
+        if title.ends_with(MAIN_WINDOW_TITLE) {
+            ctx.found_hwnd = hwnd;
+            return 0; // stop enumeration
+        }
+    }
+    1
+}
+
+/// Restores and brings this process's main `"Zalo Lite"` window to the foreground.
+/// Uses `SW_SHOW` when hidden in tray and `SW_RESTORE` only when minimized (`IsIconic`)
+/// so that an already-maximized window preserves its maximized layout.
+unsafe fn focus_current_process_main_window(tray_hwnd: *mut c_void) {
+    let mut search = MainWindowSearch {
+        target_pid: GetCurrentProcessId(),
+        tray_hwnd,
+        found_hwnd: std::ptr::null_mut(),
+    };
+    let _ = EnumWindows(
+        enum_main_window_proc,
+        (&mut search as *mut MainWindowSearch) as isize,
+    );
+    let main_hwnd = search.found_hwnd;
+    if main_hwnd.is_null() {
+        return;
+    }
+    if IsWindowVisible(main_hwnd) == 0 {
+        let _ = ShowWindow(main_hwnd, SW_SHOW);
+    }
+    if IsIconic(main_hwnd) != 0 {
+        let _ = ShowWindow(main_hwnd, SW_RESTORE);
+    }
+    let _ = BringWindowToTop(main_hwnd);
+    let _ = SetForegroundWindow(main_hwnd);
+}
+
+fn make_base_nid(hwnd: *mut c_void) -> NotifyIconDataW {
+    let mut nid: NotifyIconDataW = unsafe { std::mem::zeroed() };
+    nid.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+    nid.hwnd = hwnd;
+    nid.uid = 1;
+    nid
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn write_wide_buf(dst: &mut [u16], src: &str) {
+    dst.fill(0);
+    let max_len = dst.len().saturating_sub(1);
+    for (i, unit) in src.encode_utf16().take(max_len).enumerate() {
+        dst[i] = unit;
+    }
+}

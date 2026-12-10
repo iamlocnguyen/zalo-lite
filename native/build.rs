@@ -1,0 +1,166 @@
+//! Embeds the Zalo Blue `.ico` and Windows `VERSIONINFO` (`FileDescription = "Zalo Lite"`,
+//! `ProductName = "Zalo Lite"`) into the `.exe` using `windres` so Windows Notifications,
+//! Task Manager, and File Explorer display "Zalo Lite" with the Zalo icon instead of `zalo-lite-native.exe`.
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
+    let ico_path = out_dir.join("zalo.ico");
+    let rc_path = out_dir.join("zalo.rc");
+    let obj_path = out_dir.join("zalo_res.o");
+
+    // 1. Write a valid 64x64 32-bit BGRA Windows .ico file
+    let ico_bytes = build_zalo_ico(64);
+    fs::write(&ico_path, ico_bytes).expect("Failed to write zalo.ico");
+
+    // 2. Write Windows resource script (.rc) with Icon + FileDescription/ProductName = "Zalo Lite"
+    let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
+    let rc_content = format!(
+        r#"1 ICON "{ico_escaped}"
+1 VERSIONINFO
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Zalo Lite"
+      VALUE "FileDescription", "Zalo Lite"
+      VALUE "FileVersion", "0.2.0.0"
+      VALUE "InternalName", "Zalo Lite"
+      VALUE "ProductName", "Zalo Lite"
+      VALUE "ProductVersion", "0.2.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
+"#
+    );
+    fs::write(&rc_path, rc_content).expect("Failed to write zalo.rc");
+
+    // 3. Compile .rc -> COFF object via windres and link it into the executable
+    let status = Command::new("windres")
+        .args([
+            rc_path.to_str().unwrap(),
+            "-O",
+            "coff",
+            "-o",
+            obj_path.to_str().unwrap(),
+        ])
+        .status();
+
+    if let Ok(s) = status {
+        if s.success() {
+            println!("cargo:rustc-link-arg={}", obj_path.display());
+        }
+    }
+}
+
+/// Builds an uncompressed 32-bit BGRA Windows `.ico` with a Zalo Blue rounded square + white bubble + "Z".
+fn build_zalo_ico(size: u32) -> Vec<u8> {
+    let s = size as f32;
+    let radius = s * 0.22;
+
+    // Pixel data in bottom-up BGRA order for ICO BMP DIB
+    let mut xor_pixels = vec![0u8; (size * size * 4) as usize];
+    for py in 0..size {
+        let dst_y = size - 1 - py; // bottom-up
+        for px in 0..size {
+            let x = (px as f32 + 0.5) / s;
+            let y = (py as f32 + 0.5) / s;
+
+            let fx = (px as f32 + 0.5 - s * 0.5).abs() - (s * 0.5 - radius);
+            let fy = (py as f32 + 0.5 - s * 0.5).abs() - (s * 0.5 - radius);
+            let outside = (fx.max(0.0).hypot(fy.max(0.0)) + fx.max(fy).min(0.0)) - radius;
+            let bg_alpha = (0.7 - outside).clamp(0.0, 1.0);
+            if bg_alpha <= 0.01 {
+                continue;
+            }
+
+            let bx = (x - 0.50) / 0.36;
+            let by = (y - 0.47) / 0.31;
+            let in_ellipse = bx * bx + by * by <= 1.0;
+            let in_tail = x >= 0.19 && x <= 0.36 && y >= 0.68 && y <= 0.84 && (y - 0.68) <= (0.36 - x) * 1.15;
+            let in_bubble = in_ellipse || in_tail;
+
+            let in_z = if in_bubble {
+                let top_bar = y >= 0.33 && y <= 0.415 && x >= 0.34 && x <= 0.66;
+                let bot_bar = y >= 0.535 && y <= 0.62 && x >= 0.34 && x <= 0.66;
+                let diag = if y >= 0.36 && y <= 0.59 && x >= 0.34 && x <= 0.66 {
+                    let t = (y - 0.37) / 0.21;
+                    (x - (0.62 - t * 0.24)).abs() <= 0.055
+                } else {
+                    false
+                };
+                top_bar || bot_bar || diag
+            } else {
+                false
+            };
+
+            let (r, g, b) = if in_bubble && !in_z {
+                (255u8, 255u8, 255u8)
+            } else {
+                (0u8, 104u8, 255u8)
+            };
+
+            let idx = ((dst_y * size + px) * 4) as usize;
+            xor_pixels[idx] = b;
+            xor_pixels[idx + 1] = g;
+            xor_pixels[idx + 2] = r;
+            xor_pixels[idx + 3] = (bg_alpha * 255.0).round() as u8;
+        }
+    }
+
+    // AND mask (1 bit per pixel, padded to 4-byte row stride)
+    let mask_row_stride = ((size + 31) / 32) * 4;
+    let and_mask = vec![0u8; (mask_row_stride * size) as usize];
+
+    let image_size = 40 + xor_pixels.len() + and_mask.len();
+    let mut out = Vec::with_capacity(22 + image_size);
+
+    // ICONDIR (6 bytes)
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type = 1 (ICO)
+    out.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+
+    // ICONDIRENTRY (16 bytes)
+    out.push(if size >= 256 { 0 } else { size as u8 });
+    out.push(if size >= 256 { 0 } else { size as u8 });
+    out.push(0); // palette
+    out.push(0); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    out.extend_from_slice(&(image_size as u32).to_le_bytes());
+    out.extend_from_slice(&22u32.to_le_bytes()); // offset = 6 + 16
+
+    // BITMAPINFOHEADER (40 bytes) — height is 2*size for XOR+AND masks
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(size as i32).to_le_bytes());
+    out.extend_from_slice(&((size * 2) as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&((xor_pixels.len() + and_mask.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    out.extend_from_slice(&xor_pixels);
+    out.extend_from_slice(&and_mask);
+    out
+}

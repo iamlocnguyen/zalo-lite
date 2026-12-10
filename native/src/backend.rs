@@ -5,6 +5,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -12,8 +13,10 @@ use serde_json::{json, Value};
 use tungstenite::http::Request;
 
 use crate::models::{
-    BackendState, ChatMessage, Conversation, FoundUser, GroupMember, MentionSpan, ReactionCount,
-    SearchResult, StickerItem, UiEvent,
+    BackendState, BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem,
+    GroupInviteItem, GroupLinkInfo, GroupMember, LabelItem, MentionSpan, OnlineFriend, OwnProfile,
+    PendingMemberItem, PrivacySettings, QuickMessageItem, ReactionCount, ReminderItem,
+    SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState, StickerItem, UiEvent,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -49,10 +52,10 @@ pub struct BackendProcess {
 }
 
 impl BackendProcess {
-    /// Spawns `node --max-old-space-size=80 src/server.js --stdin-watch` hidden and reads its bootstrap URL.
+    /// Spawns `node --max-old-space-size=64 src/server.js --stdin-watch` hidden and reads its bootstrap URL.
     pub fn spawn(project_root: &Path) -> Result<Self, String> {
         let mut child = Command::new("node")
-            .args(["--max-old-space-size=80", "src/server.js", "--stdin-watch"])
+            .args(["--max-old-space-size=64", "src/server.js", "--stdin-watch"])
             .current_dir(project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -514,11 +517,349 @@ impl ApiClient {
             .map_err(|e| format!("Đọc ảnh lỗi: {e}"))?;
         Ok(buf)
     }
+
+    /// Uploads in-memory attachment bytes (used for `Ctrl+V` clipboard screenshots).
+    pub fn send_attachment_bytes(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        filename: &str,
+        mime: &str,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let url = format!("{}/api/messages/attachment", self.origin);
+        self.agent
+            .post(&url)
+            .set("Host", &self.host)
+            .set("Origin", &self.origin)
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set("Content-Type", "application/octet-stream")
+            .set("X-Thread-Id", thread_id)
+            .set("X-Thread-Type", &thread_type.to_string())
+            .set("X-File-Name", &url_encode(filename))
+            .set("X-Mime-Type", mime)
+            .set("X-Image-Width", &width.to_string())
+            .set("X-Image-Height", &height.to_string())
+            .send_bytes(bytes)
+            .map_err(extract_ureq_error)?;
+        Ok(())
+    }
+
+    pub fn mark_seen_remote(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        self.post_json(
+            "/api/conversations/seen",
+            json!({ "threadType": thread_type, "threadId": thread_id }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn toggle_archive(&self, thread_type: i32, thread_id: &str, archived: bool) -> Result<(), String> {
+        self.post_json(
+            "/api/conversations/archive",
+            json!({ "threadType": thread_type, "threadId": thread_id, "archived": archived }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn delete_chat_history(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        self.post_json(
+            "/api/conversations/delete",
+            json!({ "threadType": thread_type, "threadId": thread_id }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn set_auto_delete(&self, thread_type: i32, thread_id: &str, ttl_ms: i64) -> Result<(), String> {
+        self.post_json(
+            "/api/conversations/auto-delete",
+            json!({ "threadType": thread_type, "threadId": thread_id, "ttlMs": ttl_ms }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn get_shared_media(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        kind: &str,
+    ) -> Result<Vec<SharedMediaItem>, String> {
+        let path = format!(
+            "/api/conversations/media?threadType={}&threadId={}&kind={}&limit=60",
+            thread_type,
+            url_encode(thread_id),
+            url_encode(kind)
+        );
+        let val = self.get_json(&path)?;
+        serde_json::from_value(val["items"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn create_group(&self, name: &str, member_ids: &[String]) -> Result<String, String> {
+        let val = self.post_json(
+            "/api/groups/create",
+            json!({ "name": name, "memberIds": member_ids }),
+        )?;
+        Ok(val["groupId"].as_str().unwrap_or("").to_string())
+    }
+
+    pub fn rename_group(&self, group_id: &str, name: &str) -> Result<(), String> {
+        self.post_json("/api/groups/rename", json!({ "groupId": group_id, "name": name }))
+            .map(|_| ())
+    }
+
+    pub fn add_group_members(&self, group_id: &str, member_ids: &[String]) -> Result<(), String> {
+        self.post_json(
+            "/api/groups/members/add",
+            json!({ "groupId": group_id, "memberIds": member_ids }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn remove_group_members(&self, group_id: &str, member_ids: &[String]) -> Result<(), String> {
+        self.post_json(
+            "/api/groups/members/remove",
+            json!({ "groupId": group_id, "memberIds": member_ids }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn toggle_group_deputy(
+        &self,
+        group_id: &str,
+        member_id: &str,
+        is_deputy: bool,
+    ) -> Result<(), String> {
+        self.post_json(
+            "/api/groups/deputy",
+            json!({ "groupId": group_id, "memberId": member_id, "isDeputy": is_deputy }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn leave_group(&self, group_id: &str) -> Result<(), String> {
+        self.post_json("/api/groups/leave", json!({ "groupId": group_id }))
+            .map(|_| ())
+    }
+
+    pub fn disperse_group(&self, group_id: &str) -> Result<(), String> {
+        self.post_json("/api/groups/disperse", json!({ "groupId": group_id }))
+            .map(|_| ())
+    }
+
+    pub fn get_group_link(&self, group_id: &str) -> Result<GroupLinkInfo, String> {
+        let val = self.get_json(&format!("/api/groups/{}/link", url_encode(group_id)))?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn toggle_group_link(&self, group_id: &str, enabled: bool) -> Result<GroupLinkInfo, String> {
+        let val = self.post_json("/api/groups/link", json!({ "groupId": group_id, "enabled": enabled }))?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
+    pub fn get_group_board(&self, group_id: &str) -> Result<Vec<BoardItem>, String> {
+        let val = self.get_json(&format!("/api/groups/{}/board", url_encode(group_id)))?;
+        serde_json::from_value(val["items"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn create_group_note(&self, group_id: &str, title: &str, pin_act: bool) -> Result<(), String> {
+        self.post_json(
+            "/api/groups/notes",
+            json!({ "groupId": group_id, "title": title, "pinAct": pin_act }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn vote_poll(&self, poll_id: i64, option_ids: &[i64]) -> Result<(), String> {
+        self.post_json(
+            "/api/polls/vote",
+            json!({ "pollId": poll_id, "optionIds": option_ids }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn lock_poll(&self, poll_id: i64) -> Result<(), String> {
+        self.post_json("/api/polls/lock", json!({ "pollId": poll_id }))
+            .map(|_| ())
+    }
+
+    pub fn get_reminders(&self, thread_type: i32, thread_id: &str) -> Result<Vec<ReminderItem>, String> {
+        let val = self.get_json(&format!(
+            "/api/reminders?threadType={}&threadId={}",
+            thread_type,
+            url_encode(thread_id)
+        ))?;
+        serde_json::from_value(val["reminders"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn create_reminder(&self, thread_type: i32, thread_id: &str, title: &str) -> Result<(), String> {
+        self.post_json(
+            "/api/reminders/create",
+            json!({ "threadType": thread_type, "threadId": thread_id, "title": title }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn remove_reminder(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        reminder_id: &str,
+    ) -> Result<(), String> {
+        self.post_json(
+            "/api/reminders/remove",
+            json!({ "threadType": thread_type, "threadId": thread_id, "reminderId": reminder_id }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn get_sent_friend_requests(&self) -> Result<Vec<SentFriendRequest>, String> {
+        let val = self.get_json("/api/friends/requests/sent")?;
+        serde_json::from_value(val["requests"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn accept_friend_request(&self, user_id: &str) -> Result<(), String> {
+        self.post_json("/api/friends/accept", json!({ "userId": user_id }))
+            .map(|_| ())
+    }
+
+    pub fn reject_friend_request(&self, user_id: &str) -> Result<(), String> {
+        self.post_json("/api/friends/reject", json!({ "userId": user_id }))
+            .map(|_| ())
+    }
+
+    pub fn remove_friend(&self, user_id: &str) -> Result<(), String> {
+        self.post_json("/api/friends/remove", json!({ "userId": user_id }))
+            .map(|_| ())
+    }
+
+    pub fn set_block_user(&self, user_id: &str, blocked: bool) -> Result<(), String> {
+        self.post_json(
+            "/api/friends/block",
+            json!({ "userId": user_id, "blocked": blocked }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn change_friend_alias(&self, user_id: &str, alias: &str) -> Result<(), String> {
+        self.post_json(
+            "/api/friends/alias",
+            json!({ "userId": user_id, "alias": alias }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn get_online_friends(&self) -> Result<Vec<OnlineFriend>, String> {
+        let val = self.get_json("/api/friends/online")?;
+        serde_json::from_value(val["onlines"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn get_friend_recommendations(
+        &self,
+    ) -> Result<(Vec<FriendRecommItem>, Vec<FriendRecommItem>), String> {
+        let val = self.get_json("/api/friends/recommendations")?;
+        let incoming = serde_json::from_value(val["incomingRequests"].clone()).unwrap_or_default();
+        let suggestions = serde_json::from_value(val["suggestions"].clone()).unwrap_or_default();
+        Ok((incoming, suggestions))
+    }
+
+    pub fn get_group_invitations(&self) -> Result<Vec<GroupInviteItem>, String> {
+        let val = self.get_json("/api/groups/invitations")?;
+        serde_json::from_value(val["invitations"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn join_group_invitation(&self, group_id: &str) -> Result<(), String> {
+        self.post_json("/api/groups/invitations/join", json!({ "groupId": group_id }))
+            .map(|_| ())
+    }
+
+    pub fn join_group_by_link(&self, link: &str) -> Result<(), String> {
+        self.post_json("/api/groups/join-link", json!({ "link": link }))
+            .map(|_| ())
+    }
+
+    pub fn get_pending_group_members(&self, group_id: &str) -> Result<Vec<PendingMemberItem>, String> {
+        let val = self.get_json(&format!("/api/groups/{}/pending", url_encode(group_id)))?;
+        serde_json::from_value(val["users"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn review_pending_group_member(
+        &self,
+        group_id: &str,
+        member_id: &str,
+        approve: bool,
+    ) -> Result<(), String> {
+        self.post_json(
+            "/api/groups/pending/review",
+            json!({ "groupId": group_id, "memberId": member_id, "approve": approve }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn get_own_profile(&self) -> Result<OwnProfile, String> {
+        let val = self.get_json("/api/account/profile")?;
+        serde_json::from_value(val["profile"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn update_account_bio(&self, bio: &str) -> Result<(), String> {
+        self.post_json("/api/account/bio", json!({ "bio": bio })).map(|_| ())
+    }
+
+    pub fn get_own_qr_url(&self) -> Result<String, String> {
+        let val = self.get_json("/api/account/qr")?;
+        Ok(val["qrUrl"].as_str().unwrap_or("").to_string())
+    }
+
+    pub fn get_account_settings(&self) -> Result<PrivacySettings, String> {
+        let val = self.get_json("/api/account/settings")?;
+        serde_json::from_value(val["settings"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn update_account_setting(&self, key: &str, value: i32) -> Result<(), String> {
+        self.post_json("/api/account/settings", json!({ "type": key, "value": value }))
+            .map(|_| ())
+    }
+
+    pub fn get_labels(&self) -> Result<Vec<LabelItem>, String> {
+        let val = self.get_json("/api/labels")?;
+        serde_json::from_value(val["labels"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn get_quick_messages(&self) -> Result<Vec<QuickMessageItem>, String> {
+        let val = self.get_json("/api/quick-messages")?;
+        serde_json::from_value(val["items"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn add_quick_message(&self, keyword: &str, title: &str) -> Result<(), String> {
+        self.post_json(
+            "/api/quick-messages/add",
+            json!({ "keyword": keyword, "title": title }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn remove_quick_message(&self, id: i64) -> Result<(), String> {
+        self.post_json("/api/quick-messages/remove", json!({ "id": id }))
+            .map(|_| ())
+    }
+
+    pub fn sync_cloud_messages(&self) -> Result<(String, usize), String> {
+        let val = self.post_json("/api/cloud/sync", json!({}))?;
+        let tid = val["threadId"].as_str().unwrap_or("").to_string();
+        let count = val["syncedCount"].as_u64().unwrap_or(0) as usize;
+        Ok((tid, count))
+    }
 }
 
 /// Spawns a single persistent background thread listening on `ws://127.0.0.1:<port>/ws`.
-/// Triggers `ctx.request_repaint()` only when events arrive, keeping idle CPU near 0%.
-pub fn spawn_ws_listener(api: ApiClient, tx: Sender<UiEvent>, ctx: egui::Context) {
+/// Triggers native Windows notifications directly from this 24/7 thread when hidden/unfocused,
+/// and wakes `egui` via `ctx.request_repaint()`.
+pub fn spawn_ws_listener(
+    api: ApiClient,
+    tx: Sender<UiEvent>,
+    ctx: egui::Context,
+    notify_state: Arc<Mutex<SharedNotifyState>>,
+) {
     thread::spawn(move || loop {
         let ws_url = format!("ws://{}/ws", api.host);
         let req = Request::builder()
@@ -538,7 +879,7 @@ pub fn spawn_ws_listener(api: ApiClient, tx: Sender<UiEvent>, ctx: egui::Context
                 while let Ok(msg) = socket.read() {
                     if let tungstenite::Message::Text(txt) = msg {
                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                            dispatch_ws_frame(&val, &tx);
+                            dispatch_ws_frame(&val, &tx, &ctx, &notify_state);
                             ctx.request_repaint();
                         }
                     }
@@ -549,8 +890,13 @@ pub fn spawn_ws_listener(api: ApiClient, tx: Sender<UiEvent>, ctx: egui::Context
     });
 }
 
-/// Maps an incoming JSON WebSocket frame to a typed `UiEvent`.
-fn dispatch_ws_frame(frame: &Value, tx: &Sender<UiEvent>) {
+/// Maps an incoming JSON WebSocket frame to a typed `UiEvent` and fires background notifications immediately.
+fn dispatch_ws_frame(
+    frame: &Value,
+    tx: &Sender<UiEvent>,
+    ctx: &egui::Context,
+    notify_state: &Arc<Mutex<SharedNotifyState>>,
+) {
     let event = frame["event"].as_str().unwrap_or("");
     let data = &frame["data"];
     match event {
@@ -573,6 +919,9 @@ fn dispatch_ws_frame(frame: &Value, tx: &Sender<UiEvent>) {
         "message" => {
             if let Ok(message) = serde_json::from_value::<ChatMessage>(data["message"].clone()) {
                 let live = data["live"].as_bool().unwrap_or(false);
+                if live && !message.is_self {
+                    maybe_notify_from_ws(&message, ctx, notify_state);
+                }
                 let _ = tx.send(UiEvent::IncomingMessage { message, live });
             }
         }
@@ -605,6 +954,77 @@ fn dispatch_ws_frame(frame: &Value, tx: &Sender<UiEvent>) {
         }
         _ => {}
     }
+}
+
+/// Fires a native Windows tray notification + sound + taskbar flash directly from the
+/// background WebSocket thread so alerts work reliably even when the GUI window is hidden.
+fn maybe_notify_from_ws(
+    message: &ChatMessage,
+    ctx: &egui::Context,
+    notify_state: &Arc<Mutex<SharedNotifyState>>,
+) {
+    let key = (message.thread_type, message.thread_id.clone());
+    let (should_notify, conv_name) = match notify_state.lock() {
+        Ok(st) => {
+            if st.muted_threads.contains(&key) {
+                return;
+            }
+            let is_active = st
+                .active_thread
+                .as_ref()
+                .map(|(t, id)| *t == message.thread_type && id == &message.thread_id)
+                .unwrap_or(false);
+            let need = st.hidden_or_unfocused || !is_active;
+            let name = st
+                .conv_names
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| {
+                    if !message.sender_name.is_empty() {
+                        message.sender_name.clone()
+                    } else {
+                        "Zalo Lite".to_string()
+                    }
+                });
+            (need, name)
+        }
+        Err(_) => (true, "Zalo Lite".to_string()),
+    };
+
+    if !should_notify {
+        return;
+    }
+
+    let lower = message.text.to_lowercase();
+    let is_call = message.kind == "call" || lower.contains("cuộc gọi") || lower.contains("call");
+    let target_name = conv_name.clone();
+    let title = if is_call {
+        format!("Cuộc gọi Zalo — {conv_name}")
+    } else if message.thread_type == 1 && !message.sender_name.is_empty() {
+        format!("{conv_name} ({})", message.sender_name)
+    } else {
+        conv_name
+    };
+    let body = if !message.text.is_empty() {
+        message.text.chars().take(140).collect::<String>()
+    } else if message.kind == "image" {
+        "[Hình ảnh]".to_string()
+    } else if message.kind == "sticker" {
+        "[Sticker]".to_string()
+    } else if !message.file_name.is_empty() {
+        format!("[Tệp] {}", message.file_name)
+    } else {
+        "Bạn có tin nhắn mới".to_string()
+    };
+
+    crate::win_tray::notify_global(
+        &title,
+        &body,
+        Some((message.thread_type, message.thread_id.clone(), target_name)),
+    );
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+        egui::UserAttentionType::Informational,
+    ));
 }
 
 /// Extracts a concise Vietnamese error message from a `ureq::Error`.

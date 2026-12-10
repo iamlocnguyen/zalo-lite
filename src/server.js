@@ -561,6 +561,52 @@ async function handleApiRequest(req, res, parsedUrl, { config, store, zalo }) {
     return;
   }
 
+  if (req.method === "POST" && pathname === "/api/conversations/seen") {
+    const body = await readJson(req);
+    const result = await features.markSeenRemote(zalo, body.threadId, body.threadType);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/conversations/archive") {
+    const body = await readJson(req);
+    const result = await features.toggleArchiveConversation(zalo, body.threadId, body.threadType, body.archived);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/conversations/delete") {
+    const body = await readJson(req);
+    const result = await features.deleteChatHistory(zalo, body.threadId, body.threadType);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/conversations/auto-delete") {
+    const body = await readJson(req);
+    const result = await features.setAutoDeleteChat(zalo, body.threadId, body.threadType, body.ttlMs);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/conversations/media") {
+    if (!zalo.account) {
+      sendJson(res, 200, { items: [] });
+      return;
+    }
+    const threadId = (searchParams.get("threadId") || "").trim();
+    const threadType = Number(searchParams.get("threadType"));
+    const kind = (searchParams.get("kind") || "images").trim();
+    if (!threadId || (threadType !== 0 && threadType !== 1) || !["images", "files", "links"].includes(kind)) {
+      sendJson(res, 400, { error: "Tham số kho lưu trữ không hợp lệ." });
+      return;
+    }
+    const limit = searchParams.get("limit") ? Number(searchParams.get("limit")) : 60;
+    const items = store.getSharedMedia(zalo.account.userId, threadType, threadId, kind, limit);
+    sendJson(res, 200, { items });
+    return;
+  }
+
   if (req.method === "POST" && pathname === "/api/friends/request") {
     const body = await readJson(req);
     const result = await features.sendFriendRequest(zalo, body.userId, body.message);
@@ -568,9 +614,292 @@ async function handleApiRequest(req, res, parsedUrl, { config, store, zalo }) {
     return;
   }
 
+  if (req.method === "GET" && pathname === "/api/friends/requests/sent") {
+    const requests = await features.listSentFriendRequests(zalo);
+    sendJson(res, 200, { requests });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/friends/accept") {
+    const body = await readJson(req);
+    const result = await features.acceptFriendRequest(zalo, body.userId);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/friends/reject") {
+    const body = await readJson(req);
+    const result = await features.rejectFriendRequest(zalo, body.userId);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/friends/remove") {
+    const body = await readJson(req);
+    const result = await features.removeFriend(zalo, body.userId);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/friends/block") {
+    const body = await readJson(req);
+    const result = await features.setBlockUser(zalo, body.userId, body.blocked);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/friends/alias") {
+    const body = await readJson(req);
+    const result = await features.changeFriendAlias(zalo, body.userId, body.alias);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/friends/online") {
+    const onlines = await features.getOnlineFriends(zalo);
+    sendJson(res, 200, { onlines });
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/friends/recommendations") {
+    const result = await features.getFriendRecommendations(zalo);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/groups/invitations") {
+    const invitations = await features.getGroupInvitations(zalo);
+    sendJson(res, 200, { invitations });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/invitations/join") {
+    const body = await readJson(req);
+    const result = await features.joinGroupInvitation(zalo, body.groupId);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/join-link") {
+    const body = await readJson(req);
+    const result = await features.joinGroupByLink(zalo, body.link);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/pending/review") {
+    const body = await readJson(req);
+    const result = await features.reviewPendingGroupMember(zalo, body.groupId, body.memberId, body.approve);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "GET" && pathname.startsWith("/api/groups/") && pathname.endsWith("/pending")) {
+    const groupId = pathname.slice("/api/groups/".length, -"/pending".length).trim();
+    if (!groupId || groupId.includes("/")) {
+      sendJson(res, 400, { error: "groupId không hợp lệ." });
+      return;
+    }
+    const users = await features.getPendingGroupMembers(zalo, groupId);
+    sendJson(res, 200, { users });
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/account/profile") {
+    const profile = await features.getOwnProfile(zalo);
+    sendJson(res, 200, { profile });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/account/bio") {
+    const body = await readJson(req);
+    const result = await features.updateAccountBio(zalo, body.bio);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/account/qr") {
+    const result = await features.getOwnQrCode(zalo);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/account/settings") {
+    const settings = await features.getAccountSettings(zalo);
+    sendJson(res, 200, { settings });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/account/settings") {
+    const body = await readJson(req);
+    const result = await features.updateAccountSetting(zalo, body.type, body.value);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/labels") {
+    const labels = await features.listLabels(zalo);
+    sendJson(res, 200, { labels });
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/quick-messages") {
+    const items = await features.listQuickMessages(zalo);
+    sendJson(res, 200, { items });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/quick-messages/add") {
+    const body = await readJson(req);
+    const item = await features.addQuickMessage(zalo, body.keyword, body.title);
+    sendJson(res, 200, { item });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/quick-messages/remove") {
+    const body = await readJson(req);
+    const result = await features.removeQuickMessage(zalo, body.id);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/cloud/sync") {
+    const result = await features.syncCloudMessages(zalo);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/create") {
+    const body = await readJson(req);
+    const result = await features.createGroup(zalo, body.name, body.memberIds);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/rename") {
+    const body = await readJson(req);
+    const result = await features.renameGroup(zalo, body.groupId, body.name);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/members/add") {
+    const body = await readJson(req);
+    const result = await features.addGroupMembers(zalo, body.groupId, body.memberIds);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/members/remove") {
+    const body = await readJson(req);
+    const result = await features.removeGroupMembers(zalo, body.groupId, body.memberIds);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/deputy") {
+    const body = await readJson(req);
+    const result = await features.toggleGroupDeputy(zalo, body.groupId, body.memberId, body.isDeputy);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/leave") {
+    const body = await readJson(req);
+    const result = await features.leaveGroup(zalo, body.groupId, body.silent);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/disperse") {
+    const body = await readJson(req);
+    const result = await features.disperseGroup(zalo, body.groupId);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/link") {
+    const body = await readJson(req);
+    const result = await features.toggleGroupLink(zalo, body.groupId, body.enabled);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "GET" && pathname.startsWith("/api/groups/") && pathname.endsWith("/link")) {
+    const groupId = pathname.slice("/api/groups/".length, -"/link".length).trim();
+    if (!groupId || groupId.includes("/")) {
+      sendJson(res, 400, { error: "groupId không hợp lệ." });
+      return;
+    }
+    const result = await features.getGroupLink(zalo, groupId);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "GET" && pathname.startsWith("/api/groups/") && pathname.endsWith("/board")) {
+    const groupId = pathname.slice("/api/groups/".length, -"/board".length).trim();
+    if (!groupId || groupId.includes("/")) {
+      sendJson(res, 400, { error: "groupId không hợp lệ." });
+      return;
+    }
+    const items = await features.listGroupBoard(zalo, groupId);
+    sendJson(res, 200, { items });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/groups/notes") {
+    const body = await readJson(req);
+    const result = await features.createGroupNote(zalo, body.groupId, body.title, body.pinAct);
+    sendJson(res, 200, result);
+    return;
+  }
+
   if (req.method === "POST" && pathname === "/api/polls/create") {
     const body = await readJson(req);
     const result = await features.createGroupPoll(zalo, body.groupId, body.question, body.options);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/polls/vote") {
+    const body = await readJson(req);
+    const result = await features.voteGroupPoll(zalo, body.pollId, body.optionIds);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/polls/lock") {
+    const body = await readJson(req);
+    const result = await features.lockGroupPoll(zalo, body.pollId);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "GET" && pathname.startsWith("/api/polls/")) {
+    const pollId = pathname.slice("/api/polls/".length).trim();
+    const detail = await features.getPollDetail(zalo, pollId);
+    sendJson(res, 200, detail);
+    return;
+  }
+
+  if (req.method === "GET" && pathname === "/api/reminders") {
+    const threadId = (searchParams.get("threadId") || "").trim();
+    const threadType = Number(searchParams.get("threadType"));
+    const reminders = await features.listReminders(zalo, threadId, threadType);
+    sendJson(res, 200, { reminders });
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/reminders/create") {
+    const body = await readJson(req);
+    const result = await features.createReminder(zalo, body.threadId, body.threadType, body.title, body.startTime);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/reminders/remove") {
+    const body = await readJson(req);
+    const result = await features.removeReminder(zalo, body.threadId, body.threadType, body.reminderId);
     sendJson(res, 200, result);
     return;
   }

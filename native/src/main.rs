@@ -8,10 +8,16 @@
 
 mod backend;
 mod models;
+mod ui;
+mod win_clip;
 mod win_mem;
+mod win_tray;
+mod zalo_icon;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,13 +27,29 @@ use eframe::egui;
 
 use crate::backend::{resolve_project_root, spawn_ws_listener, ApiClient, BackendProcess};
 use crate::models::{
-    BackendState, ChatMessage, Conversation, FoundUser, GroupMember, MentionSpan, SearchResult,
-    StickerItem, UiEvent,
+    BackendState, ChatMessage, Conversation, FoundUser, GroupMember, LabelItem, MentionSpan,
+    QuickMessageItem, SearchResult, SharedNotifyState, StickerItem, UiEvent,
+};
+use crate::ui::contacts_view::{render_contacts_workspace, ContactsAction, ContactsState};
+use crate::ui::friends_modal::{render_friends_modal, FriendAction, FriendsModalState};
+use crate::ui::group_modals::{render_create_group_modal, CreateGroupState};
+use crate::ui::info_drawer::{render_info_drawer, DrawerAction, DrawerState, DrawerTab};
+use crate::ui::lightbox::{render_lightbox, LightboxState};
+use crate::ui::nav_rail::{render_nav_rail, ActiveNav, NavRailAction};
+use crate::ui::settings_modal::{
+    render_settings_modal, SettingsAction, SettingsModalState, SettingsTab,
 };
 
-const MAX_UI_MESSAGES: usize = 50;
-const MAX_IMAGE_CACHE: usize = 20;
-const MAX_THUMB_DIM: u32 = 300;
+const MAX_UI_MESSAGES: usize = 40;
+const MAX_IMAGE_CACHE: usize = 10;
+const MAX_THUMB_DIM: u32 = 220;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConvFilter {
+    All,
+    Unread,
+    Archived,
+}
 
 // SaaS Neutral Slate + Zalo Blue Design System
 const C_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0, 104, 255);
@@ -65,18 +87,32 @@ const REACTIONS: &[(&str, &str)] = &[
     (":-h", "Giận"),
 ];
 
-/// Entry point: spawns hidden Node.js backend, configures Vietnamese fonts + SaaS theme, and runs `eframe`.
+/// Entry point: enforces single-instance execution, spawns hidden Node.js backend,
+/// configures Vietnamese fonts + SaaS theme, and runs `eframe`.
 fn main() -> eframe::Result<()> {
+    // Enforce single-instance before spawning Node.js so a 2nd launch immediately
+    // wakes the running/tray instance without starting a duplicate backend.
+    let _single_instance_guard = match win_tray::acquire_or_activate_existing() {
+        win_tray::SingleInstanceResult::Primary(guard) => guard,
+        win_tray::SingleInstanceResult::ActivatedExisting => return Ok(()),
+    };
+
     let project_root = resolve_project_root().expect("Không tìm thấy src/server.js");
     let backend_proc =
         BackendProcess::spawn(&project_root).expect("Không khởi chạy được backend Node");
     let api = backend_proc.client();
 
+    let icon_rgba = zalo_icon::generate_zalo_rgba(64);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Zalo Lite")
+            .with_icon(Arc::new(egui::IconData {
+                rgba: icon_rgba,
+                width: 64,
+                height: 64,
+            }))
             .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([780.0, 500.0]),
+            .with_min_inner_size([840.0, 520.0]),
         ..Default::default()
     };
 
@@ -88,9 +124,22 @@ fn main() -> eframe::Result<()> {
             configure_saas_theme(&cc.egui_ctx);
 
             let (tx, rx) = mpsc::channel();
-            spawn_ws_listener(api.clone(), tx.clone(), cc.egui_ctx.clone());
+            let notify_state = Arc::new(Mutex::new(SharedNotifyState::default()));
+            spawn_ws_listener(
+                api.clone(),
+                tx.clone(),
+                cc.egui_ctx.clone(),
+                Arc::clone(&notify_state),
+            );
 
-            Ok(Box::new(ZaloLiteApp::new(backend_proc, api, tx, rx)))
+            Ok(Box::new(ZaloLiteApp::new(
+                backend_proc,
+                api,
+                tx,
+                rx,
+                cc.egui_ctx.clone(),
+                notify_state,
+            )))
         }),
     )
 }
@@ -234,10 +283,22 @@ struct ZaloLiteApp {
     qr_cached_src: String,
     was_minimized: bool,
 
-    // Bounded LRU texture cache (max 20 thumbnails) for inline images & stickers
+    // System Tray background mode & Windows native notifications
+    tray: Option<win_tray::TrayHandle>,
+    tray_rx: Option<Receiver<win_tray::TrayCommand>>,
+    notify_state: Arc<Mutex<SharedNotifyState>>,
+    last_title_unread: i32,
+    hidden_to_tray: bool,
+    force_quit: bool,
+    window_focused: bool,
+
+    // Bounded LRU texture cache (cleared on conversation switch) + single sequential image worker
     image_cache: HashMap<String, egui::TextureHandle>,
     image_lru: VecDeque<String>,
     image_loading: HashSet<String>,
+    thread_gen: Arc<AtomicU64>,
+    img_req_tx: Sender<(u64, String)>,
+    last_ram_trim: Instant,
 
     conversations: Vec<Conversation>,
     conv_search: String,
@@ -291,6 +352,19 @@ struct ZaloLiteApp {
     // Toast feedback
     toast_text: String,
     toast_until: Option<Instant>,
+
+    // Phase 1 & 2 Modular UI state (4-Zone Zalo PC Layout)
+    active_nav: ActiveNav,
+    conv_filter: ConvFilter,
+    selected_label_id: Option<i64>,
+    labels: Vec<LabelItem>,
+    quick_messages: Vec<QuickMessageItem>,
+    contacts: ContactsState,
+    settings_modal: SettingsModalState,
+    drawer: DrawerState,
+    create_group: CreateGroupState,
+    friends_modal: FriendsModalState,
+    lightbox: LightboxState,
 }
 
 impl ZaloLiteApp {
@@ -299,7 +373,65 @@ impl ZaloLiteApp {
         api: ApiClient,
         tx: Sender<UiEvent>,
         rx: Receiver<UiEvent>,
+        egui_ctx: egui::Context,
+        notify_state: Arc<Mutex<SharedNotifyState>>,
     ) -> Self {
+        let thread_gen = Arc::new(AtomicU64::new(1));
+        let (img_req_tx, img_req_rx) = mpsc::channel::<(u64, String)>();
+
+        // Single dedicated background image worker: prevents multi-thread JPEG decode RAM spikes
+        // and skips stale image URLs immediately when the user switches conversations.
+        let worker_api = api.clone();
+        let worker_tx = tx.clone();
+        let worker_gen = Arc::clone(&thread_gen);
+        let worker_ctx = egui_ctx.clone();
+        thread::spawn(move || {
+            while let Ok((req_gen, target_url)) = img_req_rx.recv() {
+                if req_gen != worker_gen.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let loaded = (|| -> Option<([usize; 2], Vec<u8>)> {
+                    let bytes = worker_api.fetch_image_bytes(&target_url).ok()?;
+                    if req_gen != worker_gen.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    drop(bytes);
+                    let thumb = if img.width() > MAX_THUMB_DIM || img.height() > MAX_THUMB_DIM {
+                        img.thumbnail(MAX_THUMB_DIM, MAX_THUMB_DIM)
+                    } else {
+                        img
+                    };
+                    let rgba = thumb.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    Some((size, rgba.into_raw()))
+                })();
+
+                if req_gen != worker_gen.load(Ordering::Relaxed) {
+                    continue;
+                }
+                match loaded {
+                    Some((size, rgba)) => {
+                        let _ = worker_tx.send(UiEvent::ImageLoaded {
+                            gen: req_gen,
+                            url: target_url,
+                            size,
+                            rgba,
+                        });
+                    }
+                    None => {
+                        let _ = worker_tx.send(UiEvent::ImageLoadFailed { url: target_url });
+                    }
+                }
+                worker_ctx.request_repaint();
+            }
+        });
+
+        let (tray, tray_rx) = match win_tray::TrayHandle::spawn(egui_ctx.clone()) {
+            Some((handle, rx_cmd)) => (Some(handle), Some(rx_cmd)),
+            None => (None, None),
+        };
+
         Self {
             _backend_proc: backend_proc,
             api,
@@ -314,9 +446,19 @@ impl ZaloLiteApp {
             qr_texture: None,
             qr_cached_src: String::new(),
             was_minimized: false,
+            tray,
+            tray_rx,
+            notify_state,
+            last_title_unread: -1,
+            hidden_to_tray: false,
+            force_quit: false,
+            window_focused: true,
             image_cache: HashMap::new(),
             image_lru: VecDeque::new(),
             image_loading: HashSet::new(),
+            thread_gen,
+            img_req_tx,
+            last_ram_trim: Instant::now(),
             conversations: Vec::new(),
             conv_search: String::new(),
             active_thread: None,
@@ -352,6 +494,17 @@ impl ZaloLiteApp {
             link_msg: String::new(),
             toast_text: String::new(),
             toast_until: None,
+            active_nav: ActiveNav::Messages,
+            conv_filter: ConvFilter::All,
+            selected_label_id: None,
+            labels: Vec::new(),
+            quick_messages: Vec::new(),
+            contacts: ContactsState::default(),
+            settings_modal: SettingsModalState::default(),
+            drawer: DrawerState::default(),
+            create_group: CreateGroupState::default(),
+            friends_modal: FriendsModalState::default(),
+            lightbox: LightboxState::default(),
         }
     }
 
@@ -373,8 +526,8 @@ impl ZaloLiteApp {
         });
     }
 
-    /// Lazily requests an allowlisted Zalo image via the localhost proxy and downscales it for low RAM.
-    fn request_inline_image(&mut self, ctx: &egui::Context, url: &str) {
+    /// Queues an allowlisted Zalo image on the single sequential image worker (capped & generation-tagged).
+    fn request_inline_image(&mut self, _ctx: &egui::Context, url: &str) {
         if url.is_empty()
             || !url.starts_with("https://")
             || self.image_cache.contains_key(url)
@@ -383,25 +536,53 @@ impl ZaloLiteApp {
             return;
         }
         self.image_loading.insert(url.to_string());
-        let target_url = url.to_string();
-        self.spawn_task(ctx, move |api, tx| {
-            if let Ok(bytes) = api.fetch_image_bytes(&target_url) {
-                if let Ok(img) = image::load_from_memory(&bytes) {
-                    let thumb = if img.width() > MAX_THUMB_DIM || img.height() > MAX_THUMB_DIM {
-                        img.thumbnail(MAX_THUMB_DIM, MAX_THUMB_DIM)
-                    } else {
-                        img
-                    };
-                    let rgba = thumb.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let _ = tx.send(UiEvent::ImageLoaded {
-                        url: target_url,
-                        size,
-                        rgba: rgba.into_raw(),
-                    });
+        let gen = self.thread_gen.load(Ordering::Relaxed);
+        let _ = self.img_req_tx.send((gen, url.to_string()));
+    }
+
+    /// Trims freed OS pages from both Rust GUI and child Node.js processes (throttled to avoid overhead).
+    fn trim_ram_if_due(&mut self, min_interval_secs: u64) {
+        if self.last_ram_trim.elapsed() >= Duration::from_secs(min_interval_secs) {
+            self.last_ram_trim = Instant::now();
+            win_mem::trim_current_process();
+            win_mem::trim_process_by_pid(self._backend_proc.child_pid());
+        }
+    }
+
+    /// Syncs current focus/hidden/mute/active-thread state into `SharedNotifyState` for the 24/7
+    /// WebSocket thread and updates the window title with the unread count (`(N) Zalo Lite`).
+    fn sync_notify_state(&mut self, ctx: &egui::Context) {
+        if let Ok(mut st) = self.notify_state.lock() {
+            st.hidden_or_unfocused = self.hidden_to_tray || self.was_minimized || !self.window_focused;
+            st.active_thread = self
+                .active_thread
+                .as_ref()
+                .map(|(t, id, _)| (*t, id.clone()));
+            st.muted_threads.clear();
+            st.conv_names.clear();
+            for c in &self.conversations {
+                let key = (c.thread_type, c.thread_id.clone());
+                if c.muted {
+                    st.muted_threads.insert(key.clone());
                 }
+                st.conv_names.insert(key, c.name.clone());
             }
-        });
+        }
+        let total_unread: i32 = self
+            .conversations
+            .iter()
+            .filter(|c| !c.archived && !c.muted)
+            .map(|c| c.unread_count)
+            .sum();
+        if total_unread != self.last_title_unread {
+            self.last_title_unread = total_unread;
+            let title = if total_unread > 0 {
+                format!("({total_unread}) Zalo Lite")
+            } else {
+                "Zalo Lite".to_string()
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
     }
 
     fn reload_conversations(&self, ctx: &egui::Context) {
@@ -422,12 +603,33 @@ impl ZaloLiteApp {
         thread_id: String,
         name: String,
     ) {
-        self.active_thread = Some((thread_type, thread_id.clone(), name));
+        // Bump generation to cancel all in-flight thumbnail decodes from the previous conversation
+        self.thread_gen.fetch_add(1, Ordering::Relaxed);
+
+        // Evict all per-conversation GPU textures, group member lists, and Vec capacities immediately
+        // so opening many conversations never accumulates RAM.
+        self.image_cache.clear();
+        self.image_cache.shrink_to_fit();
+        self.image_lru.clear();
+        self.image_lru.shrink_to_fit();
+        self.image_loading.clear();
+        self.image_loading.shrink_to_fit();
+        self.group_members.retain(|gid, _| gid == &thread_id);
+        self.group_members.shrink_to_fit();
+        self.lightbox.close();
+        self.msg_search_results.clear();
+        self.msg_search_results.shrink_to_fit();
+
+        self.active_thread = Some((thread_type, thread_id.clone(), name.clone()));
+        self.drawer.reset_for_thread(&name);
         self.messages.clear();
+        self.messages.shrink_to_fit();
         self.reply_target = None;
         self.pending_mentions.clear();
         self.typing_until = None;
         self.has_more_history = false;
+        self.sync_notify_state(ctx);
+        self.trim_ram_if_due(5);
 
         if let Some(c) = self
             .conversations
@@ -439,8 +641,20 @@ impl ZaloLiteApp {
 
         let tid_read = thread_id.clone();
         self.spawn_task(ctx, move |api, _| {
-            let _ = api.mark_read(thread_type, &tid_read);
+            if api.mark_seen_remote(thread_type, &tid_read).is_err() {
+                let _ = api.mark_read(thread_type, &tid_read);
+            }
         });
+
+        if self.drawer.open && self.drawer.tab == DrawerTab::Media {
+            let tid_media = thread_id.clone();
+            let kind = self.drawer.media_kind.clone();
+            self.spawn_task(ctx, move |api, tx| {
+                if let Ok(items) = api.get_shared_media(thread_type, &tid_media, &kind) {
+                    let _ = tx.send(UiEvent::SharedMedia { kind, items });
+                }
+            });
+        }
 
         let tid_msgs = thread_id.clone();
         self.spawn_task(ctx, move |api, tx| {
@@ -491,6 +705,7 @@ impl ZaloLiteApp {
                 }
                 UiEvent::Conversations(list) => {
                     self.conversations = list;
+                    self.sync_notify_state(ctx);
                 }
                 UiEvent::Messages {
                     thread_type,
@@ -516,26 +731,78 @@ impl ZaloLiteApp {
                     }
                 }
                 UiEvent::IncomingMessage { message, live } => {
-                    if let Some((at, aid, _)) = &self.active_thread {
-                        if *at == message.thread_type && *aid == message.thread_id {
-                            if !self.messages.iter().any(|m| m.msg_id == message.msg_id) {
-                                self.messages.push(message.clone());
-                                if self.messages.len() > MAX_UI_MESSAGES {
-                                    let excess = self.messages.len() - MAX_UI_MESSAGES;
-                                    self.messages.drain(0..excess);
-                                }
-                                self.scroll_to_bottom = true;
+                    let is_active_chat = self
+                        .active_thread
+                        .as_ref()
+                        .map(|(at, aid, _)| *at == message.thread_type && *aid == message.thread_id)
+                        .unwrap_or(false);
+
+                    if is_active_chat {
+                        if !self.messages.iter().any(|m| m.msg_id == message.msg_id) {
+                            self.messages.push(message.clone());
+                            if self.messages.len() > MAX_UI_MESSAGES {
+                                let excess = self.messages.len() - MAX_UI_MESSAGES;
+                                self.messages.drain(0..excess);
                             }
-                            self.typing_until = None;
-                            if live && !message.is_self {
-                                let tid = message.thread_id.clone();
-                                let tt = message.thread_type;
-                                self.spawn_task(ctx, move |api, _| {
-                                    let _ = api.mark_read(tt, &tid);
-                                });
-                            }
+                            self.scroll_to_bottom = true;
+                        }
+                        self.typing_until = None;
+                        if live && !message.is_self && !self.hidden_to_tray && self.window_focused {
+                            let tid = message.thread_id.clone();
+                            let tt = message.thread_type;
+                            self.spawn_task(ctx, move |api, _| {
+                                let _ = api.mark_read(tt, &tid);
+                            });
                         }
                     }
+
+                    // Immediately update conversation list in memory (0ms badge & preview update)
+                    let preview_str = if !message.text.is_empty() {
+                        message.text.clone()
+                    } else if message.kind == "image" {
+                        "[Hình ảnh]".to_string()
+                    } else if message.kind == "sticker" {
+                        "[Sticker]".to_string()
+                    } else if !message.file_name.is_empty() {
+                        format!("[Tệp] {}", message.file_name)
+                    } else {
+                        "[Tin nhắn mới]".to_string()
+                    };
+
+                    let viewing_now =
+                        is_active_chat && !self.hidden_to_tray && !self.was_minimized && self.window_focused;
+                    let mut conv_display_name = if !message.sender_name.is_empty() {
+                        message.sender_name.clone()
+                    } else {
+                        message.thread_id.clone()
+                    };
+                    if let Some(c) = self.conversations.iter_mut().find(|c| {
+                        c.thread_type == message.thread_type && c.thread_id == message.thread_id
+                    }) {
+                        conv_display_name = c.name.clone();
+                        if message.ts >= c.last_message_ts {
+                            c.last_message_ts = message.ts;
+                            c.last_message_preview = preview_str.clone();
+                        }
+                        if live && !message.is_self && !viewing_now {
+                            c.unread_count += 1;
+                        }
+                    }
+                    self.conversations.sort_by(|a, b| {
+                        b.pinned
+                            .cmp(&a.pinned)
+                            .then_with(|| b.last_message_ts.cmp(&a.last_message_ts))
+                    });
+                    self.sync_notify_state(ctx);
+
+                    // In-app toast banner when a live message arrives in another chat while app is open
+                    if live && !message.is_self && !is_active_chat && !self.hidden_to_tray {
+                        self.toast(format!(
+                            "Tin mới từ {conv_display_name}: {}",
+                            truncate_chars(&preview_str, 55)
+                        ));
+                    }
+
                     self.reload_conversations(ctx);
                 }
                 UiEvent::Undo { global_msg_id } => {
@@ -562,7 +829,16 @@ impl ZaloLiteApp {
                     }
                 }
                 UiEvent::GroupMembers { group_id, members } => {
-                    self.group_members.insert(group_id, members);
+                    // Keep only the active group's member list in RAM to prevent unbounded growth
+                    if self
+                        .active_thread
+                        .as_ref()
+                        .map(|(tt, tid, _)| *tt == 1 && tid == &group_id)
+                        .unwrap_or(false)
+                    {
+                        self.group_members.clear();
+                        self.group_members.insert(group_id, members);
+                    }
                 }
                 UiEvent::SearchResults(res) => {
                     self.msg_search_results = res;
@@ -570,8 +846,16 @@ impl ZaloLiteApp {
                 UiEvent::Stickers(list) => {
                     self.stickers = list;
                 }
-                UiEvent::ImageLoaded { url, size, rgba } => {
+                UiEvent::ImageLoaded {
+                    gen,
+                    url,
+                    size,
+                    rgba,
+                } => {
                     self.image_loading.remove(&url);
+                    if gen != self.thread_gen.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
                     let tex = ctx.load_texture(&url, color_img, egui::TextureOptions::LINEAR);
                     // Evict oldest cached texture if exceeding MAX_IMAGE_CACHE
@@ -582,6 +866,107 @@ impl ZaloLiteApp {
                     }
                     self.image_lru.push_back(url.clone());
                     self.image_cache.insert(url, tex);
+                }
+                UiEvent::ImageLoadFailed { url } => {
+                    self.image_loading.remove(&url);
+                }
+                UiEvent::LightboxImageLoaded {
+                    url,
+                    size,
+                    rgba,
+                    raw_bytes,
+                } => {
+                    if self.lightbox.url.as_deref() == Some(url.as_str()) {
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                        let tex = ctx.load_texture(
+                            format!("lightbox:{url}"),
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.lightbox.texture = Some(tex);
+                        self.lightbox.raw_bytes = raw_bytes;
+                        self.lightbox.loading = false;
+                    }
+                }
+                UiEvent::SharedMedia { kind, items } => {
+                    if self.drawer.media_kind == kind {
+                        self.drawer.shared_media = items;
+                    }
+                }
+                UiEvent::GroupLink(info) => {
+                    self.drawer.group_link = Some(info);
+                }
+                UiEvent::GroupBoard(items) => {
+                    self.drawer.board_items = items;
+                }
+                UiEvent::Reminders(items) => {
+                    self.drawer.reminders = items;
+                }
+                UiEvent::SentFriendRequests(reqs) => {
+                    self.contacts.sent_requests = reqs.clone();
+                    self.friends_modal.sent_requests = reqs;
+                }
+                UiEvent::OnlineFriends(onlines) => {
+                    self.contacts.online_friends = onlines.clone();
+                    self.friends_modal.online_friends = onlines;
+                }
+                UiEvent::FriendRecommendations {
+                    incoming,
+                    suggestions,
+                } => {
+                    self.contacts.incoming_requests = incoming;
+                    self.contacts.suggestions = suggestions;
+                }
+                UiEvent::GroupInvitations(invs) => {
+                    self.contacts.group_invites = invs;
+                }
+                UiEvent::PendingGroupMembers(users) => {
+                    self.drawer.pending_members = users;
+                }
+                UiEvent::OwnProfileLoaded(profile) => {
+                    self.settings_modal.bio_input = profile.bio.clone();
+                    self.settings_modal.profile = Some(profile);
+                }
+                UiEvent::OwnQrLoaded { size, rgba } => {
+                    if self.settings_modal.open {
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                        let tex = ctx.load_texture("my_qr_code", color_img, egui::TextureOptions::LINEAR);
+                        self.settings_modal.qr_texture = Some(tex);
+                    }
+                }
+                UiEvent::PrivacySettingsLoaded(cfg) => {
+                    self.settings_modal.privacy = Some(cfg);
+                }
+                UiEvent::LabelsLoaded(labels) => {
+                    self.labels = labels;
+                }
+                UiEvent::QuickMessagesLoaded(items) => {
+                    self.quick_messages = items;
+                }
+                UiEvent::CloudOpened {
+                    thread_id,
+                    synced_count,
+                } => {
+                    self.active_nav = ActiveNav::Messages;
+                    self.reload_conversations(ctx);
+                    if !thread_id.is_empty() {
+                        self.select_conversation(ctx, 0, thread_id, "Cloud của tôi".into());
+                    }
+                    if synced_count > 0 {
+                        self.toast(format!("Đã đồng bộ {synced_count} tin Cloud của tôi."));
+                    }
+                }
+                UiEvent::ChatHistoryCleared {
+                    thread_type,
+                    thread_id,
+                } => {
+                    if let Some((at, aid, _)) = &self.active_thread {
+                        if *at == thread_type && *aid == thread_id {
+                            self.messages.clear();
+                            self.has_more_history = false;
+                        }
+                    }
+                    self.reload_conversations(ctx);
                 }
                 UiEvent::PhoneFound(user) => {
                     self.phone_found = Some(user);
@@ -732,15 +1117,13 @@ impl ZaloLiteApp {
         let mut clicked_conv: Option<(i32, String, String)> = None;
 
         egui::SidePanel::left("sidebar")
-            .resizable(true)
-            .default_width(304.0)
-            .min_width(250.0)
-            .max_width(400.0)
+            .resizable(false)
+            .exact_width(316.0)
             .frame(
                 egui::Frame::NONE
                     .fill(C_SURFACE)
                     .stroke(egui::Stroke::new(1.0_f32, C_BORDER))
-                    .inner_margin(egui::Margin::symmetric(14, 12)),
+                    .inner_margin(egui::Margin::symmetric(12, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -798,14 +1181,15 @@ impl ZaloLiteApp {
                 }
 
                 ui.add_space(10.0);
+                // Search + Quick Add Friend / Create Group (matches official Zalo PC header)
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.conv_search)
                             .hint_text("Tìm kiếm người hoặc nhóm...")
-                            .margin(egui::Margin::symmetric(10, 7))
-                            .desired_width((ui.available_width() - 78.0).max(120.0)),
+                            .margin(egui::Margin::symmetric(8, 6))
+                            .desired_width((ui.available_width() - 106.0).max(110.0)),
                     );
-                    if primary_button(ui, "+ SĐT")
+                    if primary_button(ui, "+SĐT")
                         .on_hover_text("Tìm & kết bạn qua số điện thoại")
                         .clicked()
                     {
@@ -813,16 +1197,113 @@ impl ZaloLiteApp {
                         self.phone_input.clear();
                         self.phone_found = None;
                     }
+                    if ghost_button(ui, "+Nhóm")
+                        .on_hover_text("Tạo nhóm trò chuyện mới")
+                        .clicked()
+                    {
+                        self.create_group.open = true;
+                    }
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+                // Official Zalo PC filter bar: Tất cả | Chưa đọc | Lưu trữ | Phân loại (Labels)
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            self.conv_filter == ConvFilter::All && self.selected_label_id.is_none(),
+                            "Tất cả",
+                        )
+                        .clicked()
+                    {
+                        self.conv_filter = ConvFilter::All;
+                        self.selected_label_id = None;
+                    }
+                    if ui
+                        .selectable_label(self.conv_filter == ConvFilter::Unread, "Chưa đọc")
+                        .clicked()
+                    {
+                        self.conv_filter = ConvFilter::Unread;
+                        self.selected_label_id = None;
+                    }
+                    if ui
+                        .selectable_label(self.conv_filter == ConvFilter::Archived, "Lưu trữ")
+                        .clicked()
+                    {
+                        self.conv_filter = ConvFilter::Archived;
+                        self.selected_label_id = None;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let lbl_text = self
+                            .selected_label_id
+                            .and_then(|id| self.labels.iter().find(|l| l.id == id))
+                            .map(|l| truncate_chars(&l.text, 10))
+                            .unwrap_or_else(|| "Phân loại".to_string());
+                        ui.menu_button(lbl_text, |ui| {
+                            if ui.button("Tất cả nhãn").clicked() {
+                                self.selected_label_id = None;
+                                ui.close_menu();
+                            }
+                            if ui.button("Tải lại nhãn từ Zalo").clicked() {
+                                self.spawn_task(ctx, |api, tx| match api.get_labels() {
+                                    Ok(labels) => {
+                                        let _ = tx.send(UiEvent::LabelsLoaded(labels));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(UiEvent::Toast(e));
+                                    }
+                                });
+                                ui.close_menu();
+                            }
+                            if !self.labels.is_empty() {
+                                ui.separator();
+                                for l in &self.labels {
+                                    if ui.button(&l.text).clicked() {
+                                        self.selected_label_id = Some(l.id);
+                                        self.conv_filter = ConvFilter::All;
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(6.0);
                 let q = self.conv_search.trim().to_lowercase();
+                let label_threads: Option<HashSet<&str>> = self.selected_label_id.and_then(|lid| {
+                    self.labels
+                        .iter()
+                        .find(|l| l.id == lid)
+                        .map(|l| l.conversations.iter().map(|s| s.as_str()).collect())
+                });
                 let list_height = (ui.available_height() - 32.0).max(120.0);
                 egui::ScrollArea::vertical()
                     .max_height(list_height)
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
                         for c in &self.conversations {
+                            match self.conv_filter {
+                                ConvFilter::All => {
+                                    if c.archived {
+                                        continue;
+                                    }
+                                }
+                                ConvFilter::Unread => {
+                                    if c.archived || c.unread_count <= 0 {
+                                        continue;
+                                    }
+                                }
+                                ConvFilter::Archived => {
+                                    if !c.archived {
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(ref allowed) = label_threads {
+                                if !allowed.contains(c.thread_id.as_str()) {
+                                    continue;
+                                }
+                            }
                             if !q.is_empty()
                                 && !c.name.to_lowercase().contains(&q)
                                 && !c.thread_id.contains(&q)
@@ -1053,6 +1534,23 @@ impl ZaloLiteApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let info_lbl = if self.drawer.open { "Ẩn thông tin" } else { "Thông tin" };
+                        if ui
+                            .small_button(info_lbl)
+                            .on_hover_text("Mở bảng thông tin hội thoại, kho lưu trữ, quản lý nhóm & bảng tin")
+                            .clicked()
+                        {
+                            self.drawer.open = !self.drawer.open;
+                            if self.drawer.open && self.drawer.tab == DrawerTab::Media {
+                                let tid = active_tid.clone();
+                                let kind = self.drawer.media_kind.clone();
+                                self.spawn_task(ctx, move |api, tx| {
+                                    if let Ok(items) = api.get_shared_media(active_tt, &tid, &kind) {
+                                        let _ = tx.send(UiEvent::SharedMedia { kind, items });
+                                    }
+                                });
+                            }
+                        }
                         if ui
                             .small_button("Gọi")
                             .on_hover_text("Mở cửa sổ gọi thoại/video tạm (tắt là trả sạch RAM)")
@@ -1291,6 +1789,45 @@ impl ZaloLiteApp {
                     }
                 }
 
+                // Floating `/` Quick Message autocomplete popup (zero composer layout jitter)
+                if let Some(slash_q) = self.composer_text.strip_prefix('/') {
+                    let sq = slash_q.trim().to_lowercase();
+                    let matches: Vec<&QuickMessageItem> = self
+                        .quick_messages
+                        .iter()
+                        .filter(|q| {
+                            sq.is_empty()
+                                || q.keyword.to_lowercase().contains(&sq)
+                                || q.title.to_lowercase().contains(&sq)
+                        })
+                        .take(6)
+                        .collect();
+                    if !matches.is_empty() {
+                        let mut chosen: Option<String> = None;
+                        egui::Frame::NONE
+                            .fill(C_PRIMARY_SOFT)
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(C_PRIMARY, egui::RichText::new("Tin nhắn nhanh:").small().strong());
+                                    for item in &matches {
+                                        if ui
+                                            .small_button(format!("/{} — {}", item.keyword, truncate_chars(&item.title, 28)))
+                                            .clicked()
+                                        {
+                                            chosen = Some(item.title.clone());
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                        if let Some(full) = chosen {
+                            self.composer_text = full;
+                        }
+                    }
+                }
+
                 let can_send = self.state.status == "online";
                 let mut send_now = false;
 
@@ -1342,6 +1879,19 @@ impl ZaloLiteApp {
                             self.link_url.clear();
                             self.link_msg.clear();
                         }
+                        if ui
+                            .small_button("Nhanh (/)")
+                            .on_hover_text("Mở quản lý & tải tin nhắn nhanh (gõ / trong ô chat)")
+                            .clicked()
+                        {
+                            self.settings_modal.open = true;
+                            self.settings_modal.tab = SettingsTab::QuickMessages;
+                            self.spawn_task(ctx, |api, tx| {
+                                if let Ok(items) = api.get_quick_messages() {
+                                    let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
+                                }
+                            });
+                        }
                     });
                     ui.add_space(4.0);
 
@@ -1375,11 +1925,47 @@ impl ZaloLiteApp {
                             }
                             send_now = true;
                         }
+                        // Ctrl+V clipboard image paste (zero-dep Win32 CF_DIB -> PNG)
+                        let ctrl_v = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V));
+                        if ctrl_v {
+                            match win_clip::read_clipboard_image_png() {
+                                Ok(Some((png_bytes, w, h))) => {
+                                    let tid = active_tid.clone();
+                                    self.toast("Đang gửi ảnh dán từ clipboard...");
+                                    self.spawn_task(ctx, move |api, tx| {
+                                        let fname = format!("clipboard_{}.png", chrono::Local::now().timestamp());
+                                        match api.send_attachment_bytes(active_tt, &tid, &fname, "image/png", &png_bytes, w, h) {
+                                            Ok(()) => { let _ = tx.send(UiEvent::Toast("Đã gửi ảnh clipboard.".into())); }
+                                            Err(e) => { let _ = tx.send(UiEvent::Toast(format!("Gửi ảnh dán lỗi: {e}"))); }
+                                        }
+                                    });
+                                }
+                                Ok(None) => {}
+                                Err(e) => self.toast(e),
+                            }
+                        }
                         if primary_button(ui, "Gửi").clicked() {
                             send_now = true;
                         }
                     });
                 });
+
+                // Drag-and-drop files onto the chat window
+                let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+                    i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
+                });
+                if !dropped.is_empty() {
+                    let tid = active_tid.clone();
+                    let count = dropped.len().min(5);
+                    self.toast(format!("Đang gửi {count} tệp kéo thả..."));
+                    self.spawn_task(ctx, move |api, tx| {
+                        for p in dropped.into_iter().take(5) {
+                            if let Err(e) = api.send_attachment(active_tt, &tid, &p) {
+                                let _ = tx.send(UiEvent::Toast(format!("Gửi tệp lỗi: {e}")));
+                            }
+                        }
+                    });
+                }
 
                 if send_now {
                     self.send_current_text(ctx);
@@ -1401,6 +1987,7 @@ impl ZaloLiteApp {
                 let mut action_undo: Option<String> = None;
                 let mut action_delete: Option<String> = None;
                 let mut action_forward: Option<String> = None;
+                let mut action_lightbox: Option<String> = None;
                 let mut images_to_fetch: Vec<String> = Vec::new();
 
                 egui::ScrollArea::vertical()
@@ -1546,7 +2133,12 @@ impl ZaloLiteApp {
                                                                 .min(1.0);
                                                             let sz = raw * scale;
                                                             ui.add_space(4.0);
-                                                            ui.image((tex.id(), sz));
+                                                            let img_resp = ui
+                                                                .add(egui::Image::new((tex.id(), sz)).sense(egui::Sense::click()));
+                                                            if img_resp.clicked() && m.kind == "image" {
+                                                                let full = if !m.url.is_empty() { &m.url } else { img_url };
+                                                                action_lightbox = Some(full.to_string());
+                                                            }
                                                         } else {
                                                             images_to_fetch
                                                                 .push(img_url.to_string());
@@ -1673,6 +2265,9 @@ impl ZaloLiteApp {
 
                 for url in images_to_fetch {
                     self.request_inline_image(ctx, &url);
+                }
+                if let Some(url) = action_lightbox {
+                    self.open_lightbox(ctx, url);
                 }
                 if let Some(r) = action_reply {
                     self.reply_target = Some(r);
@@ -2145,26 +2740,906 @@ impl ZaloLiteApp {
             }
         }
     }
+
+    /// Downloads a full-resolution image via `/api/media/proxy` into the in-app Lightbox.
+    fn open_lightbox(&mut self, ctx: &egui::Context, url: String) {
+        self.lightbox.open_url(url.clone());
+        self.spawn_task(ctx, move |api, tx| {
+            match api.fetch_image_bytes(&url) {
+                Ok(raw_bytes) => match image::load_from_memory(&raw_bytes) {
+                    Ok(img) => {
+                        let resized = img.thumbnail(1600, 1600);
+                        let rgba = resized.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let _ = tx.send(UiEvent::LightboxImageLoaded {
+                            url,
+                            size,
+                            rgba: rgba.into_raw(),
+                            raw_bytes,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::Toast(format!("Giải mã ảnh lỗi: {e}")));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(UiEvent::Toast(format!("Tải ảnh lỗi: {e}")));
+                }
+            }
+        });
+    }
+
+    /// Renders the right-side Info Drawer and dispatches any emitted `DrawerAction`s asynchronously.
+    fn render_info_drawer_panel(&mut self, ctx: &egui::Context) {
+        let Some((active_tt, active_tid, active_name)) = self.active_thread.clone() else {
+            return;
+        };
+        let conv = self
+            .conversations
+            .iter()
+            .find(|c| c.thread_type == active_tt && c.thread_id == active_tid)
+            .cloned()
+            .unwrap_or_else(|| Conversation {
+                thread_type: active_tt,
+                thread_id: active_tid.clone(),
+                name: active_name.clone(),
+                ..Default::default()
+            });
+        let members = self
+            .group_members
+            .get(&active_tid)
+            .cloned()
+            .unwrap_or_default();
+
+        let actions = render_info_drawer(ctx, &mut self.drawer, &conv, &members, &self.conversations);
+        for action in actions {
+            match action {
+                DrawerAction::LoadSharedMedia(kind) => {
+                    let tid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| {
+                        match api.get_shared_media(active_tt, &tid, &kind) {
+                            Ok(items) => {
+                                let _ = tx.send(UiEvent::SharedMedia { kind, items });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(e));
+                            }
+                        }
+                    });
+                }
+                DrawerAction::ToggleArchive(archived) => {
+                    let tid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.toggle_archive(active_tt, &tid, archived) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            let _ = tx.send(UiEvent::Toast(if archived {
+                                "Đã lưu trữ hội thoại.".into()
+                            } else {
+                                "Đã bỏ lưu trữ hội thoại.".into()
+                            }));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::SetAutoDelete(ttl_ms) => {
+                    let tid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.set_auto_delete(active_tt, &tid, ttl_ms) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            let _ = tx.send(UiEvent::Toast("Đã cập nhật thời gian tin nhắn tự xóa.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::DeleteChatHistory => {
+                    let tid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.delete_chat_history(active_tt, &tid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ChatHistoryCleared {
+                                thread_type: active_tt,
+                                thread_id: tid,
+                            });
+                            let _ = tx.send(UiEvent::Toast("Đã xóa lịch sử trò chuyện.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::RenameGroup(new_name) => {
+                    let gid = active_tid.clone();
+                    let name_clone = new_name.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.rename_group(&gid, &name_clone) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            let _ = tx.send(UiEvent::Toast("Đã đổi tên nhóm.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                    if let Some((_, _, ref mut cur_name)) = self.active_thread {
+                        *cur_name = new_name;
+                    }
+                }
+                DrawerAction::AddGroupMember(uid) => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.add_group_members(&gid, &[uid]) {
+                        Ok(()) => {
+                            if let Ok(members) = api.get_group_members(&gid) {
+                                let _ = tx.send(UiEvent::GroupMembers { group_id: gid, members });
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã thêm thành viên vào nhóm.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::RemoveGroupMember(uid) => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.remove_group_members(&gid, &[uid]) {
+                        Ok(()) => {
+                            if let Ok(members) = api.get_group_members(&gid) {
+                                let _ = tx.send(UiEvent::GroupMembers { group_id: gid, members });
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã mời thành viên khỏi nhóm.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::ToggleGroupDeputy(uid, is_deputy) => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.toggle_group_deputy(&gid, &uid, is_deputy) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::Toast("Đã cập nhật quyền phó nhóm.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::LoadGroupLink => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.get_group_link(&gid) {
+                        Ok(info) => {
+                            let _ = tx.send(UiEvent::GroupLink(info));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::ToggleGroupLink(enabled) => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.toggle_group_link(&gid, enabled) {
+                        Ok(info) => {
+                            let _ = tx.send(UiEvent::GroupLink(info));
+                            let _ = tx.send(UiEvent::Toast("Đã cập nhật link tham gia nhóm.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::LoadPendingMembers => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.get_pending_group_members(&gid) {
+                        Ok(users) => {
+                            let _ = tx.send(UiEvent::PendingGroupMembers(users));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::ReviewPendingMember(uid, approve) => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| {
+                        match api.review_pending_group_member(&gid, &uid, approve) {
+                            Ok(()) => {
+                                if let Ok(users) = api.get_pending_group_members(&gid) {
+                                    let _ = tx.send(UiEvent::PendingGroupMembers(users));
+                                }
+                                let _ = tx.send(UiEvent::Toast(if approve {
+                                    "Đã duyệt thành viên vào nhóm.".into()
+                                } else {
+                                    "Đã từ chối yêu cầu vào nhóm.".into()
+                                }));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(e));
+                            }
+                        }
+                    });
+                }
+                DrawerAction::LeaveGroup => {
+                    let gid = active_tid.clone();
+                    self.active_thread = None;
+                    self.drawer.open = false;
+                    self.spawn_task(ctx, move |api, tx| match api.leave_group(&gid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            let _ = tx.send(UiEvent::Toast("Đã rời nhóm.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::DisperseGroup => {
+                    let gid = active_tid.clone();
+                    self.active_thread = None;
+                    self.drawer.open = false;
+                    self.spawn_task(ctx, move |api, tx| match api.disperse_group(&gid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            let _ = tx.send(UiEvent::Toast("Đã giải tán nhóm.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::LoadGroupBoard => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.get_group_board(&gid) {
+                        Ok(items) => {
+                            let _ = tx.send(UiEvent::GroupBoard(items));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::CreateGroupNote(title) => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.create_group_note(&gid, &title, true) {
+                        Ok(()) => {
+                            if let Ok(items) = api.get_group_board(&gid) {
+                                let _ = tx.send(UiEvent::GroupBoard(items));
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã tạo ghi chú nhóm.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::VotePoll(poll_id, opt_id) => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.vote_poll(poll_id, &[opt_id]) {
+                        Ok(()) => {
+                            if let Ok(items) = api.get_group_board(&gid) {
+                                let _ = tx.send(UiEvent::GroupBoard(items));
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã bình chọn.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::LockPoll(poll_id) => {
+                    let gid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.lock_poll(poll_id) {
+                        Ok(()) => {
+                            if let Ok(items) = api.get_group_board(&gid) {
+                                let _ = tx.send(UiEvent::GroupBoard(items));
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã khóa bình chọn.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::LoadReminders => {
+                    let tid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.get_reminders(active_tt, &tid) {
+                        Ok(items) => {
+                            let _ = tx.send(UiEvent::Reminders(items));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::CreateReminder(title) => {
+                    let tid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.create_reminder(active_tt, &tid, &title) {
+                        Ok(()) => {
+                            if let Ok(items) = api.get_reminders(active_tt, &tid) {
+                                let _ = tx.send(UiEvent::Reminders(items));
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã tạo nhắc hẹn.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::RemoveReminder(rid) => {
+                    let tid = active_tid.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.remove_reminder(active_tt, &tid, &rid) {
+                        Ok(()) => {
+                            if let Ok(items) = api.get_reminders(active_tt, &tid) {
+                                let _ = tx.send(UiEvent::Reminders(items));
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã xóa nhắc hẹn.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::ChangeFriendAlias(alias) => {
+                    let uid = active_tid.clone();
+                    let alias_clone = alias.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.change_friend_alias(&uid, &alias_clone) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            let _ = tx.send(UiEvent::Toast("Đã đặt tên gợi nhớ.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                    if let Some((_, _, ref mut cur_name)) = self.active_thread {
+                        *cur_name = alias;
+                    }
+                }
+                DrawerAction::RemoveFriend(uid) => {
+                    self.spawn_task(ctx, move |api, tx| match api.remove_friend(&uid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::Toast("Đã hủy kết bạn.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::SetBlockUser(uid, blocked) => {
+                    self.spawn_task(ctx, move |api, tx| match api.set_block_user(&uid, blocked) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::Toast(if blocked {
+                                "Đã chặn người dùng.".into()
+                            } else {
+                                "Đã bỏ chặn người dùng.".into()
+                            }));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                DrawerAction::OpenLightbox(url) => {
+                    self.open_lightbox(ctx, url);
+                }
+            }
+        }
+    }
+
+    /// Renders modular Phase 1 modals: Create Group, Friends Manager, and Image Lightbox.
+    fn render_phase1_modals(&mut self, ctx: &egui::Context) {
+        if let Some((name, members)) =
+            render_create_group_modal(ctx, &mut self.create_group, &self.conversations)
+        {
+            self.toast("Đang tạo nhóm...");
+            self.spawn_task(ctx, move |api, tx| match api.create_group(&name, &members) {
+                Ok(_gid) => {
+                    let _ = tx.send(UiEvent::ContactsSynced);
+                    let _ = tx.send(UiEvent::Toast(format!("Đã tạo nhóm \"{name}\".")));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::Toast(e));
+                }
+            });
+        }
+
+        let friend_actions =
+            render_friends_modal(ctx, &mut self.friends_modal, &self.conversations);
+        for action in friend_actions {
+            match action {
+                FriendAction::RefreshSent => {
+                    self.spawn_task(ctx, |api, tx| match api.get_sent_friend_requests() {
+                        Ok(reqs) => {
+                            let _ = tx.send(UiEvent::SentFriendRequests(reqs));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                FriendAction::RefreshOnline => {
+                    self.spawn_task(ctx, |api, tx| match api.get_online_friends() {
+                        Ok(list) => {
+                            let _ = tx.send(UiEvent::OnlineFriends(list));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                FriendAction::Accept(uid) => {
+                    self.spawn_task(ctx, move |api, tx| match api.accept_friend_request(&uid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            let _ = tx.send(UiEvent::Toast("Đã chấp nhận lời mời kết bạn.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                FriendAction::Reject(uid) => {
+                    self.spawn_task(ctx, move |api, tx| match api.reject_friend_request(&uid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::Toast("Đã từ chối lời mời kết bạn.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+            }
+        }
+
+        if let Some(msg) = render_lightbox(ctx, &mut self.lightbox) {
+            self.toast(msg);
+        }
+    }
+
+    /// Renders the 64px Zalo Blue left Navigation Rail and dispatches top-level navigation.
+    fn render_nav_rail_panel(&mut self, ctx: &egui::Context) {
+        let total_unread: i32 = self
+            .conversations
+            .iter()
+            .filter(|c| !c.archived && !c.muted)
+            .map(|c| c.unread_count)
+            .sum();
+        let account_name = self
+            .state
+            .account
+            .as_ref()
+            .map(|a| a.name.as_str())
+            .unwrap_or("Zalo");
+        let is_online = self.state.status == "online";
+
+        if let Some(action) = render_nav_rail(ctx, self.active_nav, total_unread, account_name, is_online) {
+            match action {
+                NavRailAction::SwitchNav(nav) => {
+                    self.active_nav = nav;
+                }
+                NavRailAction::OpenMyCloud => {
+                    self.toast("Đang mở Cloud của tôi...");
+                    self.spawn_task(ctx, |api, tx| match api.sync_cloud_messages() {
+                        Ok((thread_id, synced_count)) => {
+                            let _ = tx.send(UiEvent::CloudOpened {
+                                thread_id,
+                                synced_count,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                NavRailAction::OpenProfile => {
+                    self.settings_modal.open = true;
+                    self.settings_modal.tab = SettingsTab::Profile;
+                    self.load_profile_and_qr(ctx);
+                }
+                NavRailAction::OpenQuickMessages => {
+                    self.settings_modal.open = true;
+                    self.settings_modal.tab = SettingsTab::QuickMessages;
+                    self.spawn_task(ctx, |api, tx| match api.get_quick_messages() {
+                        Ok(items) => {
+                            let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                NavRailAction::OpenSettings => {
+                    self.settings_modal.open = true;
+                    self.settings_modal.tab = SettingsTab::Privacy;
+                    self.spawn_task(ctx, |api, tx| match api.get_account_settings() {
+                        Ok(cfg) => {
+                            let _ = tx.send(UiEvent::PrivacySettingsLoaded(cfg));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Loads own profile info and My QR code image asynchronously.
+    fn load_profile_and_qr(&self, ctx: &egui::Context) {
+        self.spawn_task(ctx, |api, tx| {
+            if let Ok(profile) = api.get_own_profile() {
+                let _ = tx.send(UiEvent::OwnProfileLoaded(profile));
+            }
+            if let Ok(qr_url) = api.get_own_qr_url() {
+                if qr_url.starts_with("https://") {
+                    if let Ok(bytes) = api.fetch_image_bytes(&qr_url) {
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            let rgba = img.thumbnail(300, 300).to_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let _ = tx.send(UiEvent::OwnQrLoaded {
+                                size,
+                                rgba: rgba.into_raw(),
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Renders the Contacts Workspace (`Danh bạ`) and dispatches its emitted actions.
+    fn render_contacts_panel(&mut self, ctx: &egui::Context) {
+        let actions = render_contacts_workspace(ctx, &mut self.contacts, &self.conversations);
+        for action in actions {
+            match action {
+                ContactsAction::OpenConversation(tt, tid, name) => {
+                    self.active_nav = ActiveNav::Messages;
+                    self.select_conversation(ctx, tt, tid, name);
+                }
+                ContactsAction::OpenCreateGroup => {
+                    self.create_group.open = true;
+                }
+                ContactsAction::OpenFindPhone => {
+                    self.show_phone_modal = true;
+                    self.phone_input.clear();
+                    self.phone_found = None;
+                }
+                ContactsAction::RefreshOnline => {
+                    self.spawn_task(ctx, |api, tx| match api.get_online_friends() {
+                        Ok(list) => {
+                            let _ = tx.send(UiEvent::OnlineFriends(list));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                ContactsAction::RefreshRecommendations => {
+                    self.spawn_task(ctx, |api, tx| match api.get_friend_recommendations() {
+                        Ok((incoming, suggestions)) => {
+                            let _ = tx.send(UiEvent::FriendRecommendations {
+                                incoming,
+                                suggestions,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                ContactsAction::RefreshSentRequests => {
+                    self.spawn_task(ctx, |api, tx| match api.get_sent_friend_requests() {
+                        Ok(reqs) => {
+                            let _ = tx.send(UiEvent::SentFriendRequests(reqs));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                ContactsAction::RefreshGroupInvites => {
+                    self.spawn_task(ctx, |api, tx| match api.get_group_invitations() {
+                        Ok(invs) => {
+                            let _ = tx.send(UiEvent::GroupInvitations(invs));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                ContactsAction::AcceptFriend(uid) => {
+                    self.spawn_task(ctx, move |api, tx| match api.accept_friend_request(&uid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            let _ = tx.send(UiEvent::Toast("Đã đồng ý kết bạn.".into()));
+                            if let Ok((incoming, suggestions)) = api.get_friend_recommendations() {
+                                let _ = tx.send(UiEvent::FriendRecommendations {
+                                    incoming,
+                                    suggestions,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                ContactsAction::RejectFriend(uid) => {
+                    self.spawn_task(ctx, move |api, tx| match api.reject_friend_request(&uid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::Toast("Đã từ chối lời mời kết bạn.".into()));
+                            if let Ok((incoming, suggestions)) = api.get_friend_recommendations() {
+                                let _ = tx.send(UiEvent::FriendRecommendations {
+                                    incoming,
+                                    suggestions,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                ContactsAction::SendFriendRequest(uid) => {
+                    self.spawn_task(ctx, move |api, tx| {
+                        match api.send_friend_request(&uid, "Xin chào, kết bạn nhé!") {
+                            Ok(()) => {
+                                let _ = tx.send(UiEvent::Toast("Đã gửi lời mời kết bạn.".into()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(e));
+                            }
+                        }
+                    });
+                }
+                ContactsAction::JoinGroupInvite(gid) => {
+                    self.spawn_task(ctx, move |api, tx| match api.join_group_invitation(&gid) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            let _ = tx.send(UiEvent::Toast("Đã tham gia nhóm.".into()));
+                            if let Ok(invs) = api.get_group_invitations() {
+                                let _ = tx.send(UiEvent::GroupInvitations(invs));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                ContactsAction::JoinGroupByLink(link) => {
+                    self.spawn_task(ctx, move |api, tx| match api.join_group_by_link(&link) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            let _ = tx.send(UiEvent::Toast("Đã tham gia nhóm qua link.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Renders the tabbed Profile / Privacy / Quick Messages / System modal.
+    fn render_settings_modal_panel(&mut self, ctx: &egui::Context) {
+        let actions = render_settings_modal(ctx, &mut self.settings_modal, &self.quick_messages);
+        for action in actions {
+            match action {
+                SettingsAction::LoadProfileAndQr => {
+                    self.load_profile_and_qr(ctx);
+                }
+                SettingsAction::UpdateBio(bio) => {
+                    self.spawn_task(ctx, move |api, tx| match api.update_account_bio(&bio) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::Toast("Đã cập nhật tiểu sử.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::LoadPrivacy => {
+                    self.spawn_task(ctx, |api, tx| match api.get_account_settings() {
+                        Ok(cfg) => {
+                            let _ = tx.send(UiEvent::PrivacySettingsLoaded(cfg));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::UpdatePrivacy(key, val) => {
+                    self.spawn_task(ctx, move |api, tx| match api.update_account_setting(&key, val) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::Toast("Đã lưu cài đặt quyền riêng tư.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::LoadQuickMessages => {
+                    self.spawn_task(ctx, |api, tx| match api.get_quick_messages() {
+                        Ok(items) => {
+                            let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::AddQuickMessage(kw, title) => {
+                    self.spawn_task(ctx, move |api, tx| match api.add_quick_message(&kw, &title) {
+                        Ok(()) => {
+                            if let Ok(items) = api.get_quick_messages() {
+                                let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã thêm tin nhắn nhanh.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::RemoveQuickMessage(id) => {
+                    self.spawn_task(ctx, move |api, tx| match api.remove_quick_message(id) {
+                        Ok(()) => {
+                            if let Ok(items) = api.get_quick_messages() {
+                                let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã xóa tin nhắn nhanh.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::SyncContacts => {
+                    self.toast("Đang đồng bộ danh bạ & nhóm...");
+                    self.spawn_task(ctx, |api, tx| match api.sync_contacts() {
+                        Ok((f, g)) => {
+                            let _ = tx.send(UiEvent::Toast(format!("Đã đồng bộ {f} bạn bè, {g} nhóm.")));
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::SyncRecent14Days => {
+                    self.toast("Đang đồng bộ 14 ngày... Bấm Xác nhận trên điện thoại.");
+                    self.spawn_task(ctx, |api, tx| match api.sync_recent_messages(14) {
+                        Ok((c, m)) => {
+                            let _ = tx.send(UiEvent::Toast(format!("Đã đồng bộ {c} hội thoại ({m} tin mới).")));
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::RefreshLabels => {
+                    self.spawn_task(ctx, |api, tx| match api.get_labels() {
+                        Ok(labels) => {
+                            let count = labels.len();
+                            let _ = tx.send(UiEvent::LabelsLoaded(labels));
+                            let _ = tx.send(UiEvent::Toast(format!("Đã tải {count} nhãn phân loại.")));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::Logout => {
+                    self.spawn_task(ctx, |api, _| {
+                        let _ = api.logout();
+                    });
+                }
+                SettingsAction::QuitApp => {
+                    self.force_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for ZaloLiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
 
-        // Trim Windows working set RAM automatically when minimized
-        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        if minimized && !self.was_minimized {
+        // Process System Tray menu/click commands
+        if let Some(ref rx_cmd) = self.tray_rx {
+            let mut restored = false;
+            let mut open_target: Option<(i32, String, String)> = None;
+            while let Ok(cmd) = rx_cmd.try_recv() {
+                match cmd {
+                    win_tray::TrayCommand::ShowWindow => {
+                        self.hidden_to_tray = false;
+                        restored = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    win_tray::TrayCommand::OpenConversation(tt, tid, name) => {
+                        self.hidden_to_tray = false;
+                        self.active_nav = ActiveNav::Messages;
+                        open_target = Some((tt, tid, name));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    win_tray::TrayCommand::QuitApp => {
+                        self.force_quit = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+            if let Some((tt, tid, name)) = open_target {
+                self.reload_conversations(ctx);
+                self.select_conversation(ctx, tt, tid, name);
+            } else if restored {
+                self.reload_conversations(ctx);
+                if let Some((tt, tid, _)) = self.active_thread.clone() {
+                    self.spawn_task(ctx, move |api, tx| {
+                        if let Ok(messages) = api.get_messages(tt, &tid, None, MAX_UI_MESSAGES as i32) {
+                            let _ = tx.send(UiEvent::Messages {
+                                thread_type: tt,
+                                thread_id: tid,
+                                messages,
+                                prepend: false,
+                            });
+                        }
+                    });
+                }
+            }
+        }
+
+        // Intercept window Close (X) -> silently hide to System Tray so background notifications keep working
+        if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit && self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
+            self.sync_notify_state(ctx);
+            self.last_ram_trim = Instant::now();
             win_mem::trim_current_process();
             win_mem::trim_process_by_pid(self._backend_proc.child_pid());
+            return;
         }
-        self.was_minimized = minimized;
+
+        let new_focused = ctx.input(|i| i.viewport().focused == Some(true));
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        if new_focused != self.window_focused || minimized != self.was_minimized {
+            self.window_focused = new_focused;
+            self.was_minimized = minimized;
+            self.sync_notify_state(ctx);
+        }
+
+        // Trim Windows working set RAM automatically when minimized or periodically (every 30s)
+        if minimized {
+            self.trim_ram_if_due(5);
+        } else {
+            self.trim_ram_if_due(30);
+        }
 
         if self.state.account.is_none() {
             self.render_auth_screen(ctx);
         } else {
-            self.render_sidebar(ctx);
-            self.render_chat_panel(ctx);
+            self.render_nav_rail_panel(ctx);
+            match self.active_nav {
+                ActiveNav::Messages => {
+                    self.render_sidebar(ctx);
+                    self.render_info_drawer_panel(ctx);
+                    self.render_chat_panel(ctx);
+                }
+                ActiveNav::Contacts => {
+                    self.render_contacts_panel(ctx);
+                }
+            }
             self.render_modals(ctx);
+            self.render_phase1_modals(ctx);
+            self.render_settings_modal_panel(ctx);
         }
 
         if let Some(until) = self.toast_until {

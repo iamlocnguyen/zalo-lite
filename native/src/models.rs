@@ -49,6 +49,10 @@ pub struct Conversation {
     pub pinned: bool,
     #[serde(default)]
     pub muted: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub auto_delete_ms: i64,
 }
 
 /// Quoted message snippet attached to a reply.
@@ -177,6 +181,216 @@ pub struct StickerItem {
     pub url: String,
 }
 
+/// Shared media/file/link row returned by `GET /api/conversations/media` (from SQLite).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMediaItem {
+    #[serde(default)]
+    pub msg_id: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub ts: i64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub thumb: String,
+    #[serde(default)]
+    pub file_name: String,
+}
+
+/// Group invite link status returned by `GET /api/groups/:id/link`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupLinkInfo {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub link: String,
+}
+
+/// Single option in a group poll.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollOptionItem {
+    #[serde(default)]
+    pub option_id: i64,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub votes: i64,
+    #[serde(default)]
+    pub voted: bool,
+}
+
+/// Group board item (poll, note, or pinned message) from `GET /api/groups/:id/board`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardItem {
+    #[serde(default)]
+    pub board_type: i32,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub options: Vec<PollOptionItem>,
+}
+
+/// Reminder entry returned by `GET /api/reminders`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub start_time: i64,
+}
+
+/// Outgoing sent friend request returned by `GET /api/friends/requests/sent`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentFriendRequest {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub time: i64,
+}
+
+/// Online friend status returned by `GET /api/friends/online`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineFriend {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// Incoming friend request or friend suggestion from `GET /api/friends/recommendations`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendRecommItem {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub time: i64,
+}
+
+/// Pending group invitation returned by `GET /api/groups/invitations`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupInviteItem {
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub group_name: String,
+    #[serde(default)]
+    pub inviter_name: String,
+    #[serde(default)]
+    pub total_member: i64,
+}
+
+/// Pending group member awaiting admin approval (`GET /api/groups/:id/pending`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMemberItem {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+/// Own Zalo account profile returned by `GET /api/account/profile`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnProfile {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub phone: String,
+}
+
+/// Zalo privacy settings DTO returned by `GET /api/account/settings`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacySettings {
+    #[serde(default)]
+    pub show_online_status: i32,
+    #[serde(default)]
+    pub display_seen_status: i32,
+    #[serde(default)]
+    pub add_friend_via_phone: i32,
+    #[serde(default)]
+    pub add_friend_via_qr: i32,
+    #[serde(default)]
+    pub receive_message: i32,
+    #[serde(default)]
+    pub accept_call: i32,
+    #[serde(default)]
+    pub quick_message: i32,
+    #[serde(default)]
+    pub archived_chat: i32,
+}
+
+/// Conversation label/category returned by `GET /api/labels`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelItem {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub conversations: Vec<String>,
+}
+
+/// Quick Message (`/shortcut`) template returned by `GET /api/quick-messages`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickMessageItem {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub keyword: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+/// Shared lightweight UI visibility/mute snapshot read directly by the 24/7 WebSocket thread
+/// so background Windows notifications fire even when `eframe::App::update()` is paused while hidden.
+#[derive(Debug, Default)]
+pub struct SharedNotifyState {
+    pub hidden_or_unfocused: bool,
+    pub active_thread: Option<(i32, String)>,
+    pub muted_threads: std::collections::HashSet<(i32, String)>,
+    pub conv_names: std::collections::HashMap<(i32, String), String>,
+}
+
 /// Asynchronous events pushed from background HTTP/WS threads into the egui main loop.
 #[derive(Debug)]
 pub enum UiEvent {
@@ -213,9 +427,50 @@ pub enum UiEvent {
     SearchResults(Vec<SearchResult>),
     Stickers(Vec<StickerItem>),
     ImageLoaded {
+        gen: u64,
         url: String,
         size: [usize; 2],
         rgba: Vec<u8>,
+    },
+    ImageLoadFailed {
+        url: String,
+    },
+    LightboxImageLoaded {
+        url: String,
+        size: [usize; 2],
+        rgba: Vec<u8>,
+        raw_bytes: Vec<u8>,
+    },
+    SharedMedia {
+        kind: String,
+        items: Vec<SharedMediaItem>,
+    },
+    GroupLink(GroupLinkInfo),
+    GroupBoard(Vec<BoardItem>),
+    Reminders(Vec<ReminderItem>),
+    SentFriendRequests(Vec<SentFriendRequest>),
+    OnlineFriends(Vec<OnlineFriend>),
+    FriendRecommendations {
+        incoming: Vec<FriendRecommItem>,
+        suggestions: Vec<FriendRecommItem>,
+    },
+    GroupInvitations(Vec<GroupInviteItem>),
+    PendingGroupMembers(Vec<PendingMemberItem>),
+    OwnProfileLoaded(OwnProfile),
+    OwnQrLoaded {
+        size: [usize; 2],
+        rgba: Vec<u8>,
+    },
+    PrivacySettingsLoaded(PrivacySettings),
+    LabelsLoaded(Vec<LabelItem>),
+    QuickMessagesLoaded(Vec<QuickMessageItem>),
+    CloudOpened {
+        thread_id: String,
+        synced_count: usize,
+    },
+    ChatHistoryCleared {
+        thread_type: i32,
+        thread_id: String,
     },
     PhoneFound(FoundUser),
     ContactsSynced,
