@@ -53,8 +53,19 @@ pub struct BackendProcess {
 
 impl BackendProcess {
     /// Spawns `node --max-old-space-size=64 src/server.js --stdin-watch` hidden and reads its bootstrap URL.
+    /// Prefers the portable `<project_root>\.runtime\node\node.exe` if present, falling back to system `node`.
     pub fn spawn(project_root: &Path) -> Result<Self, String> {
-        let mut child = Command::new("node")
+        let portable_node = project_root
+            .join(".runtime")
+            .join("node")
+            .join("node.exe");
+        let node_bin = if portable_node.exists() {
+            portable_node
+        } else {
+            PathBuf::from("node")
+        };
+
+        let mut child = Command::new(&node_bin)
             .args(["--max-old-space-size=64", "src/server.js", "--stdin-watch"])
             .current_dir(project_root)
             .stdin(Stdio::piped())
