@@ -3533,6 +3533,12 @@ impl ZaloLiteApp {
                         }
                     });
                 }
+                SettingsAction::CreateDesktopShortcut => {
+                    match resolve_project_root().and_then(|root| win_mem::create_desktop_shortcut(&root)) {
+                        Ok(path) => self.toast(format!("Đã tạo shortcut trên Desktop: {path}")),
+                        Err(e) => self.toast(e),
+                    }
+                }
                 SettingsAction::Logout => {
                     self.spawn_task(ctx, |api, _| {
                         let _ = api.logout();

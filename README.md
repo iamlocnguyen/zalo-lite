@@ -24,7 +24,13 @@ The official Zalo PC desktop client is built on Electron and often consumes **1.
 
 ## Usage
 
-### Option 1: Rust Native GUI (Lightest — ~183 MB Private / 224 MB WS, 2 processes)
+### 1-Click Install (Recommended)
+Double-click **`Install-ZaloLite.bat`** in the project folder. It will automatically:
+1. Check/install **Node.js** and **Rust** (via `winget` if missing)
+2. Run `npm install` and build the Rust Native GUI (`cargo build --release`)
+3. Create a **`Zalo Lite`** shortcut with the Zalo icon directly on your **Desktop**
+
+### Manual Run — Option 1: Rust Native GUI (Lightest — ~170–185 MB Private RAM, 4-Zone Dark Mode, System Tray)
 Requires Rust (`cargo`):
 ```powershell
 npm install

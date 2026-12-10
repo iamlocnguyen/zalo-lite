@@ -48,6 +48,7 @@ pub enum SettingsAction {
     SyncContacts,
     SyncRecent14Days,
     RefreshLabels,
+    CreateDesktopShortcut,
     Logout,
     QuitApp,
 }
@@ -230,6 +231,9 @@ pub fn render_settings_modal(
                         }
                         if ui.button("Tải nhãn Phân loại").clicked() {
                             actions.push(SettingsAction::RefreshLabels);
+                        }
+                        if ui.button("Tạo shortcut ra Desktop").clicked() {
+                            actions.push(SettingsAction::CreateDesktopShortcut);
                         }
                     });
                     ui.separator();

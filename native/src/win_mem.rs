@@ -72,3 +72,40 @@ pub fn open_on_demand_call_window() -> Result<(), String> {
 
     Ok(())
 }
+
+/// Creates a `Zalo Lite.lnk` shortcut on the user's Windows Desktop pointing to the current executable
+/// with its embedded Zalo Blue icon and project working directory.
+pub fn create_desktop_shortcut(project_root: &Path) -> Result<String, String> {
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?;
+    let exe_str = exe_path.to_string_lossy().replace('\'', "''");
+    let root_str = project_root.to_string_lossy().replace('\'', "''");
+
+    let ps_script = format!(
+        "$d = [Environment]::GetFolderPath('Desktop'); \
+         $p = Join-Path $d 'Zalo Lite.lnk'; \
+         $w = New-Object -ComObject WScript.Shell; \
+         $s = $w.CreateShortcut($p); \
+         $s.TargetPath = '{exe_str}'; \
+         $s.WorkingDirectory = '{root_str}'; \
+         $s.IconLocation = '{exe_str},0'; \
+         $s.Description = 'Zalo Lite'; \
+         $s.Save(); \
+         Write-Output $p"
+    );
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::os::windows::process::CommandExt;
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Không chạy được PowerShell tạo shortcut: {e}"))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Tạo shortcut thất bại: {}", err.trim()));
+    }
+    let path_out = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(path_out)
+}
