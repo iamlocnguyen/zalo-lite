@@ -4,6 +4,7 @@
  * WebSocket reconnection, outgoing rate-limited send queue, and message normalization.
  */
 import EventEmitter from "node:events";
+import fs from "node:fs";
 import path from "node:path";
 import { Zalo, ThreadType, LoginQRCallbackEventType, CloseReason, Reactions } from "zca-js";
 import {
@@ -992,13 +993,22 @@ export class ZaloClientManager extends EventEmitter {
       } catch {
         rawParsed = {};
       }
-      // Always quote as webchat text with a non-undefined propertyExt so Zalo's group /quote
+      // Always quote as webchat text with a valid Zalo propertyExt object so group /quote
       // endpoint never fails on synced messages (numeric msgType) or missing propertyExt.
       const safeQuoteText = target.text || target.fileName || target.url || "[Tin nhắn]";
+      const defaultPropExt = {
+        color: 0,
+        size: 0,
+        type: 0,
+        subType: 0,
+        ext: '{"shouldParseLinkOrContact":0}',
+      };
       zcaQuote = {
         content: safeQuoteText,
         msgType: "webchat",
-        propertyExt: rawParsed.propertyExt && typeof rawParsed.propertyExt === "object" ? rawParsed.propertyExt : {},
+        propertyExt: rawParsed.propertyExt && typeof rawParsed.propertyExt === "object"
+          ? rawParsed.propertyExt
+          : defaultPropExt,
         uidFrom: target.senderId || this.account.userId,
         msgId: String(target.msgId),
         cliMsgId: String(target.cliMsgId || target.msgId),
@@ -1026,6 +1036,14 @@ export class ZaloClientManager extends EventEmitter {
     try {
       result = await this._enqueueSend(() => api.sendMessage(payload, cleanThreadId, numType));
     } catch (cause) {
+      this._logApiError("sendText", {
+        threadType: numType,
+        hasQuote: Boolean(zcaQuote),
+        qMsgId: zcaQuote?.msgId,
+        qCliId: zcaQuote?.cliMsgId,
+        code: cause?.code,
+        message: cause?.message || String(cause),
+      });
       const err = new Error(cause?.message || "Zalo từ chối gửi tin nhắn.");
       err.statusCode = 502;
       throw err;
@@ -1150,6 +1168,13 @@ export class ZaloClientManager extends EventEmitter {
         api.undo({ msgId: target.msgId, cliMsgId: target.cliMsgId || target.msgId }, cleanThreadId, numType),
       );
     } catch (cause) {
+      this._logApiError("undoMessage", {
+        threadType: numType,
+        msgId: target.msgId,
+        cliMsgId: target.cliMsgId,
+        code: cause?.code,
+        message: cause?.message || String(cause),
+      });
       const err = new Error(cause?.message || "Zalo từ chối thu hồi tin nhắn này.");
       err.statusCode = 502;
       throw err;
@@ -1353,6 +1378,22 @@ export class ZaloClientManager extends EventEmitter {
       this.emit("message", { message: msgObj, live: true });
     }
     return { msgId, fileName: safeName };
+  }
+
+  /**
+   * Appends a secret-free API error line to `%LOCALAPPDATA%\ZaloLite\error.log` for diagnostics.
+   *
+   * @param {string} action - Operation name (`sendText`, `undoMessage`).
+   * @param {Record<string, unknown>} details - Non-sensitive error metadata.
+   * @returns {void}
+   */
+  _logApiError(action, details) {
+    try {
+      const line = `${new Date().toISOString()} [${action}] ${JSON.stringify(details)}\n`;
+      fs.appendFileSync(path.join(this.config.baseDir, "error.log"), line, "utf8");
+    } catch {
+      // Never fail main flow on log write errors
+    }
   }
 
   /**

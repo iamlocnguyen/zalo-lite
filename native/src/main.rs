@@ -1152,7 +1152,7 @@ impl ZaloLiteApp {
                                     (C_SURFACE, C_BORDER)
                                 };
 
-                                let resp = egui::Frame::NONE
+                                let _ = egui::Frame::NONE
                                     .fill(bubble_bg)
                                     .stroke(egui::Stroke::new(1.0_f32, bubble_border))
                                     .corner_radius(14.0)
@@ -1259,6 +1259,17 @@ impl ZaloLiteApp {
                                                             action_reply =
                                                                 Some((m.msg_id.clone(), who, body));
                                                         }
+                                                        let copy_val = if !m.text.is_empty() {
+                                                            m.text.clone()
+                                                        } else {
+                                                            m.url.clone()
+                                                        };
+                                                        if !copy_val.is_empty()
+                                                            && ghost_button(ui, "Sao chép")
+                                                                .clicked()
+                                                        {
+                                                            copy_text = Some(copy_val);
+                                                        }
                                                         if m.is_self
                                                             && ghost_button(ui, "Thu hồi").clicked()
                                                         {
@@ -1268,43 +1279,7 @@ impl ZaloLiteApp {
                                                 }
                                             },
                                         );
-                                    })
-                                    .response;
-
-                                // Right-click context menu: Phản hồi / Sao chép / Thu hồi
-                                resp.context_menu(|ui| {
-                                    if !m.deleted {
-                                        if ui.button("Phản hồi").clicked() {
-                                            let who = if m.is_self {
-                                                "Bạn".to_string()
-                                            } else if !m.sender_name.is_empty() {
-                                                m.sender_name.clone()
-                                            } else {
-                                                "Người gửi".to_string()
-                                            };
-                                            let body = if !m.text.is_empty() {
-                                                m.text.clone()
-                                            } else {
-                                                m.file_name.clone()
-                                            };
-                                            action_reply = Some((m.msg_id.clone(), who, body));
-                                            ui.close_menu();
-                                        }
-                                        let content = if !m.text.is_empty() {
-                                            m.text.clone()
-                                        } else {
-                                            m.url.clone()
-                                        };
-                                        if !content.is_empty() && ui.button("Sao chép").clicked() {
-                                            copy_text = Some(content);
-                                            ui.close_menu();
-                                        }
-                                        if m.is_self && ui.button("Thu hồi tin nhắn").clicked() {
-                                            action_undo = Some(m.msg_id.clone());
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
+                                    });
                             });
                             ui.add_space(6.0);
                         }
@@ -1317,6 +1292,7 @@ impl ZaloLiteApp {
 
                 if let Some(r) = action_reply {
                     self.reply_target = Some(r);
+                    ctx.request_repaint();
                 }
                 if let (Some((tt, tid, _)), Some(mid)) = (self.active_thread.clone(), action_undo) {
                     self.spawn_task(ctx, move |api, tx| match api.undo_message(tt, &tid, &mid) {
