@@ -24,6 +24,8 @@ use crate::zalo::store::{ChatStore, IncomingMessage};
 
 /// Interval for periodic background backfill of recent 1-on-1 (`cmd 510`) and group (`cmd 511`) messages.
 const RESYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// Safety cap on pages per `requestOldMessages` cycle to avoid unbounded loops.
+const MAX_OLD_MSG_PAGES: u32 = 20;
 
 /// Appends metadata-only WebSocket errors to `%LOCALAPPDATA%\ZaloLite\error.log`.
 /// Never logs secrets, cookies, keys, or message content.
@@ -216,6 +218,8 @@ pub fn spawn_zalo_ws_listener(
                     let mut cipher_key: Option<String> = None;
                     let mut last_resync: Option<Instant> = None;
                     let mut resync_seq: u64 = 0;
+                    let mut user_pages: u32 = 0;
+                    let mut group_pages: u32 = 0;
                     let mut last_ping = Instant::now();
                     let ping_every = Duration::from_millis(session.ping_interval_ms);
                     let mut kicked = false;
@@ -227,12 +231,14 @@ pub fn spawn_zalo_ws_listener(
                                 .unwrap_or(true);
                         if need_resync {
                             // Backfill missed 1-on-1 (cmd 510) and group (cmd 511) messages on connect and every 30m.
+                            user_pages = 1;
+                            group_pages = 1;
                             let u_id = format!("req_{resync_seq}");
                             resync_seq = resync_seq.wrapping_add(1);
                             let g_id = format!("req_{resync_seq}");
                             resync_seq = resync_seq.wrapping_add(1);
-                            let u_res = send_old_messages_request(&mut socket, 510, &u_id);
-                            let g_res = send_old_messages_request(&mut socket, 511, &g_id);
+                            let u_res = send_old_messages_request(&mut socket, 510, true, None, &u_id);
+                            let g_res = send_old_messages_request(&mut socket, 511, true, None, &g_id);
                             if let Err(e) = u_res.and(g_res) {
                                 ws_log_error(&format!("periodic requestOldMessages send failed: {e}"));
                                 break;
@@ -255,7 +261,7 @@ pub fn spawn_zalo_ws_listener(
 
                         match socket.read() {
                             Ok(Message::Binary(bytes)) => {
-                                handle_binary_frame(
+                                if let Some((next_cmd, next_last_id)) = handle_binary_frame(
                                     &bytes,
                                     &session,
                                     &mut cipher_key,
@@ -264,7 +270,32 @@ pub fn spawn_zalo_ws_listener(
                                     &ctx,
                                     &shared_notify,
                                     &file_done_reg,
-                                );
+                                ) {
+                                    // Follow Zalo's `more` + `lastActionId` cursor to fetch newer pages
+                                    // (e.g. group backfill cmd 511 returns oldest 49 messages first).
+                                    let page_counter = if next_cmd == 511 {
+                                        &mut group_pages
+                                    } else {
+                                        &mut user_pages
+                                    };
+                                    if *page_counter < MAX_OLD_MSG_PAGES {
+                                        *page_counter += 1;
+                                        let req_id = format!("req_{resync_seq}");
+                                        resync_seq = resync_seq.wrapping_add(1);
+                                        if let Err(e) = send_old_messages_request(
+                                            &mut socket,
+                                            next_cmd,
+                                            false,
+                                            Some(&next_last_id),
+                                            &req_id,
+                                        ) {
+                                            ws_log_error(&format!(
+                                                "paginated requestOldMessages(cmd={next_cmd}) failed: {e}"
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                             Ok(Message::Ping(p)) => {
                                 let _ = socket.send(Message::Pong(p));
@@ -344,19 +375,27 @@ fn set_read_timeout(stream: &mut tungstenite::stream::MaybeTlsStream<TcpStream>,
 }
 
 /// Sends a Zalo `requestOldMessages` binary frame (`cmd 510` for 1-on-1, `cmd 511` for groups).
+/// Pass `first = true, last_id = None` for the first page, then `first = false, last_id = Some(cursor)`
+/// while the previous response indicates `more != 0`.
 ///
 /// # Errors
 /// Returns a `tungstenite::Error` if writing the frame to the WebSocket fails.
 fn send_old_messages_request(
     socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
     cmd: u16,
+    first: bool,
+    last_id: Option<&str>,
     req_id: &str,
 ) -> Result<(), tungstenite::Error> {
+    let last_val = match last_id {
+        Some(id) => Value::String(id.to_string()),
+        None => Value::Null,
+    };
     let frame = build_ws_frame(
         1,
         cmd,
         1,
-        &json!({ "first": true, "lastId": Value::Null, "preIds": [], "req_id": req_id }),
+        &json!({ "first": first, "lastId": last_val, "preIds": [], "req_id": req_id }),
     );
     socket.send(Message::Binary(frame))
 }
@@ -372,6 +411,8 @@ fn build_ws_frame(version: u8, cmd: u16, sub_cmd: u8, data: &Value) -> Vec<u8> {
     buf
 }
 
+/// Handles a decoded Zalo binary WebSocket frame.
+/// Returns `Some((cmd, last_action_id))` when a `cmd 510`/`511` backfill page reports `more != 0`.
 fn handle_binary_frame(
     bytes: &[u8],
     session: &ZaloSession,
@@ -381,21 +422,21 @@ fn handle_binary_frame(
     ctx: &egui::Context,
     shared_notify: &Arc<Mutex<SharedNotifyState>>,
     file_done_reg: &PendingFileDoneRegistry,
-) {
+) -> Option<(u16, String)> {
     if bytes.len() < 5 {
-        return;
+        return None;
     }
     let version = bytes[0];
     let cmd = u16::from_le_bytes([bytes[1], bytes[2]]);
     let sub_cmd = bytes[3];
     let Ok(payload_str) = std::str::from_utf8(&bytes[4..]) else {
-        return;
+        return None;
     };
     if payload_str.is_empty() {
-        return;
+        return None;
     }
     let Ok(parsed) = serde_json::from_str::<Value>(payload_str) else {
-        return;
+        return None;
     };
 
     // Cipher key handshake frame
@@ -403,7 +444,7 @@ fn handle_binary_frame(
         if let Some(key) = parsed.get("key").and_then(|v| v.as_str()) {
             *cipher_key = Some(key.to_string());
         }
-        return;
+        return None;
     }
 
     // Live messages (501/551 = 1-on-1, 521 = Group, sub_cmd 0)
@@ -419,12 +460,12 @@ fn handle_binary_frame(
                 ws_log_error(&format!(
                     "decode_ws_event_data failed cmd={cmd} sub={sub_cmd} enc={enc_type}: {e}"
                 ));
-                return;
+                return None;
             }
         };
         let list_key = if is_group { "groupMsgs" } else { "msgs" };
         let Some(msgs) = decoded.pointer(&format!("/data/{list_key}")).and_then(|v| v.as_array()) else {
-            return;
+            return None;
         };
         let mut saved_count = 0usize;
         for raw_msg in msgs {
@@ -467,7 +508,21 @@ fn handle_binary_frame(
             let _ = ui_tx.send(UiEvent::ContactsSynced);
             ctx.request_repaint();
         }
-        return;
+        if is_old_msg {
+            let has_more = decoded
+                .pointer("/data/more")
+                .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
+                .unwrap_or(0)
+                != 0;
+            if has_more {
+                if let Some(cursor) = value_to_string(decoded.pointer("/data/lastActionId"))
+                    .filter(|s| !s.is_empty() && s != "0")
+                {
+                    return Some((cmd, cursor));
+                }
+            }
+        }
+        return None;
     }
 
     // Control frames (cmd 601): handle asyncfile `file_done` callbacks
@@ -489,13 +544,13 @@ fn handle_binary_frame(
                 }
             }
         }
-        return;
+        return None;
     }
 
     // Realtime reactions (cmd 612)
     if cmd == 612 {
         let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) else {
-            return;
+            return None;
         };
         for (list_key, _is_group) in [("reacts", false), ("reactGroups", true)] {
             if let Some(arr) = decoded.pointer(&format!("/data/{list_key}")).and_then(|v| v.as_array()) {
@@ -528,13 +583,13 @@ fn handle_binary_frame(
                 }
             }
         }
-        return;
+        return None;
     }
 
     // Typing indicators (cmd 602)
     if cmd == 602 && sub_cmd == 0 {
         let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) else {
-            return;
+            return None;
         };
         if let Some(actions) = decoded.pointer("/data/actions").and_then(|v| v.as_array()) {
             for act in actions {
@@ -562,6 +617,7 @@ fn handle_binary_frame(
             }
         }
     }
+    None
 }
 
 fn resolve_thread_id(raw: &Value, is_group: bool, own_uid: &str) -> String {
