@@ -725,17 +725,36 @@ where
     Err("Mã QR đã hết hạn sau 3 lần thử. Bấm Tạo mã QR để thử lại.".to_string())
 }
 
+/// Extracts the `stc-zlogin` JS bundle version from the `id.zalo.me` login HTML.
+///
+/// Iterates all occurrences of `https://stc-zlogin.zdn.vn/main-` because the page
+/// lists `main-<ver>.css` before `main-<ver>.js`; a single `find` stops at the
+/// `.css` link and fails validation. Because dots are allowed inside version strings,
+/// the trailing `.` before `js` is stripped from the scanned digit/dot run.
+/// Returns `None` if no valid `<digits/dots>.js` bundle URL is present.
 fn extract_zlogin_version(html: &str) -> Option<String> {
     let marker = "https://stc-zlogin.zdn.vn/main-";
-    let start = html.find(marker)? + marker.len();
-    let rest = &html[start..];
-    let end = rest.find(".js")?;
-    let ver = &rest[..end];
-    if !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        Some(ver.to_string())
-    } else {
-        None
+    for (idx, _) in html.match_indices(marker) {
+        let rest = &html[idx + marker.len()..];
+        let token_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'.')
+            .count();
+        let Some(ver) = rest[..token_len].strip_suffix('.') else {
+            continue;
+        };
+        let Some(after_js) = rest[token_len..].strip_prefix("js") else {
+            continue;
+        };
+        let valid_boundary = after_js
+            .as_bytes()
+            .first()
+            .map_or(true, |b| !b.is_ascii_alphanumeric());
+        if !ver.is_empty() && !ver.starts_with('.') && !ver.ends_with('.') && valid_boundary {
+            return Some(ver.to_string());
+        }
     }
+    None
 }
 
 /// Extracts string representation from JSON string or number fields (Zalo IDs can be int or string).

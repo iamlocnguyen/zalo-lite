@@ -347,7 +347,7 @@ impl ZaloEngine {
             let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
             let _ = db.save_message(&sess.uid, &inc)?;
         }
-        Ok(ChatMessage {
+        let msg = ChatMessage {
             thread_type,
             thread_id: thread_id.to_string(),
             msg_id,
@@ -363,7 +363,13 @@ impl ZaloEngine {
             deleted: false,
             quote: quote_info,
             reactions: Vec::new(),
-        })
+        };
+        // Push immediately to egui so sent messages appear without reopening the app.
+        self.emit_event(UiEvent::IncomingMessage {
+            message: msg.clone(),
+            live: true,
+        });
+        Ok(msg)
     }
 
     pub fn send_image_bytes(
@@ -410,7 +416,7 @@ impl ZaloEngine {
             let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
             let _ = db.save_message(&sess.uid, &inc)?;
         }
-        Ok(ChatMessage {
+        let msg = ChatMessage {
             thread_type,
             thread_id: thread_id.to_string(),
             msg_id,
@@ -426,7 +432,12 @@ impl ZaloEngine {
             deleted: false,
             quote: None,
             reactions: Vec::new(),
-        })
+        };
+        self.emit_event(UiEvent::IncomingMessage {
+            message: msg.clone(),
+            live: true,
+        });
+        Ok(msg)
     }
 
     /// Sends any file (image via `photo_original` or general file via streaming `asyncfile`).
@@ -463,7 +474,7 @@ impl ZaloEngine {
         let inc = IncomingMessage {
             thread_type,
             thread_id: thread_id.to_string(),
-            msg_id,
+            msg_id: msg_id.clone(),
             cli_msg_id,
             sender_id: sess.uid.clone(),
             sender_name: "Bạn".to_string(),
@@ -471,7 +482,7 @@ impl ZaloEngine {
             is_self: true,
             kind: "file".to_string(),
             text: String::new(),
-            url: file_url,
+            url: file_url.clone(),
             thumb: String::new(),
             file_name: clean_name.clone(),
             deleted: false,
@@ -480,8 +491,30 @@ impl ZaloEngine {
             ttl: 0,
             raw_json: "{}".to_string(),
         };
-        let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let _ = db.save_message(&sess.uid, &inc)?;
+        {
+            let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = db.save_message(&sess.uid, &inc)?;
+        }
+        self.emit_event(UiEvent::IncomingMessage {
+            message: ChatMessage {
+                thread_type,
+                thread_id: thread_id.to_string(),
+                msg_id,
+                sender_id: sess.uid,
+                sender_name: "Bạn".to_string(),
+                ts,
+                is_self: true,
+                kind: "file".to_string(),
+                text: String::new(),
+                url: file_url,
+                thumb: String::new(),
+                file_name: clean_name.clone(),
+                deleted: false,
+                quote: None,
+                reactions: Vec::new(),
+            },
+            live: true,
+        });
         Ok(clean_name)
     }
 
@@ -686,7 +719,54 @@ impl ZaloEngine {
 
     pub fn send_sticker(&self, thread_type: i32, thread_id: &str, sticker: &StickerItem) -> Result<(), String> {
         let sess = self.require_session()?;
-        messaging::send_sticker(&self.http, &sess, thread_type, thread_id, sticker)
+        messaging::send_sticker(&self.http, &sess, thread_type, thread_id, sticker)?;
+        let ts = chrono::Utc::now().timestamp_millis();
+        let msg_id = format!("stk-{ts}");
+        let inc = IncomingMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id: msg_id.clone(),
+            cli_msg_id: ts.to_string(),
+            sender_id: sess.uid.clone(),
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "sticker".to_string(),
+            text: String::new(),
+            url: sticker.url.clone(),
+            thumb: sticker.url.clone(),
+            file_name: String::new(),
+            deleted: false,
+            quote: None,
+            msg_type: "chat.sticker".to_string(),
+            ttl: 0,
+            raw_json: "{}".to_string(),
+        };
+        {
+            let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = db.save_message(&sess.uid, &inc)?;
+        }
+        self.emit_event(UiEvent::IncomingMessage {
+            message: ChatMessage {
+                thread_type,
+                thread_id: thread_id.to_string(),
+                msg_id,
+                sender_id: sess.uid,
+                sender_name: "Bạn".to_string(),
+                ts,
+                is_self: true,
+                kind: "sticker".to_string(),
+                text: String::new(),
+                url: sticker.url.clone(),
+                thumb: sticker.url.clone(),
+                file_name: String::new(),
+                deleted: false,
+                quote: None,
+                reactions: Vec::new(),
+            },
+            live: true,
+        });
+        Ok(())
     }
 
     pub fn send_card(&self, thread_type: i32, thread_id: &str, target_user_id: &str) -> Result<(), String> {
@@ -696,7 +776,59 @@ impl ZaloEngine {
 
     pub fn send_link(&self, thread_type: i32, thread_id: &str, link: &str, msg: &str) -> Result<(), String> {
         let sess = self.require_session()?;
-        messaging::send_link(&self.http, &sess, thread_type, thread_id, link, msg)
+        messaging::send_link(&self.http, &sess, thread_type, thread_id, link, msg)?;
+        let ts = chrono::Utc::now().timestamp_millis();
+        let msg_id = format!("lnk-{ts}");
+        let body = if msg.trim().is_empty() {
+            link.trim().to_string()
+        } else {
+            format!("{} {}", msg.trim(), link.trim())
+        };
+        let inc = IncomingMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id: msg_id.clone(),
+            cli_msg_id: ts.to_string(),
+            sender_id: sess.uid.clone(),
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "link".to_string(),
+            text: body.clone(),
+            url: link.trim().to_string(),
+            thumb: String::new(),
+            file_name: String::new(),
+            deleted: false,
+            quote: None,
+            msg_type: "chat.recommended".to_string(),
+            ttl: 0,
+            raw_json: "{}".to_string(),
+        };
+        {
+            let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = db.save_message(&sess.uid, &inc)?;
+        }
+        self.emit_event(UiEvent::IncomingMessage {
+            message: ChatMessage {
+                thread_type,
+                thread_id: thread_id.to_string(),
+                msg_id,
+                sender_id: sess.uid,
+                sender_name: "Bạn".to_string(),
+                ts,
+                is_self: true,
+                kind: "link".to_string(),
+                text: body,
+                url: link.trim().to_string(),
+                thumb: String::new(),
+                file_name: String::new(),
+                deleted: false,
+                quote: None,
+                reactions: Vec::new(),
+            },
+            live: true,
+        });
+        Ok(())
     }
 
     // --- Groups ---
