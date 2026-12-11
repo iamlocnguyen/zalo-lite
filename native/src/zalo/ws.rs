@@ -2,6 +2,8 @@
 //! with Windows Schannel (`native-tls`). Handles binary 4-byte headers, cipher key handoff,
 //! periodic keep-alive pings, AES-GCM/zlib event decoding, and exponential-backoff reconnects.
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -17,7 +19,21 @@ use url::Url;
 use crate::models::{BackendState, ChatMessage, QuoteInfo, SharedNotifyState, UiEvent};
 use crate::zalo::auth::{value_to_string, ZaloSession};
 use crate::zalo::crypto::decode_ws_event_data;
+use crate::zalo::dpapi::data_dir;
 use crate::zalo::store::{ChatStore, IncomingMessage};
+
+/// Interval for periodic background backfill of recent 1-on-1 (`cmd 510`) and group (`cmd 511`) messages.
+const RESYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// Appends metadata-only WebSocket errors to `%LOCALAPPDATA%\ZaloLite\error.log`.
+/// Never logs secrets, cookies, keys, or message content.
+fn ws_log_error(msg: &str) {
+    let path = data_dir().join("error.log");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(f, "[{ts}] [ws] {msg}");
+    }
+}
 
 /// Completed file upload notification delivered by Zalo over WebSocket (`cmd=601, act_type="file_done"`).
 #[derive(Debug, Clone)]
@@ -198,11 +214,31 @@ pub fn spawn_zalo_ws_listener(
                     set_read_timeout(socket.get_mut(), Some(Duration::from_secs(2)));
 
                     let mut cipher_key: Option<String> = None;
+                    let mut last_resync: Option<Instant> = None;
+                    let mut resync_seq: u64 = 0;
                     let mut last_ping = Instant::now();
                     let ping_every = Duration::from_millis(session.ping_interval_ms);
                     let mut kicked = false;
 
                     while !stop_flag.load(Ordering::Relaxed) {
+                        let need_resync = cipher_key.is_some()
+                            && last_resync
+                                .map(|t| t.elapsed() >= RESYNC_INTERVAL)
+                                .unwrap_or(true);
+                        if need_resync {
+                            // Backfill missed 1-on-1 (cmd 510) and group (cmd 511) messages on connect and every 30m.
+                            let u_id = format!("req_{resync_seq}");
+                            resync_seq = resync_seq.wrapping_add(1);
+                            let g_id = format!("req_{resync_seq}");
+                            resync_seq = resync_seq.wrapping_add(1);
+                            let u_res = send_old_messages_request(&mut socket, 510, &u_id);
+                            let g_res = send_old_messages_request(&mut socket, 511, &g_id);
+                            if let Err(e) = u_res.and(g_res) {
+                                ws_log_error(&format!("periodic requestOldMessages send failed: {e}"));
+                                break;
+                            }
+                            last_resync = Some(Instant::now());
+                        }
                         if cipher_key.is_some() && last_ping.elapsed() >= ping_every {
                             let ping_frame = build_ws_frame(
                                 1,
@@ -210,7 +246,8 @@ pub fn spawn_zalo_ws_listener(
                                 1,
                                 &json!({ "eventId": chrono::Utc::now().timestamp_millis() }),
                             );
-                            if socket.send(Message::Binary(ping_frame)).is_err() {
+                            if let Err(e) = socket.send(Message::Binary(ping_frame)) {
+                                ws_log_error(&format!("ping send failed: {e}"));
                                 break;
                             }
                             last_ping = Instant::now();
@@ -254,7 +291,10 @@ pub fn spawn_zalo_ws_listener(
                                 // Normal read-timeout tick so we can check stop_flag and ping timer.
                                 continue;
                             }
-                            Err(_) => break,
+                            Err(e) => {
+                                ws_log_error(&format!("ws read error: {e}"));
+                                break;
+                            }
                         }
                     }
 
@@ -263,7 +303,8 @@ pub fn spawn_zalo_ws_listener(
                         break;
                     }
                 }
-                Err(_) => {
+                Err(e) => {
+                    ws_log_error(&format!("ws connect failed host={host}: {e}"));
                     url_idx = url_idx.wrapping_add(1);
                 }
             }
@@ -300,6 +341,24 @@ fn set_read_timeout(stream: &mut tungstenite::stream::MaybeTlsStream<TcpStream>,
         }
         _ => {}
     }
+}
+
+/// Sends a Zalo `requestOldMessages` binary frame (`cmd 510` for 1-on-1, `cmd 511` for groups).
+///
+/// # Errors
+/// Returns a `tungstenite::Error` if writing the frame to the WebSocket fails.
+fn send_old_messages_request(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    cmd: u16,
+    req_id: &str,
+) -> Result<(), tungstenite::Error> {
+    let frame = build_ws_frame(
+        1,
+        cmd,
+        1,
+        &json!({ "first": true, "lastId": Value::Null, "preIds": [], "req_id": req_id }),
+    );
+    socket.send(Message::Binary(frame))
 }
 
 /// Packs Zalo's 4-byte binary WebSocket header `[version, cmd_lo, cmd_hi, sub_cmd]` + UTF-8 JSON.
@@ -347,16 +406,27 @@ fn handle_binary_frame(
         return;
     }
 
-    // Incoming 1-on-1 messages (cmd 501 / 551) or Group messages (cmd 521)
-    if version == 1 && (cmd == 501 || cmd == 551 || cmd == 521) && sub_cmd == 0 {
-        let is_group = cmd == 521;
-        let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) else {
-            return;
+    // Live messages (501/551 = 1-on-1, 521 = Group, sub_cmd 0)
+    // and backfilled old messages (510 = 1-on-1, 511 = Group, sub_cmd 1)
+    let is_live_msg = version == 1 && (cmd == 501 || cmd == 551 || cmd == 521) && sub_cmd == 0;
+    let is_old_msg = version == 1 && (cmd == 510 || cmd == 511) && sub_cmd == 1;
+    if is_live_msg || is_old_msg {
+        let is_group = cmd == 521 || cmd == 511;
+        let enc_type = parsed.get("encrypt").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let decoded = match decode_ws_event_data(&parsed, cipher_key.as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                ws_log_error(&format!(
+                    "decode_ws_event_data failed cmd={cmd} sub={sub_cmd} enc={enc_type}: {e}"
+                ));
+                return;
+            }
         };
         let list_key = if is_group { "groupMsgs" } else { "msgs" };
         let Some(msgs) = decoded.pointer(&format!("/data/{list_key}")).and_then(|v| v.as_array()) else {
             return;
         };
+        let mut saved_count = 0usize;
         for raw_msg in msgs {
             if raw_msg.pointer("/content/deleteMsg").is_some() {
                 if let Some(target_id) = value_to_string(raw_msg.pointer("/content/globalMsgId")) {
@@ -371,21 +441,31 @@ fn handle_binary_frame(
                 continue;
             }
             if let Some(inc) = normalize_ws_message(raw_msg, is_group, &session.uid) {
-                let inserted = store
+                let save_res = store
                     .lock()
-                    .ok()
-                    .and_then(|mut db| db.save_message(&session.uid, &inc).ok())
-                    .unwrap_or(false);
-                if inserted {
-                    let chat_msg = incoming_to_chat_message(&inc);
-                    maybe_toast_notification(&chat_msg, shared_notify);
-                    let _ = ui_tx.send(UiEvent::IncomingMessage {
-                        message: chat_msg,
-                        live: true,
-                    });
-                    ctx.request_repaint();
+                    .map_err(|_| "DB lock poisoned".to_string())
+                    .and_then(|mut db| db.save_message(&session.uid, &inc));
+                match save_res {
+                    Ok(true) => {
+                        saved_count += 1;
+                        let chat_msg = incoming_to_chat_message(&inc);
+                        if is_live_msg {
+                            maybe_toast_notification(&chat_msg, shared_notify);
+                        }
+                        let _ = ui_tx.send(UiEvent::IncomingMessage {
+                            message: chat_msg,
+                            live: is_live_msg,
+                        });
+                        ctx.request_repaint();
+                    }
+                    Ok(false) => {}
+                    Err(e) => ws_log_error(&format!("save_message failed cmd={cmd}: {e}")),
                 }
             }
+        }
+        if is_old_msg && saved_count > 0 {
+            let _ = ui_tx.send(UiEvent::ContactsSynced);
+            ctx.request_repaint();
         }
         return;
     }

@@ -12,7 +12,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::AesGcm;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use flate2::read::ZlibDecoder;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use md5::{Digest, Md5};
 use rand::Rng;
 use serde_json::Value;
@@ -363,17 +363,36 @@ pub fn decode_ws_event_data(parsed: &Value, cipher_key_b64: Option<&str>) -> Res
     let final_bytes = if encrypt_type == 3 {
         decrypted_buf
     } else {
-        let mut decoder = ZlibDecoder::new(decrypted_buf.as_slice());
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| format!("WS event zlib inflate failed: {e}"))?;
-        out
+        decompress_ws_payload(&decrypted_buf)?
     };
 
     let text = String::from_utf8(final_bytes)
         .map_err(|e| format!("WS event UTF-8 decode failed: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("WS event inner JSON parse failed: {e}"))
+}
+
+/// Decompresses a Zalo WebSocket payload matching `pako.inflate` auto-detection:
+/// supports gzip (`1f 8b`), zlib (`78 ..`), and raw deflate fallback.
+///
+/// # Errors
+/// Returns an error if all decompression formats fail.
+fn decompress_ws_payload(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+        let mut out = Vec::new();
+        GzDecoder::new(data)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("WS event gzip inflate failed: {e}"))?;
+        return Ok(out);
+    }
+    let mut out = Vec::new();
+    if ZlibDecoder::new(data).read_to_end(&mut out).is_ok() {
+        return Ok(out);
+    }
+    out.clear();
+    DeflateDecoder::new(data)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("WS event inflate failed: {e}"))?;
+    Ok(out)
 }
 
 /// Generates a Zalo-compatible `imei` string (`<uuid-v4>-<md5(user_agent)>`), matching `zca-js`.

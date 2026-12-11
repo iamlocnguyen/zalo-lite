@@ -281,6 +281,15 @@ fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 /// Main `eframe::App` state container.
+/// Staged clipboard image waiting for user confirmation/caption before sending.
+struct PendingPasteImage {
+    file_name: String,
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    texture: Option<egui::TextureHandle>,
+}
+
 struct ZaloLiteApp {
     _backend_proc: BackendProcess,
     api: ApiClient,
@@ -318,6 +327,7 @@ struct ZaloLiteApp {
 
     composer_text: String,
     reply_target: Option<(String, String, String)>, // (msgId, senderName, preview)
+    pending_paste_image: Option<PendingPasteImage>,
     pending_mentions: Vec<(String, String)>,        // (uid, "@DisplayName")
     group_members: HashMap<String, Vec<GroupMember>>,
     typing_until: Option<Instant>,
@@ -476,6 +486,7 @@ impl ZaloLiteApp {
             scroll_to_bottom: false,
             composer_text: String::new(),
             reply_target: None,
+            pending_paste_image: None,
             pending_mentions: Vec::new(),
             group_members: HashMap::new(),
             typing_until: None,
@@ -634,6 +645,7 @@ impl ZaloLiteApp {
         self.messages.clear();
         self.messages.shrink_to_fit();
         self.reply_target = None;
+        self.pending_paste_image = None;
         self.pending_mentions.clear();
         self.typing_until = None;
         self.has_more_history = false;
@@ -749,11 +761,18 @@ impl ZaloLiteApp {
                     if is_active_chat {
                         if !self.messages.iter().any(|m| m.msg_id == message.msg_id) {
                             self.messages.push(message.clone());
+                            if !live {
+                                // Keep backfilled messages in chronological order instead of appending at the end.
+                                self.messages
+                                    .sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.msg_id.cmp(&b.msg_id)));
+                            }
                             if self.messages.len() > MAX_UI_MESSAGES {
                                 let excess = self.messages.len() - MAX_UI_MESSAGES;
                                 self.messages.drain(0..excess);
                             }
-                            self.scroll_to_bottom = true;
+                            if live {
+                                self.scroll_to_bottom = true;
+                            }
                         }
                         self.typing_until = None;
                         if live && !message.is_self && !self.hidden_to_tray && self.window_focused {
@@ -1713,6 +1732,69 @@ impl ZaloLiteApp {
                     .inner_margin(egui::Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
+                // Pending Ctrl+V pasted image preview bar (supports optional caption + Enter/Esc)
+                if self.pending_paste_image.is_some() {
+                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.pending_paste_image = None;
+                    }
+                }
+                if let Some(ref pasted) = self.pending_paste_image {
+                    let mut cancel_paste = false;
+                    let size_kb = (pasted.bytes.len() + 1023) / 1024;
+                    let info_line = format!(
+                        "{} ({}x{}, {} KB) — Nhấn Enter hoặc Gửi để gửi (có thể nhập chú thích)",
+                        pasted.file_name, pasted.width, pasted.height, size_kb
+                    );
+                    egui::Frame::NONE
+                        .fill(C_PRIMARY_SOFT)
+                        .stroke(egui::Stroke::new(1.0_f32, C_SELF_BORDER))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(ref tex) = pasted.texture {
+                                    let max_h = 48.0_f32;
+                                    let aspect = if pasted.height > 0 {
+                                        pasted.width as f32 / pasted.height as f32
+                                    } else {
+                                        1.0
+                                    };
+                                    let disp_w = (max_h * aspect).clamp(24.0, 96.0);
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(egui::vec2(disp_w, max_h))
+                                            .corner_radius(6.0),
+                                    );
+                                }
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Ảnh dán từ Clipboard (Ctrl+V)")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(C_PRIMARY),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(info_line)
+                                            .size(11.5)
+                                            .color(C_SUBTEXT),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ghost_button(ui, "Hủy").clicked() {
+                                            cancel_paste = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
+                    if cancel_paste {
+                        self.pending_paste_image = None;
+                    }
+                }
+
                 // Reply banner
                 if let Some((_, sender, prev)) = self.reply_target.clone() {
                     egui::Frame::NONE
@@ -1908,12 +1990,52 @@ impl ZaloLiteApp {
                         let enter_no_shift = ui.input(|i| {
                             i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
                         });
+                        // Detect Ctrl+V BEFORE TextEdit so focused TextEdit does not swallow image paste.
+                        // Plain-text clipboards return Ok(None) and pass through to TextEdit untouched.
+                        let ctrl_v = ctx.input(|i| {
+                            ((i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::V))
+                                || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                        });
+                        if ctrl_v {
+                            match win_clip::read_clipboard_image() {
+                                Ok(Some(img)) => {
+                                    let texture = if img.preview_width > 0 && img.preview_height > 0 {
+                                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                            [img.preview_width as usize, img.preview_height as usize],
+                                            &img.preview_rgba,
+                                        );
+                                        Some(ctx.load_texture(
+                                            "pending_paste_preview",
+                                            color_img,
+                                            egui::TextureOptions::LINEAR,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    self.pending_paste_image = Some(PendingPasteImage {
+                                        file_name: img.file_name,
+                                        bytes: img.bytes,
+                                        width: img.width,
+                                        height: img.height,
+                                        texture,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                Ok(None) => {}
+                                Err(e) => self.toast(e),
+                            }
+                        }
+
                         let te = ui.add(
                             egui::TextEdit::multiline(&mut self.composer_text)
                                 .desired_rows(1)
                                 .margin(egui::Margin::symmetric(12, 8))
                                 .desired_width((ui.available_width() - 74.0).max(160.0))
-                                .hint_text("Nhập tin nhắn... (@ tag nhóm, Enter gửi, Shift+Enter xuống dòng)"),
+                                .hint_text(if self.pending_paste_image.is_some() {
+                                    "Nhập chú thích cho ảnh (tùy chọn), Enter để gửi, Esc để hủy..."
+                                } else {
+                                    "Nhập tin nhắn... (@ tag nhóm, Ctrl+V dán ảnh, Enter gửi)"
+                                }),
                         );
                         if te.changed() && !self.composer_text.trim().is_empty() {
                             let should_ping = self
@@ -1928,30 +2050,11 @@ impl ZaloLiteApp {
                                 });
                             }
                         }
-                        if te.has_focus() && enter_no_shift {
+                        if (te.has_focus() || self.pending_paste_image.is_some()) && enter_no_shift {
                             if self.composer_text.ends_with('\n') {
                                 self.composer_text.pop();
                             }
                             send_now = true;
-                        }
-                        // Ctrl+V clipboard image paste (zero-dep Win32 CF_DIB -> PNG)
-                        let ctrl_v = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V));
-                        if ctrl_v {
-                            match win_clip::read_clipboard_image_png() {
-                                Ok(Some((png_bytes, w, h))) => {
-                                    let tid = active_tid.clone();
-                                    self.toast("Đang gửi ảnh dán từ clipboard...");
-                                    self.spawn_task(ctx, move |api, tx| {
-                                        let fname = format!("clipboard_{}.png", chrono::Local::now().timestamp());
-                                        match api.send_attachment_bytes(active_tt, &tid, &fname, "image/png", &png_bytes, w, h) {
-                                            Ok(()) => { let _ = tx.send(UiEvent::Toast("Đã gửi ảnh clipboard.".into())); }
-                                            Err(e) => { let _ = tx.send(UiEvent::Toast(format!("Gửi ảnh dán lỗi: {e}"))); }
-                                        }
-                                    });
-                                }
-                                Ok(None) => {}
-                                Err(e) => self.toast(e),
-                            }
                         }
                         if primary_button(ui, "Gửi").clicked() {
                             send_now = true;
@@ -1977,7 +2080,34 @@ impl ZaloLiteApp {
                 }
 
                 if send_now {
-                    self.send_current_text(ctx);
+                    if let Some(pasted) = self.pending_paste_image.take() {
+                        let tid = active_tid.clone();
+                        let caption = self.composer_text.trim().to_string();
+                        self.composer_text.clear();
+                        self.pending_mentions.clear();
+                        self.toast("Đang gửi ảnh dán từ clipboard...");
+                        self.spawn_task(ctx, move |api, tx| {
+                            match api.send_attachment_bytes(
+                                active_tt,
+                                &tid,
+                                &pasted.file_name,
+                                "image/png",
+                                &pasted.bytes,
+                                pasted.width,
+                                pasted.height,
+                                &caption,
+                            ) {
+                                Ok(()) => {
+                                    let _ = tx.send(UiEvent::Toast("Đã gửi ảnh clipboard.".into()));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(UiEvent::Toast(format!("Gửi ảnh dán lỗi: {e}")));
+                                }
+                            }
+                        });
+                    } else {
+                        self.send_current_text(ctx);
+                    }
                 }
             });
 

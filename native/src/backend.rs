@@ -227,6 +227,7 @@ impl ApiClient {
         self.engine.fetch_image_bytes(remote_url)
     }
 
+    /// Uploads and sends an in-memory image (e.g. pasted from clipboard) with an optional caption.
     pub fn send_attachment_bytes(
         &self,
         thread_type: i32,
@@ -236,8 +237,9 @@ impl ApiClient {
         bytes: &[u8],
         _width: u32,
         _height: u32,
+        caption: &str,
     ) -> Result<(), String> {
-        let _ = self.engine.send_image_bytes(thread_type, thread_id, filename, bytes, "")?;
+        let _ = self.engine.send_image_bytes(thread_type, thread_id, filename, bytes, caption)?;
         Ok(())
     }
 

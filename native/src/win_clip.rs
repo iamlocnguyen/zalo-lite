@@ -1,13 +1,29 @@
-//! Zero-dependency Windows FFI helper to read a `CF_DIB` bitmap image from the
-//! system clipboard (`Ctrl+V`) and encode it into PNG bytes using the existing `image` crate.
-use image::ImageEncoder;
-use std::ffi::c_void;
+//! Zero-dependency Windows FFI helper to read a clipboard image (`CF_DIB` bitmap or
+//! `CF_HDROP` image file copied from Explorer) and build a lightweight preview thumbnail.
+use image::{GenericImageView, ImageEncoder};
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 
 const CF_DIB: u32 = 8;
+const CF_HDROP: u32 = 15;
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
 const MAX_DIM: u32 = 8192;
 const MAX_PIXELS: usize = 25_000_000;
+const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const PREVIEW_MAX_EDGE: u32 = 96;
+
+/// Image captured from the Windows clipboard, ready for UI preview and upload.
+pub struct ClipboardImage {
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub preview_rgba: Vec<u8>,
+    pub preview_width: u32,
+    pub preview_height: u32,
+}
 
 #[link(name = "user32")]
 extern "system" {
@@ -24,44 +40,130 @@ extern "system" {
     fn GlobalSize(hmem: *mut c_void) -> usize;
 }
 
-/// Reads an image from the Windows clipboard (`CF_DIB`) and encodes it as PNG bytes.
-/// Returns `Ok(None)` if the clipboard does not currently contain a bitmap image.
-pub fn read_clipboard_image_png() -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+#[link(name = "shell32")]
+extern "system" {
+    fn DragQueryFileW(hdrop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+}
+
+/// Reads an image from the Windows clipboard (`CF_DIB` screenshot/bitmap or `CF_HDROP`
+/// image file copied in Explorer).
+///
+/// Returns `Ok(None)` when the clipboard holds plain text or non-image data so normal
+/// text paste (`Ctrl+V`) continues working untouched.
+pub fn read_clipboard_image() -> Result<Option<ClipboardImage>, String> {
     unsafe {
-        if IsClipboardFormatAvailable(CF_DIB) == 0 {
+        let has_dib = IsClipboardFormatAvailable(CF_DIB) != 0;
+        let has_hdrop = IsClipboardFormatAvailable(CF_HDROP) != 0;
+        if !has_dib && !has_hdrop {
             return Ok(None);
         }
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             return Ok(None);
         }
 
-        let result = (|| -> Result<Option<(Vec<u8>, u32, u32)>, String> {
-            let handle = GetClipboardData(CF_DIB);
-            if handle.is_null() {
-                return Ok(None);
-            }
-            let total_size = GlobalSize(handle);
-            if total_size < 40 {
-                return Ok(None);
-            }
-            let ptr = GlobalLock(handle);
-            if ptr.is_null() {
-                return Ok(None);
-            }
-            // Copy raw DIB bytes before unlocking clipboard immediately
-            let dib = std::slice::from_raw_parts(ptr, total_size).to_vec();
-            let _ = GlobalUnlock(handle);
-
-            decode_dib_to_png(&dib).map(Some)
-        })();
-
+        // Copy raw clipboard payloads before releasing the global clipboard lock.
+        let raw_dib = if has_dib { copy_dib_bytes() } else { None };
+        let first_file = if raw_dib.is_none() && has_hdrop {
+            read_first_hdrop_path()
+        } else {
+            None
+        };
         let _ = CloseClipboard();
-        result
+
+        if let Some(dib) = raw_dib {
+            return decode_dib_to_clipboard_image(&dib).map(Some);
+        }
+        if let Some(path) = first_file {
+            return load_hdrop_image(&path);
+        }
+        Ok(None)
     }
 }
 
-/// Decodes a Windows `BITMAPINFOHEADER` (`CF_DIB`) buffer (24-bit or 32-bit) into PNG bytes.
-fn decode_dib_to_png(dib: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+/// Copies raw `CF_DIB` bytes while the clipboard is already open.
+unsafe fn copy_dib_bytes() -> Option<Vec<u8>> {
+    let handle = GetClipboardData(CF_DIB);
+    if handle.is_null() {
+        return None;
+    }
+    let total_size = GlobalSize(handle);
+    if total_size < 40 {
+        return None;
+    }
+    let ptr = GlobalLock(handle);
+    if ptr.is_null() {
+        return None;
+    }
+    let dib = std::slice::from_raw_parts(ptr, total_size).to_vec();
+    let _ = GlobalUnlock(handle);
+    Some(dib)
+}
+
+/// Reads the first file path from a `CF_HDROP` clipboard handle while the clipboard is open.
+unsafe fn read_first_hdrop_path() -> Option<PathBuf> {
+    let hdrop = GetClipboardData(CF_HDROP);
+    if hdrop.is_null() {
+        return None;
+    }
+    let len = DragQueryFileW(hdrop, 0, std::ptr::null_mut(), 0);
+    if len == 0 || len > 32_768 {
+        return None;
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), len + 1);
+    if copied == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..copied as usize])))
+}
+
+/// Loads an image file copied via Explorer (`CF_HDROP`) if its extension is a supported
+/// raster format and within the 25 MB limit; returns `Ok(None)` for non-image files.
+fn load_hdrop_image(path: &PathBuf) -> Result<Option<ClipboardImage>, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        return Ok(None);
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("Không đọc được tệp ảnh: {e}"))?;
+    if meta.len() == 0 {
+        return Err("Tệp ảnh clipboard rỗng (0 byte).".to_string());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err("Ảnh dán vượt quá giới hạn 25 MB.".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Đọc tệp ảnh thất bại: {e}"))?;
+    let dyn_img = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Tệp ảnh clipboard không hợp lệ: {e}"))?;
+    let (width, height) = dyn_img.dimensions();
+    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+        return Err("Kích thước ảnh clipboard không hợp lệ.".to_string());
+    }
+    let thumb = dyn_img.thumbnail(PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE).to_rgba8();
+    let (preview_width, preview_height) = thumb.dimensions();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clipboard.png")
+        .to_string();
+
+    Ok(Some(ClipboardImage {
+        file_name,
+        bytes,
+        width,
+        height,
+        preview_rgba: thumb.into_raw(),
+        preview_width,
+        preview_height,
+    }))
+}
+
+/// Decodes a Windows `BITMAPINFOHEADER` (`CF_DIB`) buffer (24-bit or 32-bit) into PNG bytes
+/// plus a compact RGBA thumbnail for the composer preview bar.
+fn decode_dib_to_clipboard_image(dib: &[u8]) -> Result<ClipboardImage, String> {
     if dib.len() < 40 {
         return Err("Dữ liệu ảnh clipboard không hợp lệ.".to_string());
     }
@@ -118,5 +220,25 @@ fn decode_dib_to_png(dib: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
         .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| format!("Nén ảnh PNG thất bại: {e}"))?;
 
-    Ok((png_bytes, width, height))
+    let (preview_rgba, preview_width, preview_height) =
+        if let Some(buf) = image::RgbaImage::from_raw(width, height, rgba) {
+            let thumb = image::DynamicImage::ImageRgba8(buf)
+                .thumbnail(PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE)
+                .to_rgba8();
+            let (tw, th) = thumb.dimensions();
+            (thumb.into_raw(), tw, th)
+        } else {
+            (Vec::new(), 0, 0)
+        };
+
+    let file_name = format!("clipboard_{}.png", chrono::Local::now().timestamp());
+    Ok(ClipboardImage {
+        file_name,
+        bytes: png_bytes,
+        width,
+        height,
+        preview_rgba,
+        preview_width,
+        preview_height,
+    })
 }
