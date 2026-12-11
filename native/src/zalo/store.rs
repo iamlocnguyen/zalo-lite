@@ -1,0 +1,913 @@
+//! Local SQLite WAL chat store powered by `rusqlite` (bundled SQLite).
+//! Maintains 100% schema and migration compatibility with `%LOCALAPPDATA%\ZaloLite\chat.db`
+//! created by the legacy Node.js `src/db/store.js`.
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+
+use crate::models::{
+    ChatMessage, Conversation, GroupMember, QuoteInfo, ReactionCount, SearchResult, SharedMediaItem,
+};
+
+const DEFAULT_PAGE_LIMIT: i64 = 50;
+const MAX_PAGE_LIMIT: i64 = 100;
+
+/// Metadata of a stored message needed for remote actions (undo, reaction, seen, quote).
+#[derive(Debug, Clone)]
+pub struct StoredMessageMeta {
+    pub msg_id: String,
+    pub cli_msg_id: String,
+    pub sender_id: String,
+    pub is_self: bool,
+    pub ts: i64,
+    pub msg_type: String,
+    pub text: String,
+    pub ttl: i64,
+}
+
+/// Conversation seed payload used during contact/group sync.
+#[derive(Debug, Clone)]
+pub struct ConversationSeed {
+    pub thread_type: i32,
+    pub thread_id: String,
+    pub name: String,
+    pub avatar_url: String,
+}
+
+/// Full message record ready to be inserted into SQLite.
+#[derive(Debug, Clone)]
+pub struct IncomingMessage {
+    pub thread_type: i32,
+    pub thread_id: String,
+    pub msg_id: String,
+    pub cli_msg_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub ts: i64,
+    pub is_self: bool,
+    pub kind: String,
+    pub text: String,
+    pub url: String,
+    pub thumb: String,
+    pub file_name: String,
+    pub deleted: bool,
+    pub quote: Option<QuoteInfo>,
+    pub msg_type: String,
+    pub ttl: i64,
+    pub raw_json: String,
+}
+
+/// Single-connection SQLite WAL store (owned behind `Mutex<ChatStore>` by `ZaloEngine`).
+pub struct ChatStore {
+    conn: Connection,
+}
+
+impl ChatStore {
+    /// Opens or creates `db_path` in WAL mode and runs idempotent schema migrations.
+    ///
+    /// # Errors
+    /// Returns an error if the parent directory cannot be created or SQLite initialization fails.
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create DB dir failed: {e}"))?;
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("Open chat.db failed: {e}"))?;
+
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("Set SQLite busy_timeout failed: {e}"))?;
+
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA cache_size = -2000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA wal_autocheckpoint = 100;
+
+            CREATE TABLE IF NOT EXISTS conversations (
+                account_id TEXT NOT NULL,
+                thread_type INTEGER NOT NULL,
+                thread_id TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                avatar_url TEXT NOT NULL DEFAULT '',
+                last_message_preview TEXT NOT NULL DEFAULT '',
+                last_message_ts INTEGER NOT NULL DEFAULT 0,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, thread_type, thread_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_conversations_sort
+                ON conversations(account_id, last_message_ts DESC, name ASC);
+
+            CREATE TABLE IF NOT EXISTS messages (
+                account_id TEXT NOT NULL,
+                thread_type INTEGER NOT NULL,
+                thread_id TEXT NOT NULL,
+                msg_id TEXT NOT NULL,
+                cli_msg_id TEXT NOT NULL DEFAULT '',
+                sender_id TEXT NOT NULL DEFAULT '',
+                sender_name TEXT NOT NULL DEFAULT '',
+                ts INTEGER NOT NULL,
+                is_self INTEGER NOT NULL DEFAULT 0,
+                kind TEXT NOT NULL DEFAULT 'text',
+                text TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                thumb TEXT NOT NULL DEFAULT '',
+                file_name TEXT NOT NULL DEFAULT '',
+                deleted INTEGER NOT NULL DEFAULT 0,
+                raw_json TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (account_id, thread_type, thread_id, msg_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_messages_thread_ts
+                ON messages(account_id, thread_type, thread_id, ts DESC);
+
+            CREATE INDEX IF NOT EXISTS ix_messages_msgid
+                ON messages(account_id, msg_id);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                thread_type INTEGER NOT NULL,
+                thread_id TEXT NOT NULL,
+                msg_id TEXT NOT NULL,
+                file_name TEXT NOT NULL DEFAULT '',
+                mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                file_size INTEGER NOT NULL DEFAULT 0,
+                local_path TEXT NOT NULL DEFAULT '',
+                remote_url TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS message_reactions (
+                account_id TEXT NOT NULL,
+                msg_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                icon TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (account_id, msg_id, user_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_reactions_msg
+                ON message_reactions(account_id, msg_id);
+
+            CREATE TABLE IF NOT EXISTS group_members (
+                account_id TEXT NOT NULL,
+                group_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                avatar_url TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (account_id, group_id, user_id)
+            );
+            ",
+        )
+        .map_err(|e| format!("Init chat.db schema failed: {e}"))?;
+
+        let store = Self { conn };
+        store.run_migrations()?;
+        Ok(store)
+    }
+
+    /// Runs idempotent `ALTER TABLE` migrations so existing `chat.db` rows are preserved 100%.
+    fn run_migrations(&self) -> Result<(), String> {
+        let msg_cols = self.table_columns("messages")?;
+        if !msg_cols.contains("quote_json") {
+            self.conn
+                .execute("ALTER TABLE messages ADD COLUMN quote_json TEXT NOT NULL DEFAULT ''", [])
+                .map_err(|e| format!("Migrate messages.quote_json failed: {e}"))?;
+        }
+        if !msg_cols.contains("msg_type") {
+            self.conn
+                .execute("ALTER TABLE messages ADD COLUMN msg_type TEXT NOT NULL DEFAULT ''", [])
+                .map_err(|e| format!("Migrate messages.msg_type failed: {e}"))?;
+        }
+        if !msg_cols.contains("ttl") {
+            self.conn
+                .execute("ALTER TABLE messages ADD COLUMN ttl INTEGER NOT NULL DEFAULT 0", [])
+                .map_err(|e| format!("Migrate messages.ttl failed: {e}"))?;
+        }
+
+        let conv_cols = self.table_columns("conversations")?;
+        if !conv_cols.contains("pinned") {
+            self.conn
+                .execute("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", [])
+                .map_err(|e| format!("Migrate conversations.pinned failed: {e}"))?;
+        }
+        if !conv_cols.contains("muted") {
+            self.conn
+                .execute("ALTER TABLE conversations ADD COLUMN muted INTEGER NOT NULL DEFAULT 0", [])
+                .map_err(|e| format!("Migrate conversations.muted failed: {e}"))?;
+        }
+        if !conv_cols.contains("archived") {
+            self.conn
+                .execute("ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0", [])
+                .map_err(|e| format!("Migrate conversations.archived failed: {e}"))?;
+        }
+        if !conv_cols.contains("auto_delete_ms") {
+            self.conn
+                .execute("ALTER TABLE conversations ADD COLUMN auto_delete_ms INTEGER NOT NULL DEFAULT 0", [])
+                .map_err(|e| format!("Migrate conversations.auto_delete_ms failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn table_columns(&self, table: &str) -> Result<HashSet<String>, String> {
+        let sql = format!("PRAGMA table_info({table})");
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("table_info failed: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("table_info query failed: {e}"))?;
+        let mut set = HashSet::new();
+        for col in rows.flatten() {
+            set.insert(col);
+        }
+        Ok(set)
+    }
+
+    /// Upserts synced friend/group conversations inside a single transaction.
+    pub fn upsert_conversations(&mut self, account_id: &str, items: &[ConversationSeed]) -> Result<(), String> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let tx = self.conn.transaction().map_err(|e| format!("Begin tx failed: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO conversations
+                        (account_id, thread_type, thread_id, name, avatar_url, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
+                        name = CASE WHEN excluded.name != '' THEN excluded.name ELSE conversations.name END,
+                        avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE conversations.avatar_url END,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| format!("Prepare upsert_conversations failed: {e}"))?;
+            for item in items {
+                if item.thread_id.trim().is_empty() {
+                    continue;
+                }
+                stmt.execute(params![
+                    account_id,
+                    item.thread_type,
+                    item.thread_id,
+                    item.name,
+                    item.avatar_url,
+                    now
+                ])
+                .map_err(|e| format!("Execute upsert_conversations failed: {e}"))?;
+            }
+        }
+        tx.commit().map_err(|e| format!("Commit upsert_conversations failed: {e}"))
+    }
+
+    /// Inserts a deduplicated message (`INSERT OR IGNORE`) and updates the conversation preview/unread counter.
+    /// Returns `true` if a new row was inserted, `false` if it was already stored.
+    pub fn save_message(&mut self, account_id: &str, msg: &IncomingMessage) -> Result<bool, String> {
+        let quote_json = msg
+            .quote
+            .as_ref()
+            .and_then(|q| serde_json::to_string(q).ok())
+            .unwrap_or_default();
+        let preview = build_preview(&msg.kind, &msg.text, &msg.file_name);
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let tx = self.conn.transaction().map_err(|e| format!("Begin save_message tx failed: {e}"))?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO messages
+                    (account_id, thread_type, thread_id, msg_id, cli_msg_id, sender_id, sender_name,
+                     ts, is_self, kind, text, url, thumb, file_name, deleted, raw_json, quote_json, msg_type, ttl)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                params![
+                    account_id,
+                    msg.thread_type,
+                    msg.thread_id,
+                    msg.msg_id,
+                    msg.cli_msg_id,
+                    msg.sender_id,
+                    msg.sender_name,
+                    msg.ts,
+                    i32::from(msg.is_self),
+                    msg.kind,
+                    msg.text,
+                    msg.url,
+                    msg.thumb,
+                    msg.file_name,
+                    i32::from(msg.deleted),
+                    msg.raw_json,
+                    quote_json,
+                    msg.msg_type,
+                    msg.ttl,
+                ],
+            )
+            .map_err(|e| format!("Insert message failed: {e}"))?
+            > 0;
+
+        if inserted {
+            let unread_delta = if msg.is_self { 0 } else { 1 };
+            let fallback_name = if msg.thread_type == 0 && !msg.is_self && !msg.sender_name.is_empty() {
+                msg.sender_name.as_str()
+            } else {
+                ""
+            };
+            tx.execute(
+                "INSERT INTO conversations
+                    (account_id, thread_type, thread_id, name, last_message_preview, last_message_ts, unread_count, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
+                    last_message_preview = CASE
+                        WHEN excluded.last_message_ts >= conversations.last_message_ts THEN excluded.last_message_preview
+                        ELSE conversations.last_message_preview
+                    END,
+                    last_message_ts = MAX(conversations.last_message_ts, excluded.last_message_ts),
+                    unread_count = conversations.unread_count + excluded.unread_count,
+                    updated_at = excluded.updated_at",
+                params![
+                    account_id,
+                    msg.thread_type,
+                    msg.thread_id,
+                    fallback_name,
+                    preview,
+                    msg.ts,
+                    unread_delta,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Update conversation preview failed: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("Commit save_message failed: {e}"))?;
+        Ok(inserted)
+    }
+
+    /// Lists conversations for `account_id`, optionally filtered by case-insensitive `query`.
+    pub fn list_conversations(&self, account_id: &str, query: &str) -> Result<Vec<Conversation>, String> {
+        let q = query.trim();
+        let like = format!("%{q}%");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
+                        last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms
+                 FROM conversations
+                 WHERE account_id = ?1
+                   AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
+                 ORDER BY pinned DESC, last_message_ts DESC, name ASC
+                 LIMIT 500",
+            )
+            .map_err(|e| format!("Prepare list_conversations failed: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![account_id, q, like], |row| {
+                Ok(Conversation {
+                    thread_type: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    name: row.get(2)?,
+                    avatar_url: row.get(3)?,
+                    last_message_preview: row.get(4)?,
+                    last_message_ts: row.get(5)?,
+                    unread_count: row.get(6)?,
+                    pinned: row.get::<_, i64>(7).unwrap_or(0) != 0,
+                    muted: row.get::<_, i64>(8).unwrap_or(0) != 0,
+                    archived: row.get::<_, i64>(9).unwrap_or(0) != 0,
+                    auto_delete_ms: row.get(10).unwrap_or(0),
+                })
+            })
+            .map_err(|e| format!("Query list_conversations failed: {e}"))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| format!("Read conversation row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Fetches cursor-paginated messages (`before_ts`, `limit` clamped 1..=100) in chronological order,
+    /// plus batched reaction counts (zero N+1 queries).
+    pub fn get_messages(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        limit: Option<i64>,
+    ) -> Result<(Vec<ChatMessage>, bool), String> {
+        let lim = limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT);
+        let fetch_lim = lim + 1;
+
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        if let Some(cursor) = before_ts {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
+                            kind, text, url, thumb, file_name, deleted, quote_json
+                     FROM messages
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND ts < ?4
+                     ORDER BY ts DESC, msg_id DESC
+                     LIMIT ?5",
+                )
+                .map_err(|e| format!("Prepare get_messages(cursor) failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![account_id, thread_type, thread_id, cursor, fetch_lim], map_message_row)
+                .map_err(|e| format!("Query get_messages(cursor) failed: {e}"))?;
+            for r in rows {
+                messages.push(r.map_err(|e| format!("Read message row failed: {e}"))?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
+                            kind, text, url, thumb, file_name, deleted, quote_json
+                     FROM messages
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                     ORDER BY ts DESC, msg_id DESC
+                     LIMIT ?4",
+                )
+                .map_err(|e| format!("Prepare get_messages failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![account_id, thread_type, thread_id, fetch_lim], map_message_row)
+                .map_err(|e| format!("Query get_messages failed: {e}"))?;
+            for r in rows {
+                messages.push(r.map_err(|e| format!("Read message row failed: {e}"))?);
+            }
+        }
+
+        let has_more = messages.len() as i64 > lim;
+        if has_more {
+            messages.truncate(lim as usize);
+        }
+        messages.reverse();
+
+        if !messages.is_empty() {
+            let ids: Vec<String> = messages.iter().map(|m| m.msg_id.clone()).collect();
+            let reactions_map = self.get_reactions_for_messages(account_id, &ids)?;
+            for msg in &mut messages {
+                if let Some(reacts) = reactions_map.get(&msg.msg_id) {
+                    msg.reactions = reacts.clone();
+                }
+            }
+        }
+        Ok((messages, has_more))
+    }
+
+    /// Batched reaction lookup for a slice of `msg_id`s (avoids N+1 queries).
+    pub fn get_reactions_for_messages(
+        &self,
+        account_id: &str,
+        msg_ids: &[String],
+    ) -> Result<HashMap<String, Vec<ReactionCount>>, String> {
+        let mut out: HashMap<String, Vec<ReactionCount>> = HashMap::new();
+        if msg_ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = vec!["?"; msg_ids.len()].join(",");
+        let sql = format!(
+            "SELECT msg_id, icon, COUNT(*) AS cnt
+             FROM message_reactions
+             WHERE account_id = ?1 AND msg_id IN ({placeholders})
+             GROUP BY msg_id, icon"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("Prepare reactions failed: {e}"))?;
+        let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(msg_ids.len() + 1);
+        bind_vals.push(&account_id);
+        for id in msg_ids {
+            bind_vals.push(id);
+        }
+        let rows = stmt
+            .query_map(bind_vals.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ReactionCount {
+                        icon: row.get(1)?,
+                        count: row.get(2)?,
+                    },
+                ))
+            })
+            .map_err(|e| format!("Query reactions failed: {e}"))?;
+        for row in rows {
+            let (msg_id, rc) = row.map_err(|e| format!("Read reaction row failed: {e}"))?;
+            out.entry(msg_id).or_default().push(rc);
+        }
+        Ok(out)
+    }
+
+    /// Upserts or removes (when `icon` is empty) a user's reaction on `msg_id`, returning updated counts.
+    pub fn upsert_reaction(
+        &self,
+        account_id: &str,
+        msg_id: &str,
+        user_id: &str,
+        icon: &str,
+    ) -> Result<Vec<ReactionCount>, String> {
+        let now = chrono::Utc::now().timestamp_millis();
+        if icon.trim().is_empty() {
+            self.conn
+                .execute(
+                    "DELETE FROM message_reactions WHERE account_id = ?1 AND msg_id = ?2 AND user_id = ?3",
+                    params![account_id, msg_id, user_id],
+                )
+                .map_err(|e| format!("Delete reaction failed: {e}"))?;
+        } else {
+            self.conn
+                .execute(
+                    "INSERT INTO message_reactions (account_id, msg_id, user_id, icon, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(account_id, msg_id, user_id) DO UPDATE SET
+                        icon = excluded.icon,
+                        updated_at = excluded.updated_at",
+                    params![account_id, msg_id, user_id, icon, now],
+                )
+                .map_err(|e| format!("Upsert reaction failed: {e}"))?;
+        }
+        let map = self.get_reactions_for_messages(account_id, &[msg_id.to_string()])?;
+        Ok(map.get(msg_id).cloned().unwrap_or_default())
+    }
+
+    /// Looks up a single message's metadata by `(account_id, msg_id)`.
+    pub fn get_message_by_id(&self, account_id: &str, msg_id: &str) -> Result<Option<StoredMessageMeta>, String> {
+        self.conn
+            .query_row(
+                "SELECT msg_id, cli_msg_id, sender_id, is_self, ts, msg_type, text, ttl
+                 FROM messages WHERE account_id = ?1 AND msg_id = ?2 LIMIT 1",
+                params![account_id, msg_id],
+                |row| {
+                    Ok(StoredMessageMeta {
+                        msg_id: row.get(0)?,
+                        cli_msg_id: row.get(1)?,
+                        sender_id: row.get(2)?,
+                        is_self: row.get::<_, i64>(3).unwrap_or(0) != 0,
+                        ts: row.get(4)?,
+                        msg_type: row.get(5).unwrap_or_default(),
+                        text: row.get(6).unwrap_or_default(),
+                        ttl: row.get(7).unwrap_or(0),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("get_message_by_id failed: {e}"))
+    }
+
+    /// Returns the most recent message in a conversation (used for `sendSeenEvent`).
+    pub fn get_latest_message(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+    ) -> Result<Option<StoredMessageMeta>, String> {
+        self.conn
+            .query_row(
+                "SELECT msg_id, cli_msg_id, sender_id, is_self, ts, msg_type, text, ttl
+                 FROM messages
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                 ORDER BY ts DESC LIMIT 1",
+                params![account_id, thread_type, thread_id],
+                |row| {
+                    Ok(StoredMessageMeta {
+                        msg_id: row.get(0)?,
+                        cli_msg_id: row.get(1)?,
+                        sender_id: row.get(2)?,
+                        is_self: row.get::<_, i64>(3).unwrap_or(0) != 0,
+                        ts: row.get(4)?,
+                        msg_type: row.get(5).unwrap_or_default(),
+                        text: row.get(6).unwrap_or_default(),
+                        ttl: row.get(7).unwrap_or(0),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("get_latest_message failed: {e}"))
+    }
+
+    /// Marks a message as recalled (`deleted = 1`).
+    pub fn mark_message_deleted(&self, account_id: &str, msg_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE messages SET deleted = 1, text = 'Tin nhắn đã được thu hồi', url = '', thumb = ''
+                 WHERE account_id = ?1 AND msg_id = ?2",
+                params![account_id, msg_id],
+            )
+            .map_err(|e| format!("mark_message_deleted failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Permanently removes a message from local SQLite only.
+    pub fn delete_message_local(&self, account_id: &str, thread_type: i32, thread_id: &str, msg_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM messages WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND msg_id = ?4",
+                params![account_id, thread_type, thread_id, msg_id],
+            )
+            .map_err(|e| format!("delete_message_local failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Clears all local messages for a conversation.
+    pub fn delete_conversation_history_local(&self, account_id: &str, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM messages WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                params![account_id, thread_type, thread_id],
+            )
+            .map_err(|e| format!("delete_conversation_history_local failed: {e}"))?;
+        self.conn
+            .execute(
+                "UPDATE conversations SET last_message_preview = '', unread_count = 0
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                params![account_id, thread_type, thread_id],
+            )
+            .map_err(|e| format!("clear conversation preview failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Resets unread count to 0.
+    pub fn mark_conversation_read(&self, account_id: &str, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET unread_count = 0
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                params![account_id, thread_type, thread_id],
+            )
+            .map_err(|e| format!("mark_conversation_read failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Marks conversation as having at least 1 unread message.
+    pub fn mark_conversation_unread(&self, account_id: &str, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET unread_count = MAX(unread_count, 1)
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                params![account_id, thread_type, thread_id],
+            )
+            .map_err(|e| format!("mark_conversation_unread failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Sets pinned flag on a conversation.
+    pub fn set_conversation_pinned(&self, account_id: &str, thread_type: i32, thread_id: &str, pinned: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET pinned = ?4 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                params![account_id, thread_type, thread_id, i32::from(pinned)],
+            )
+            .map_err(|e| format!("set_conversation_pinned failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Sets muted flag on a conversation.
+    pub fn set_conversation_muted(&self, account_id: &str, thread_type: i32, thread_id: &str, muted: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET muted = ?4 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                params![account_id, thread_type, thread_id, i32::from(muted)],
+            )
+            .map_err(|e| format!("set_conversation_muted failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Sets archived flag on a conversation.
+    pub fn set_conversation_archived(&self, account_id: &str, thread_type: i32, thread_id: &str, archived: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET archived = ?4 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                params![account_id, thread_type, thread_id, i32::from(archived)],
+            )
+            .map_err(|e| format!("set_conversation_archived failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Updates auto-delete TTL (ms) on a conversation.
+    pub fn set_conversation_auto_delete(&self, account_id: &str, thread_type: i32, thread_id: &str, ttl_ms: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET auto_delete_ms = ?4 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                params![account_id, thread_type, thread_id, ttl_ms],
+            )
+            .map_err(|e| format!("set_conversation_auto_delete failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Updates the display name of a conversation locally (e.g. after group rename or friend alias).
+    pub fn rename_conversation(&self, account_id: &str, thread_type: i32, thread_id: &str, name: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET name = ?4 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                params![account_id, thread_type, thread_id, name],
+            )
+            .map_err(|e| format!("rename_conversation failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Searches local message history by case-insensitive substring.
+    pub fn search_messages(
+        &self,
+        account_id: &str,
+        query: &str,
+        thread_type: Option<i32>,
+        thread_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<SearchResult>, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let like = format!("%{q}%");
+        let lim = limit.clamp(1, 100);
+        let tt = thread_type.unwrap_or(-1);
+        let tid = thread_id.unwrap_or("");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT m.thread_type, m.thread_id, COALESCE(c.name, m.thread_id),
+                        m.msg_id, m.sender_name, m.ts, m.text, m.file_name
+                 FROM messages m
+                 LEFT JOIN conversations c
+                   ON c.account_id = m.account_id AND c.thread_type = m.thread_type AND c.thread_id = m.thread_id
+                 WHERE m.account_id = ?1
+                   AND m.deleted = 0
+                   AND (?2 < 0 OR (m.thread_type = ?2 AND m.thread_id = ?3))
+                   AND (m.text LIKE ?4 OR m.file_name LIKE ?4)
+                 ORDER BY m.ts DESC
+                 LIMIT ?5",
+            )
+            .map_err(|e| format!("Prepare search_messages failed: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![account_id, tt, tid, like, lim], |row| {
+                Ok(SearchResult {
+                    thread_type: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    conv_name: row.get(2)?,
+                    msg_id: row.get(3)?,
+                    sender_name: row.get(4)?,
+                    ts: row.get(5)?,
+                    text: row.get(6)?,
+                    file_name: row.get(7)?,
+                })
+            })
+            .map_err(|e| format!("Query search_messages failed: {e}"))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("Read search row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Queries shared Images / Files / Links locally from SQLite (0 Zalo network calls).
+    pub fn get_shared_media(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+        kind: &str,
+        limit: i64,
+    ) -> Result<Vec<SharedMediaItem>, String> {
+        let lim = limit.clamp(1, 100);
+        let filter_sql = match kind {
+            "image" => "kind = 'image' AND (url != '' OR thumb != '')",
+            "file" => "kind = 'file' AND (url != '' OR file_name != '')",
+            "link" => "(kind = 'link' OR text LIKE '%http://%' OR text LIKE '%https://%')",
+            other => return Err(format!("Unsupported shared media kind: {other}")),
+        };
+        let sql = format!(
+            "SELECT msg_id, sender_name, ts, kind, text, url, thumb, file_name
+             FROM messages
+             WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND deleted = 0 AND {filter_sql}
+             ORDER BY ts DESC
+             LIMIT ?4"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("Prepare get_shared_media failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![account_id, thread_type, thread_id, lim], |row| {
+                Ok(SharedMediaItem {
+                    msg_id: row.get(0)?,
+                    sender_name: row.get(1)?,
+                    ts: row.get(2)?,
+                    kind: row.get(3)?,
+                    text: row.get(4)?,
+                    url: row.get(5)?,
+                    thumb: row.get(6)?,
+                    file_name: row.get(7)?,
+                })
+            })
+            .map_err(|e| format!("Query get_shared_media failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("Read shared media row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Caches group members for `@tag` autocomplete and sender name resolution.
+    pub fn upsert_group_members(&mut self, account_id: &str, group_id: &str, members: &[GroupMember]) -> Result<(), String> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let tx = self.conn.transaction().map_err(|e| format!("Begin upsert_group_members tx failed: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO group_members (account_id, group_id, user_id, display_name, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(account_id, group_id, user_id) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| format!("Prepare upsert_group_members failed: {e}"))?;
+            for m in members {
+                if m.user_id.trim().is_empty() {
+                    continue;
+                }
+                stmt.execute(params![account_id, group_id, m.user_id, m.display_name, now])
+                    .map_err(|e| format!("Execute upsert_group_members failed: {e}"))?;
+            }
+        }
+        tx.commit().map_err(|e| format!("Commit upsert_group_members failed: {e}"))
+    }
+
+    /// Reads cached group members for `group_id`.
+    pub fn get_group_members(&self, account_id: &str, group_id: &str) -> Result<Vec<GroupMember>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT user_id, display_name FROM group_members
+                 WHERE account_id = ?1 AND group_id = ?2 ORDER BY display_name ASC",
+            )
+            .map_err(|e| format!("Prepare get_group_members failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![account_id, group_id], |row| {
+                Ok(GroupMember {
+                    user_id: row.get(0)?,
+                    display_name: row.get(1)?,
+                })
+            })
+            .map_err(|e| format!("Query get_group_members failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("Read group_member row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Flushes the WAL log cleanly on application shutdown.
+    pub fn checkpoint_truncate(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+}
+
+fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
+    let quote_raw: String = row.get(13).unwrap_or_default();
+    let quote = if quote_raw.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<QuoteInfo>(&quote_raw).ok()
+    };
+    Ok(ChatMessage {
+        thread_type: row.get(0)?,
+        thread_id: row.get(1)?,
+        msg_id: row.get(2)?,
+        sender_id: row.get(3)?,
+        sender_name: row.get(4)?,
+        ts: row.get(5)?,
+        is_self: row.get::<_, i64>(6).unwrap_or(0) != 0,
+        kind: row.get(7)?,
+        text: row.get(8)?,
+        url: row.get(9)?,
+        thumb: row.get(10)?,
+        file_name: row.get(11)?,
+        deleted: row.get::<_, i64>(12).unwrap_or(0) != 0,
+        quote,
+        reactions: Vec::new(),
+    })
+}
+
+fn build_preview(kind: &str, text: &str, file_name: &str) -> String {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        return trimmed.chars().take(120).collect();
+    }
+    match kind {
+        "image" => "[Hình ảnh]".to_string(),
+        "sticker" => "[Sticker]".to_string(),
+        "file" => {
+            if file_name.trim().is_empty() {
+                "[Tệp đính kèm]".to_string()
+            } else {
+                format!("[Tệp] {file_name}")
+            }
+        }
+        "video" => "[Video]".to_string(),
+        "voice" => "[Tin nhắn thoại]".to_string(),
+        _ => "[Tin nhắn]".to_string(),
+    }
+}

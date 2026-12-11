@@ -1,0 +1,912 @@
+//! Core & Extended Messaging Zalo APIs: text/quote/mention, image upload,
+//! streaming chunked file upload (`asyncfile/upload` + WS `file_done` + `asyncfile/msg`),
+//! reaction, undo, typing, seen, forward, delete, pin/mute/archive/unread/auto-delete,
+//! stickers, sendCard, sendLink, and findUserByPhone.
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
+
+use md5::{Digest, Md5};
+use serde_json::{json, Value};
+
+use crate::models::{FoundUser, MentionSpan, StickerItem};
+use crate::zalo::api::{call_zalo_api, resolve_zalo_envelope, sanitize_file_name};
+use crate::zalo::auth::{value_to_string, ZaloSession};
+use crate::zalo::crypto::{bytes_to_hex, encode_api_aes};
+use crate::zalo::store::StoredMessageMeta;
+use crate::zalo::ws::PendingFileDoneRegistry;
+
+const MAX_TEXT_CHARS: usize = 4000;
+const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+
+/// Sends a text message (with optional group `@mentions` and reply `quote`).
+pub fn send_text_message(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    text: &str,
+    mentions: &[MentionSpan],
+    quote: Option<&StoredMessageMeta>,
+) -> Result<(String, String), String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Nội dung tin nhắn không được để trống".to_string());
+    }
+    if trimmed.chars().count() > MAX_TEXT_CHARS {
+        return Err(format!("Tin nhắn vượt quá {MAX_TEXT_CHARS} ký tự"));
+    }
+    let is_group = thread_type == 1;
+    let client_id = chrono::Utc::now().timestamp_millis();
+
+    let mention_info = if is_group && !mentions.is_empty() {
+        let arr: Vec<Value> = mentions
+            .iter()
+            .filter(|m| m.len > 0 && !m.uid.is_empty())
+            .map(|m| {
+                json!({
+                    "pos": m.pos,
+                    "uid": m.uid,
+                    "len": m.len,
+                    "type": if m.uid == "-1" { 1 } else { 0 },
+                })
+            })
+            .collect();
+        if arr.is_empty() { None } else { Some(Value::Array(arr).to_string()) }
+    } else {
+        None
+    };
+
+    let mut params = serde_json::Map::new();
+    params.insert("message".to_string(), json!(trimmed));
+    params.insert("clientId".to_string(), json!(client_id));
+    params.insert("ttl".to_string(), json!(0));
+    if is_group {
+        params.insert("grid".to_string(), json!(thread_id));
+        params.insert("visibility".to_string(), json!(0));
+    } else {
+        params.insert("toid".to_string(), json!(thread_id));
+        params.insert("imei".to_string(), json!(session.imei));
+    }
+    if let Some(ref mi) = mention_info {
+        params.insert("mentionInfo".to_string(), json!(mi));
+    }
+    if let Some(q) = quote {
+        params.insert("qmsgOwner".to_string(), json!(q.sender_id));
+        params.insert("qmsgId".to_string(), json!(q.msg_id));
+        params.insert("qmsgCliId".to_string(), json!(q.cli_msg_id));
+        params.insert("qmsgType".to_string(), json!(1));
+        params.insert("qmsgTs".to_string(), json!(q.ts));
+        params.insert("qmsg".to_string(), json!(q.text));
+        params.insert("qmsgTTL".to_string(), json!(q.ttl));
+    }
+
+    let endpoint = if is_group {
+        let base = session.service_url("group")?;
+        if quote.is_some() {
+            format!("{base}/api/group/quote")
+        } else if mention_info.is_some() {
+            format!("{base}/api/group/mention")
+        } else {
+            format!("{base}/api/group/sendmsg")
+        }
+    } else {
+        let base = session.service_url("chat")?;
+        if quote.is_some() {
+            format!("{base}/api/message/quote")
+        } else {
+            format!("{base}/api/message/sms")
+        }
+    };
+
+    let data = call_zalo_api(
+        agent,
+        session,
+        "POST",
+        &endpoint,
+        &[("nretry", "0")],
+        Some(&Value::Object(params)),
+    )?;
+    let msg_id = value_to_string(data.get("msgId"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| client_id.to_string());
+    Ok((msg_id, client_id.to_string()))
+}
+
+/// Uploads an image buffer (`jpg`/`png`/`webp`, ≤ 25 MB) and sends it as a photo message.
+pub fn upload_and_send_image(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    raw_file_name: &str,
+    bytes: &[u8],
+    caption: &str,
+) -> Result<(String, String, String, String), String> {
+    if bytes.is_empty() {
+        return Err("Tệp rỗng (0 byte)".to_string());
+    }
+    let max_bytes = (session.max_file_size_mb * 1024 * 1024).min(MAX_UPLOAD_BYTES);
+    if bytes.len() > max_bytes {
+        return Err(format!("Tệp vượt quá giới hạn {} MB", max_bytes / (1024 * 1024)));
+    }
+    let file_name = sanitize_file_name(raw_file_name);
+    let (width, height) = image::load_from_memory(bytes)
+        .map(|img| (img.width(), img.height()))
+        .unwrap_or((800, 600));
+
+    let is_group = thread_type == 1;
+    let file_base = session.service_url("file")?;
+    let scope = if is_group { "group" } else { "message" };
+    let type_param = if is_group { "11" } else { "2" };
+    let chunk_size = session.chunk_size_file.max(64 * 1024);
+    let total_chunk = bytes.len().div_ceil(chunk_size);
+    let client_id = chrono::Utc::now().timestamp_millis();
+
+    let mut upload_result = Value::Null;
+    for (idx, chunk) in bytes.chunks(chunk_size).enumerate() {
+        let parsed = post_upload_chunk(
+            agent,
+            session,
+            &format!("{file_base}/api/{scope}/photo_original/upload"),
+            type_param,
+            is_group,
+            thread_id,
+            &file_name,
+            bytes.len(),
+            total_chunk,
+            idx + 1,
+            client_id,
+            chunk,
+        )?;
+        if parsed.get("photoId").is_some() || parsed.get("normalUrl").is_some() {
+            upload_result = parsed;
+        }
+    }
+
+    let photo_id = value_to_string(upload_result.get("photoId"))
+        .ok_or_else(|| "Zalo không trả về photoId sau khi upload ảnh".to_string())?;
+    let normal_url = upload_result.get("normalUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let hd_url = upload_result.get("hdUrl").and_then(|v| v.as_str()).unwrap_or(&normal_url).to_string();
+    let thumb_url = upload_result.get("thumbUrl").and_then(|v| v.as_str()).unwrap_or(&normal_url).to_string();
+
+    let send_client_id = chrono::Utc::now().timestamp_millis();
+    let mut send_params = serde_json::Map::new();
+    send_params.insert("photoId".to_string(), json!(photo_id));
+    send_params.insert("clientId".to_string(), json!(send_client_id.to_string()));
+    send_params.insert("desc".to_string(), json!(caption));
+    send_params.insert("width".to_string(), json!(width));
+    send_params.insert("height".to_string(), json!(height));
+    send_params.insert("rawUrl".to_string(), json!(normal_url));
+    send_params.insert("hdUrl".to_string(), json!(hd_url));
+    send_params.insert("thumbUrl".to_string(), json!(thumb_url));
+    send_params.insert("hdSize".to_string(), json!(bytes.len().to_string()));
+    send_params.insert("zsource".to_string(), json!(-1));
+    send_params.insert("ttl".to_string(), json!(0));
+    send_params.insert("jcp".to_string(), json!("{\"convertible\":\"jxl\"}"));
+    if is_group {
+        send_params.insert("grid".to_string(), json!(thread_id));
+        send_params.insert("oriUrl".to_string(), json!(normal_url));
+    } else {
+        send_params.insert("toid".to_string(), json!(thread_id));
+        send_params.insert("normalUrl".to_string(), json!(normal_url));
+    }
+
+    let send_url = format!("{file_base}/api/{scope}/photo_original/send");
+    let send_data = call_zalo_api(agent, session, "POST", &send_url, &[("nretry", "0")], Some(&Value::Object(send_params)))?;
+    let msg_id = value_to_string(send_data.get("msgId"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| send_client_id.to_string());
+    Ok((msg_id, send_client_id.to_string(), normal_url, thumb_url))
+}
+
+/// Streams a non-image file (PDF, ZIP, MP4, DOCX, etc., ≤ 25 MB) chunk-by-chunk with incremental MD5,
+/// waits for Zalo's WS `cmd=601 file_done` callback via `PendingFileDoneRegistry`, and sends `asyncfile/msg`.
+pub fn upload_and_send_file_streaming(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    registry: &PendingFileDoneRegistry,
+    thread_type: i32,
+    thread_id: &str,
+    file_path: &Path,
+) -> Result<(String, String, String, String), String> {
+    let mut file = File::open(file_path).map_err(|e| format!("Không mở được tệp: {e}"))?;
+    let total_size = file.metadata().map_err(|e| format!("Đọc metadata tệp lỗi: {e}"))?.len() as usize;
+    if total_size == 0 {
+        return Err("Tệp rỗng (0 byte)".to_string());
+    }
+    let max_bytes = (session.max_file_size_mb * 1024 * 1024).min(MAX_UPLOAD_BYTES);
+    if total_size > max_bytes {
+        return Err(format!("Tệp vượt quá giới hạn {} MB", max_bytes / (1024 * 1024)));
+    }
+    let raw_name = file_path.file_name().and_then(|s| s.to_str()).unwrap_or("file.bin");
+    let file_name = sanitize_file_name(raw_name);
+    let ext = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let is_group = thread_type == 1;
+    let file_base = session.service_url("file")?;
+    let scope = if is_group { "group" } else { "message" };
+    let type_param = if is_group { "11" } else { "2" };
+    let chunk_size = session.chunk_size_file.clamp(64 * 1024, 1024 * 1024);
+    let total_chunk = total_size.div_ceil(chunk_size);
+    let client_id = chrono::Utc::now().timestamp_millis();
+
+    // Reuse a single chunk buffer so peak RAM stays ~1 MB even for 25 MB files.
+    let mut buf = vec![0u8; chunk_size];
+    let mut hasher = Md5::new();
+    let mut file_id = String::new();
+    let mut immediate_url = String::new();
+
+    for chunk_idx in 1..=total_chunk {
+        let mut read_total = 0;
+        while read_total < chunk_size {
+            let n = file.read(&mut buf[read_total..]).map_err(|e| format!("Đọc tệp lỗi: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+        }
+        if read_total == 0 {
+            break;
+        }
+        hasher.update(&buf[..read_total]);
+        let parsed = post_upload_chunk(
+            agent,
+            session,
+            &format!("{file_base}/api/{scope}/asyncfile/upload"),
+            type_param,
+            is_group,
+            thread_id,
+            &file_name,
+            total_size,
+            total_chunk,
+            chunk_idx,
+            client_id,
+            &buf[..read_total],
+        )?;
+        if let Some(id) = value_to_string(parsed.get("fileId")).filter(|s| !s.is_empty()) {
+            file_id = id;
+        }
+        if let Some(u) = parsed.get("fileUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            immediate_url = u.to_string();
+        }
+    }
+
+    if file_id.is_empty() {
+        return Err("Zalo không trả về fileId sau khi upload tệp".to_string());
+    }
+    let checksum = bytes_to_hex(&hasher.finalize(), false);
+    let file_url = if !immediate_url.is_empty() {
+        immediate_url
+    } else {
+        registry.wait_for(&file_id, Duration::from_secs(60))?.file_url
+    };
+
+    let mut send_params = serde_json::Map::new();
+    send_params.insert("fileId".to_string(), json!(file_id));
+    send_params.insert("checksum".to_string(), json!(checksum));
+    send_params.insert("checksumSha".to_string(), json!(""));
+    send_params.insert("extention".to_string(), json!(ext));
+    send_params.insert("totalSize".to_string(), json!(total_size));
+    send_params.insert("fileName".to_string(), json!(file_name));
+    send_params.insert("clientId".to_string(), json!(client_id));
+    send_params.insert("fType".to_string(), json!(1));
+    send_params.insert("fileCount".to_string(), json!(0));
+    send_params.insert("fdata".to_string(), json!("{}"));
+    send_params.insert("fileUrl".to_string(), json!(file_url));
+    send_params.insert("zsource".to_string(), json!(-1));
+    send_params.insert("ttl".to_string(), json!(0));
+    if is_group {
+        send_params.insert("grid".to_string(), json!(thread_id));
+    } else {
+        send_params.insert("toid".to_string(), json!(thread_id));
+    }
+
+    let send_url = format!("{file_base}/api/{scope}/asyncfile/msg");
+    let send_data = call_zalo_api(agent, session, "POST", &send_url, &[("nretry", "0")], Some(&Value::Object(send_params)))?;
+    let msg_id = value_to_string(send_data.get("msgId"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| client_id.to_string());
+    Ok((msg_id, client_id.to_string(), file_url, file_name))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_upload_chunk(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    endpoint: &str,
+    type_param: &str,
+    is_group: bool,
+    thread_id: &str,
+    file_name: &str,
+    total_size: usize,
+    total_chunk: usize,
+    chunk_id: usize,
+    client_id: i64,
+    chunk_bytes: &[u8],
+) -> Result<Value, String> {
+    let mut p = serde_json::Map::new();
+    if is_group {
+        p.insert("grid".to_string(), json!(thread_id));
+    } else {
+        p.insert("toid".to_string(), json!(thread_id));
+    }
+    p.insert("totalChunk".to_string(), json!(total_chunk));
+    p.insert("fileName".to_string(), json!(file_name));
+    p.insert("clientId".to_string(), json!(client_id));
+    p.insert("totalSize".to_string(), json!(total_size));
+    p.insert("imei".to_string(), json!(session.imei));
+    p.insert("isE2EE".to_string(), json!(0));
+    p.insert("jxl".to_string(), json!(0));
+    p.insert("chunkId".to_string(), json!(chunk_id));
+
+    let enc = encode_api_aes(&session.secret_key, &Value::Object(p).to_string())?;
+    let upload_url = session.make_url(endpoint, &[("type", type_param), ("params", &enc)], true)?;
+    let boundary = format!("----ZaloLiteRust{client_id}{chunk_id}");
+    let mut multipart = Vec::with_capacity(chunk_bytes.len() + 256);
+    multipart.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"chunkContent\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart.extend_from_slice(chunk_bytes);
+    multipart.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let cookie_hdr = session.cookies.cookie_header_for(&upload_url);
+    let resp = agent
+        .post(&upload_url)
+        .set("Origin", "https://chat.zalo.me")
+        .set("Referer", "https://chat.zalo.me/")
+        .set("User-Agent", &session.user_agent)
+        .set("Cookie", &cookie_hdr)
+        .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .send_bytes(&multipart)
+        .map_err(|e| format!("Upload chunk {chunk_id}/{total_chunk} thất bại: {e}"))?;
+    let body = resp.into_string().map_err(|e| format!("Đọc phản hồi upload lỗi: {e}"))?;
+    resolve_zalo_envelope(session, &body)
+}
+
+/// Sends a reaction (`addReaction`).
+pub fn add_reaction(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    msg_id: &str,
+    cli_msg_id: &str,
+    icon: &str,
+) -> Result<(), String> {
+    let r_type = match icon {
+        "/:>" | ":>" | "😄" => 0,
+        "/-strong" | "👍" => 3,
+        "/-heart" | "❤️" | "❤" => 5,
+        ":o" | "😮" => 32,
+        ":-((" | "😢" => 2,
+        ":-h" | "😡" => 20,
+        "" => -1,
+        _ => return Err("Biểu cảm không hợp lệ".to_string()),
+    };
+    let g_msg_id: i64 = msg_id.parse().unwrap_or(0);
+    let c_msg_id: i64 = cli_msg_id.parse().unwrap_or(0);
+    let inner_msg = json!({
+        "rMsg": [{ "gMsgID": g_msg_id, "cMsgID": c_msg_id, "msgType": 1 }],
+        "rIcon": icon,
+        "rType": r_type,
+        "source": 6,
+    })
+    .to_string();
+
+    let is_group = thread_type == 1;
+    let mut params = serde_json::Map::new();
+    params.insert("react_list".to_string(), json!([{ "message": inner_msg, "clientId": chrono::Utc::now().timestamp_millis() }]));
+    if is_group {
+        params.insert("grid".to_string(), json!(thread_id));
+        params.insert("imei".to_string(), json!(session.imei));
+    } else {
+        params.insert("toid".to_string(), json!(thread_id));
+    }
+    let base = session.service_url("reaction")?;
+    let url = if is_group { format!("{base}/api/group/reaction") } else { format!("{base}/api/message/reaction") };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&Value::Object(params)))?;
+    Ok(())
+}
+
+/// Recalls a self-sent message (`undo`).
+pub fn undo_message(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    msg_id: &str,
+    cli_msg_id: &str,
+) -> Result<(), String> {
+    let is_group = thread_type == 1;
+    let mut params = serde_json::Map::new();
+    params.insert("msgId".to_string(), json!(msg_id));
+    params.insert("clientId".to_string(), json!(chrono::Utc::now().timestamp_millis()));
+    params.insert("cliMsgIdUndo".to_string(), json!(cli_msg_id));
+    if is_group {
+        params.insert("grid".to_string(), json!(thread_id));
+        params.insert("visibility".to_string(), json!(0));
+        params.insert("imei".to_string(), json!(session.imei));
+    } else {
+        params.insert("toid".to_string(), json!(thread_id));
+    }
+    let url = if is_group {
+        format!("{}/api/group/undomsg", session.service_url("group")?)
+    } else {
+        format!("{}/api/message/undo", session.service_url("chat")?)
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&Value::Object(params)))?;
+    Ok(())
+}
+
+/// Sends typing indicator (`sendTypingEvent`).
+pub fn send_typing(agent: &ureq::Agent, session: &ZaloSession, thread_type: i32, thread_id: &str) -> Result<(), String> {
+    let is_group = thread_type == 1;
+    let payload = if is_group {
+        json!({ "grid": thread_id, "imei": session.imei })
+    } else {
+        json!({ "toid": thread_id, "destType": 3, "imei": session.imei })
+    };
+    let url = if is_group {
+        format!("{}/api/group/typing", session.service_url("group")?)
+    } else {
+        format!("{}/api/message/typing", session.service_url("chat")?)
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Sends seen receipt (`sendSeenEvent`).
+pub fn send_seen(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    meta: &StoredMessageMeta,
+) -> Result<(), String> {
+    let is_group = thread_type == 1;
+    let msg_infos = json!({
+        "data": [{
+            "cmi": meta.cli_msg_id,
+            "gmi": meta.msg_id,
+            "si": meta.sender_id,
+            "di": if is_group { thread_id } else { "0" },
+            "mt": if meta.msg_type.is_empty() { "webchat" } else { &meta.msg_type },
+            "st": 0, "at": 0, "cmd": 0, "ts": 0,
+        }],
+        if is_group { "grid" } else { "senderId" }: thread_id,
+    });
+    let payload = if is_group {
+        json!({ "msgInfos": msg_infos.to_string(), "imei": session.imei })
+    } else {
+        json!({ "msgInfos": msg_infos.to_string() })
+    };
+    let url = if is_group {
+        format!("{}/api/group/seenv2", session.service_url("group")?)
+    } else {
+        format!("{}/api/message/seenv2", session.service_url("chat")?)
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[("nretry", "0")], Some(&payload))?;
+    Ok(())
+}
+
+/// Finds a Zalo user by phone number (`findUser`).
+pub fn find_user_by_phone(agent: &ureq::Agent, session: &ZaloSession, raw_phone: &str) -> Result<FoundUser, String> {
+    let mut phone = raw_phone.trim().replace([' ', '-', '.'], "");
+    if phone.is_empty() {
+        return Err("Số điện thoại không được để trống".to_string());
+    }
+    if phone.starts_with('0') && session.language == "vi" {
+        phone = format!("84{}", &phone[1..]);
+    }
+    let url = format!("{}/api/friend/profile/get", session.service_url("friend")?);
+    let payload = json!({
+        "phone": phone,
+        "avatar_size": 240,
+        "language": session.language,
+        "imei": session.imei,
+        "reqSrc": 40,
+    });
+    let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    let uid = value_to_string(data.get("uid")).filter(|s| !s.is_empty())
+        .ok_or_else(|| "Không tìm thấy tài khoản Zalo với số điện thoại này".to_string())?;
+    Ok(FoundUser {
+        user_id: uid.clone(),
+        display_name: data
+            .get("display_name")
+            .or_else(|| data.get("zalo_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&uid)
+            .to_string(),
+        phone,
+    })
+}
+
+/// Forwards a message text to 1..=5 target threads (`forwardMessage`).
+pub fn forward_message(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    text: &str,
+    dst_type: i32,
+    dst_ids: &[String],
+) -> Result<i64, String> {
+    if text.trim().is_empty() {
+        return Err("Nội dung chuyển tiếp trống".to_string());
+    }
+    if dst_ids.is_empty() || dst_ids.len() > 5 {
+        return Err("Chỉ có thể chuyển tiếp tới 1–5 hội thoại mỗi lần".to_string());
+    }
+    let is_group = dst_type == 1;
+    let url = if is_group {
+        format!("{}/api/group/mforward", session.service_url("file")?)
+    } else {
+        format!("{}/api/message/mforward", session.service_url("file")?)
+    };
+    let ts = chrono::Utc::now().timestamp_millis();
+    let msg_info = json!({ "message": text }).to_string();
+    let payload = if is_group {
+        let grids: Vec<Value> = dst_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| json!({ "grid": id, "clientId": (ts + i as i64).to_string(), "ttl": 0 }))
+            .collect();
+        json!({
+            "grids": grids,
+            "msgInfo": msg_info,
+            "visibility": 0,
+            "imei": session.imei,
+        })
+    } else {
+        let toids: Vec<Value> = dst_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| json!({ "toid": id, "clientId": (ts + i as i64).to_string(), "ttl": 0 }))
+            .collect();
+        json!({
+            "toids": toids,
+            "msgInfo": msg_info,
+            "imei": session.imei,
+        })
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(dst_ids.len() as i64)
+}
+
+/// Deletes a message remotely for the current user (`deleteMessage`).
+pub fn delete_message_remote(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    meta: &StoredMessageMeta,
+) -> Result<(), String> {
+    let is_group = thread_type == 1;
+    let mut params = serde_json::Map::new();
+    params.insert(if is_group { "grid" } else { "toid" }.to_string(), json!(thread_id));
+    params.insert("cliMsgId".to_string(), json!(chrono::Utc::now().timestamp_millis()));
+    params.insert(
+        "msgs".to_string(),
+        json!([{
+            "cliMsgId": meta.cli_msg_id,
+            "globalMsgId": meta.msg_id,
+            "ownerId": meta.sender_id,
+            "destId": thread_id,
+        }]),
+    );
+    params.insert("onlyMe".to_string(), json!(1));
+    if !is_group {
+        params.insert("imei".to_string(), json!(session.imei));
+    }
+    let url = if is_group {
+        format!("{}/api/group/deletemsg", session.service_url("group")?)
+    } else {
+        format!("{}/api/message/delete", session.service_url("chat")?)
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&Value::Object(params)))?;
+    Ok(())
+}
+
+/// Deletes chat history remotely (`deleteChat`).
+pub fn delete_chat_remote(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    last_msg: &StoredMessageMeta,
+) -> Result<(), String> {
+    let is_group = thread_type == 1;
+    let ts_str = chrono::Utc::now().timestamp_millis().to_string();
+    let conver = json!({
+        "ownerId": last_msg.sender_id,
+        "cliMsgId": last_msg.cli_msg_id,
+        "globalMsgId": last_msg.msg_id,
+    });
+    let payload = if is_group {
+        json!({ "grid": thread_id, "cliMsgId": ts_str, "conver": conver, "onlyMe": 1, "imei": session.imei })
+    } else {
+        json!({ "toid": thread_id, "cliMsgId": ts_str, "conver": conver, "onlyMe": 1, "imei": session.imei })
+    };
+    let url = if is_group {
+        format!("{}/api/group/deleteconver", session.service_url("group")?)
+    } else {
+        format!("{}/api/message/deleteconver", session.service_url("chat")?)
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[("nretry", "0")], Some(&payload))?;
+    Ok(())
+}
+
+/// Pins or unpins a conversation remotely (`setPinnedConversations`).
+pub fn set_pinned_remote(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    pinned: bool,
+) -> Result<(), String> {
+    let url = format!("{}/api/pinconvers/updatev2", session.service_url("conversation")?);
+    let prefix = if thread_type == 1 { "g" } else { "u" };
+    let payload = json!({
+        "actionType": if pinned { 1 } else { 2 },
+        "conversations": [format!("{prefix}{thread_id}")],
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Mutes or unmutes a conversation remotely (`setMute`).
+pub fn set_mute_remote(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    muted: bool,
+) -> Result<(), String> {
+    let url = format!("{}/api/social/profile/setmute", session.service_url("profile")?);
+    let payload = json!({
+        "toid": thread_id,
+        "duration": if muted { -1 } else { 0 },
+        "action": if muted { 1 } else { 3 },
+        "startTime": chrono::Utc::now().timestamp(),
+        "muteType": if thread_type == 1 { 2 } else { 1 },
+        "imei": session.imei,
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Marks a conversation as unread remotely (`addUnreadMark`).
+pub fn add_unread_mark_remote(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+) -> Result<(), String> {
+    let url = format!("{}/api/conv/addUnreadMark", session.service_url("conversation")?);
+    let now = chrono::Utc::now().timestamp_millis();
+    let inner = json!({
+        "convsGroup": if thread_type == 1 { json!([{ "id": thread_id, "cliMsgId": now.to_string(), "fromUid": session.uid, "ts": now }]) } else { json!([]) },
+        "convsUser": if thread_type == 0 { json!([{ "id": thread_id, "cliMsgId": now.to_string(), "fromUid": session.uid, "ts": now }]) } else { json!([]) },
+        "imei": session.imei,
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&json!({ "param": inner.to_string() })))?;
+    Ok(())
+}
+
+/// Archives or unarchives a conversation remotely (`updateArchivedChatList`).
+pub fn set_archived_remote(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    archived: bool,
+) -> Result<(), String> {
+    let url = format!("{}/api/archivedchat/update", session.service_url("label")?);
+    let payload = json!({
+        "actionType": if archived { 0 } else { 1 },
+        "ids": [{ "id": thread_id, "type": thread_type }],
+        "version": 0,
+        "imei": session.imei,
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Updates auto-delete TTL for a conversation (`updateAutoDeleteChat`). Allowed: 0, 1d, 7d, 14d (ms).
+pub fn set_auto_delete_remote(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    ttl_ms: i64,
+) -> Result<(), String> {
+    const ALLOWED_TTL: [i64; 4] = [0, 86_400_000, 604_800_000, 1_209_600_000];
+    if !ALLOWED_TTL.contains(&ttl_ms) {
+        return Err("TTL tự xóa không hợp lệ (chỉ hỗ trợ Tắt / 1 ngày / 7 ngày / 14 ngày)".to_string());
+    }
+    let url = format!("{}/api/conv/autodelete/updateConvers", session.service_url("conversation")?);
+    let payload = json!({
+        "threadId": thread_id,
+        "isGroup": i32::from(thread_type == 1),
+        "ttl": ttl_ms,
+        "clientLang": session.language,
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Searches stickers by keyword (`getStickers` + `getStickersDetail`).
+pub fn search_stickers(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    keyword: &str,
+) -> Result<Vec<StickerItem>, String> {
+    if keyword.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = session.service_url("sticker")?;
+    let search_url = format!("{base}/api/message/sticker");
+    let data = call_zalo_api(
+        agent,
+        session,
+        "GET",
+        &search_url,
+        &[],
+        Some(&json!({ "keyword": keyword.trim(), "gif": 1, "guggy": 0, "imei": session.imei })),
+    )?;
+    let mut ids: Vec<i64> = Vec::new();
+    for key in ["sugg_sticker", "sugg_guggy"] {
+        if let Some(arr) = data.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(sid) = item.get("sticker_id").and_then(|v| v.as_i64()) {
+                    ids.push(sid);
+                }
+            }
+        }
+    }
+    ids.truncate(16);
+    let detail_url = format!("{base}/api/message/sticker/sticker_detail");
+    let mut out = Vec::new();
+    for sid in ids {
+        if let Ok(d) = call_zalo_api(agent, session, "GET", &detail_url, &[], Some(&json!({ "sid": sid }))) {
+            let id = d.get("id").and_then(|v| v.as_i64()).unwrap_or(sid);
+            let cate_id = d.get("cateId").and_then(|v| v.as_i64()).unwrap_or(0);
+            let st_type = d.get("type").and_then(|v| v.as_i64()).unwrap_or(1);
+            let sticker_url = d
+                .get("stickerWebpUrl")
+                .or_else(|| d.get("stickerUrl"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            out.push(StickerItem {
+                id,
+                cate_id,
+                r#type: st_type,
+                url: sticker_url,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Sends a sticker to a thread (`sendSticker`).
+pub fn send_sticker(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    sticker: &StickerItem,
+) -> Result<(), String> {
+    let is_group = thread_type == 1;
+    let mut params = serde_json::Map::new();
+    params.insert("stickerId".to_string(), json!(sticker.id));
+    params.insert("cateId".to_string(), json!(sticker.cate_id));
+    params.insert("type".to_string(), json!(sticker.r#type));
+    params.insert("clientId".to_string(), json!(chrono::Utc::now().timestamp_millis()));
+    params.insert("imei".to_string(), json!(session.imei));
+    params.insert("zsource".to_string(), json!(101));
+    if is_group {
+        params.insert("grid".to_string(), json!(thread_id));
+    } else {
+        params.insert("toid".to_string(), json!(thread_id));
+    }
+    let url = if is_group {
+        format!("{}/api/group/sticker", session.service_url("group")?)
+    } else {
+        format!("{}/api/message/sticker", session.service_url("chat")?)
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[("nretry", "0")], Some(&Value::Object(params)))?;
+    Ok(())
+}
+
+/// Sends a contact card (`sendCard`, fetching target's QR URL first).
+pub fn send_card(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    target_user_id: &str,
+) -> Result<(), String> {
+    if target_user_id.trim().is_empty() {
+        return Err("Thiếu mã người dùng cho danh thiếp".to_string());
+    }
+    let qr_url_ep = format!("{}/api/friend/mget-qr", session.service_url("friend")?);
+    let qr_data = call_zalo_api(agent, session, "POST", &qr_url_ep, &[], Some(&json!({ "fids": [target_user_id.trim()] })))?;
+    let qr_url = qr_data.get(target_user_id.trim()).and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+    let is_group = thread_type == 1;
+    let mut params = serde_json::Map::new();
+    params.insert("ttl".to_string(), json!(0));
+    params.insert("msgType".to_string(), json!(6));
+    params.insert("clientId".to_string(), json!(chrono::Utc::now().timestamp_millis().to_string()));
+    params.insert("msgInfo".to_string(), json!(json!({ "contactUid": target_user_id.trim(), "qrCodeUrl": qr_url }).to_string()));
+    if is_group {
+        params.insert("visibility".to_string(), json!(0));
+        params.insert("grid".to_string(), json!(thread_id));
+    } else {
+        params.insert("toId".to_string(), json!(thread_id));
+        params.insert("imei".to_string(), json!(session.imei));
+    }
+    let url = if is_group {
+        format!("{}/api/group/forward", session.service_url("file")?)
+    } else {
+        format!("{}/api/message/forward", session.service_url("file")?)
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&Value::Object(params)))?;
+    Ok(())
+}
+
+/// Sends a link message (`sendLink`).
+pub fn send_link(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    link: &str,
+    msg: &str,
+) -> Result<(), String> {
+    let trimmed = link.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("Liên kết phải bắt đầu bằng http:// hoặc https://".to_string());
+    }
+    let is_group = thread_type == 1;
+    let body_msg = if msg.trim().is_empty() {
+        trimmed.to_string()
+    } else if msg.contains(trimmed) {
+        msg.trim().to_string()
+    } else {
+        format!("{} {}", msg.trim(), trimmed)
+    };
+    let mut params = serde_json::Map::new();
+    params.insert("msg".to_string(), json!(body_msg));
+    params.insert("href".to_string(), json!(trimmed));
+    params.insert("src".to_string(), json!(trimmed));
+    params.insert("title".to_string(), json!(trimmed));
+    params.insert("desc".to_string(), json!(""));
+    params.insert("thumb".to_string(), json!(""));
+    params.insert("type".to_string(), json!(2));
+    params.insert("media".to_string(), json!("{}"));
+    params.insert("ttl".to_string(), json!(0));
+    params.insert("clientId".to_string(), json!(chrono::Utc::now().timestamp_millis()));
+    if is_group {
+        params.insert("grid".to_string(), json!(thread_id));
+        params.insert("imei".to_string(), json!(session.imei));
+    } else {
+        params.insert("toid".to_string(), json!(thread_id));
+        params.insert("imei".to_string(), json!(session.imei));
+    }
+    let url = if is_group {
+        format!("{}/api/group/sendlink", session.service_url("group")?)
+    } else {
+        format!("{}/api/message/link", session.service_url("chat")?)
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[("nretry", "0")], Some(&Value::Object(params)))?;
+    Ok(())
+}

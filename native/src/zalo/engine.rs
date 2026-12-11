@@ -1,0 +1,957 @@
+//! Pure Rust in-process `ZaloEngine` managing session lifecycle, QR login,
+//! SQLite WAL persistence, direct WSS listener, `PendingFileDoneRegistry`,
+//! and the complete A–Z Zalo API suite (0 Node.js, 0 localhost server).
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+
+use crate::models::{
+    AccountInfo, BackendState, BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem,
+    GroupInviteItem, GroupLinkInfo, GroupMember, LabelItem, MentionSpan, OnlineFriend, OwnProfile,
+    PendingMemberItem, PrivacySettings, QuickMessageItem, QuoteInfo, ReminderItem, SearchResult,
+    SentFriendRequest, SharedMediaItem, SharedNotifyState, StickerItem, UiEvent,
+};
+use crate::zalo::api::{self, account, board, friends, groups, messaging};
+use crate::zalo::auth::{build_http_agent, login_qr, login_with_cookie, QrLoginEvent, ZaloSession};
+use crate::zalo::dpapi::{
+    data_dir, delete_encrypted_session, load_encrypted_session, save_encrypted_session,
+};
+use crate::zalo::store::{ChatStore, ConversationSeed, IncomingMessage};
+use crate::zalo::ws::{spawn_zalo_ws_listener, PendingFileDoneRegistry};
+
+/// In-process pure Rust Zalo backend engine (0 Node.js, 0 localhost server).
+pub struct ZaloEngine {
+    pub http: ureq::Agent,
+    pub store: Arc<Mutex<ChatStore>>,
+    pub file_done_reg: PendingFileDoneRegistry,
+    session_path: PathBuf,
+    session: Arc<RwLock<Option<ZaloSession>>>,
+    account: Arc<RwLock<Option<AccountInfo>>>,
+    state: Arc<RwLock<BackendState>>,
+    qr_cancel: Arc<AtomicBool>,
+    ws_stop: Arc<Mutex<Arc<AtomicBool>>>,
+    ui_bridge: Arc<Mutex<Option<(Sender<UiEvent>, egui::Context, Arc<Mutex<SharedNotifyState>>)>>>,
+}
+
+impl ZaloEngine {
+    /// Initializes the pure Rust engine, opening `%LOCALAPPDATA%\ZaloLite\chat.db`
+    /// and configuring the Windows Schannel HTTP agent.
+    pub fn new() -> Result<Arc<Self>, String> {
+        let dir = data_dir();
+        let db_path = dir.join("chat.db");
+        let session_path = dir.join("session.enc");
+        let store = ChatStore::open(&db_path)?;
+        let http = build_http_agent()?;
+
+        Ok(Arc::new(Self {
+            http,
+            store: Arc::new(Mutex::new(store)),
+            file_done_reg: PendingFileDoneRegistry::new(),
+            session_path,
+            session: Arc::new(RwLock::new(None)),
+            account: Arc::new(RwLock::new(None)),
+            state: Arc::new(RwLock::new(BackendState {
+                status: "starting".to_string(),
+                status_message: "Đang khởi động Zalo Lite (100% Rust)...".to_string(),
+                account: None,
+                qr_image: None,
+            })),
+            qr_cancel: Arc::new(AtomicBool::new(false)),
+            ws_stop: Arc::new(Mutex::new(Arc::new(AtomicBool::new(true)))),
+            ui_bridge: Arc::new(Mutex::new(None)),
+        }))
+    }
+
+    /// Attaches the `egui` UI event channel and starts automatic session restore from `session.enc`.
+    pub fn attach_and_start(
+        self: &Arc<Self>,
+        ui_tx: Sender<UiEvent>,
+        ctx: egui::Context,
+        shared_notify: Arc<Mutex<SharedNotifyState>>,
+    ) {
+        if let Ok(mut guard) = self.ui_bridge.lock() {
+            *guard = Some((ui_tx.clone(), ctx.clone(), shared_notify));
+        }
+        let engine = Arc::clone(self);
+        thread::spawn(move || {
+            engine.try_restore_session();
+        });
+    }
+
+    fn emit_state(&self, status: &str, msg: &str, qr: Option<String>) {
+        let account = self.account.read().ok().and_then(|g| g.clone());
+        let st = BackendState {
+            status: status.to_string(),
+            status_message: msg.to_string(),
+            account,
+            qr_image: qr,
+        };
+        if let Ok(mut g) = self.state.write() {
+            *g = st.clone();
+        }
+        if let Ok(bridge) = self.ui_bridge.lock() {
+            if let Some((tx, ctx, _)) = bridge.as_ref() {
+                let _ = tx.send(UiEvent::State(st));
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn emit_event(&self, ev: UiEvent) {
+        if let Ok(bridge) = self.ui_bridge.lock() {
+            if let Some((tx, ctx, _)) = bridge.as_ref() {
+                let _ = tx.send(ev);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn stop_ws(&self) {
+        if let Ok(mut guard) = self.ws_stop.lock() {
+            guard.store(true, Ordering::Relaxed);
+            *guard = Arc::new(AtomicBool::new(true));
+        }
+    }
+
+    fn start_ws(&self, session: ZaloSession) {
+        self.stop_ws();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.ws_stop.lock() {
+            *guard = Arc::clone(&stop_flag);
+        }
+        let bridge_opt = self.ui_bridge.lock().ok().and_then(|g| g.clone());
+        if let Some((tx, ctx, shared_notify)) = bridge_opt {
+            spawn_zalo_ws_listener(
+                session,
+                Arc::clone(&self.store),
+                tx,
+                ctx,
+                shared_notify,
+                self.file_done_reg.clone(),
+                stop_flag,
+            );
+        }
+    }
+
+    /// Attempts to restore saved DPAPI session and connect directly to Zalo.
+    pub fn try_restore_session(self: &Arc<Self>) {
+        self.emit_state("starting", "Đang kiểm tra phiên đăng nhập đã lưu...", None);
+        match load_encrypted_session(&self.session_path) {
+            Ok(Some(saved)) => match login_with_cookie(&self.http, &saved) {
+                Ok(sess) => {
+                    let uid = sess.uid.clone();
+                    let name = account::fetch_own_profile(&self.http, &sess)
+                        .map(|p| p.name)
+                        .unwrap_or_else(|_| "Zalo User".to_string());
+                    if let Ok(mut g) = self.session.write() {
+                        *g = Some(sess.clone());
+                    }
+                    if let Ok(mut a) = self.account.write() {
+                        *a = Some(AccountInfo {
+                            user_id: uid,
+                            name,
+                            avatar: String::new(),
+                        });
+                    }
+                    self.start_ws(sess);
+                    self.emit_state("online", "Đã kết nối Zalo (100% Rust)", None);
+                    let eng = Arc::clone(self);
+                    thread::spawn(move || {
+                        let _ = eng.sync_contacts();
+                        eng.emit_event(UiEvent::ContactsSynced);
+                    });
+                }
+                Err(e) => {
+                    self.emit_state(
+                        "awaiting_qr",
+                        &format!("Phiên cũ không dùng được ({e}). Vui lòng quét QR."),
+                        None,
+                    );
+                }
+            },
+            Ok(None) => self.emit_state("awaiting_qr", "Bấm 'Tạo mã QR' để đăng nhập Zalo.", None),
+            Err(e) => self.emit_state(
+                "awaiting_qr",
+                &format!("Phiên lưu bị hỏng ({e}). Vui lòng quét QR mới."),
+                None,
+            ),
+        }
+    }
+
+    /// Starts an interactive QR login flow on a background thread.
+    pub fn start_qr(self: &Arc<Self>) -> Result<(), String> {
+        self.qr_cancel.store(false, Ordering::Relaxed);
+        self.stop_ws();
+        let eng = Arc::clone(self);
+        thread::spawn(move || {
+            let cancel = Arc::clone(&eng.qr_cancel);
+            let res = login_qr(&eng.http, &cancel, |ev| match ev {
+                QrLoginEvent::QrGenerated(b64) => {
+                    eng.emit_state("qr_ready", "Quét mã QR bằng Zalo trên điện thoại", Some(b64));
+                }
+                QrLoginEvent::QrScanned(name) => {
+                    eng.emit_state(
+                        "qr_ready",
+                        &format!("Đã quét ({name}). Vui lòng xác nhận trên điện thoại..."),
+                        None,
+                    );
+                }
+                QrLoginEvent::StatusMessage(m) => eng.emit_state("awaiting_qr", &m, None),
+            });
+
+            match res {
+                Ok((saved, sess, account_info)) => {
+                    let _ = save_encrypted_session(&eng.session_path, &saved);
+                    if let Ok(mut g) = eng.session.write() {
+                        *g = Some(sess.clone());
+                    }
+                    if let Ok(mut a) = eng.account.write() {
+                        *a = Some(account_info);
+                    }
+                    eng.start_ws(sess);
+                    eng.emit_state("online", "Đăng nhập thành công (100% Rust)", None);
+                    let _ = eng.sync_contacts();
+                    eng.emit_event(UiEvent::ContactsSynced);
+                }
+                Err(e) => eng.emit_state("awaiting_qr", &e, None),
+            }
+        });
+        Ok(())
+    }
+
+    pub fn cancel_qr(&self) -> Result<(), String> {
+        self.qr_cancel.store(true, Ordering::Relaxed);
+        self.emit_state("awaiting_qr", "Đã hủy mã QR.", None);
+        Ok(())
+    }
+
+    pub fn reconnect(self: &Arc<Self>) -> Result<(), String> {
+        let eng = Arc::clone(self);
+        thread::spawn(move || eng.try_restore_session());
+        Ok(())
+    }
+
+    pub fn logout(&self) -> Result<(), String> {
+        self.qr_cancel.store(true, Ordering::Relaxed);
+        self.stop_ws();
+        if let Ok(mut g) = self.session.write() {
+            *g = None;
+        }
+        if let Ok(mut a) = self.account.write() {
+            *a = None;
+        }
+        delete_encrypted_session(&self.session_path)?;
+        self.emit_state("awaiting_qr", "Đã đăng xuất.", None);
+        Ok(())
+    }
+
+    pub fn require_session(&self) -> Result<ZaloSession, String> {
+        self.session
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Chưa đăng nhập hoặc đang ngoại tuyến.".to_string())
+    }
+
+    fn current_uid(&self) -> Result<String, String> {
+        Ok(self.require_session()?.uid)
+    }
+
+    // --- Conversations & Core Messaging ---
+
+    pub fn list_conversations(&self, query: &str) -> Result<Vec<Conversation>, String> {
+        let uid = self.current_uid()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.list_conversations(&uid, query)
+    }
+
+    pub fn sync_contacts(&self) -> Result<(i64, i64), String> {
+        let sess = self.require_session()?;
+        let friend_list = friends::fetch_all_friends(&self.http, &sess)?;
+        let group_list = groups::fetch_all_groups(&self.http, &sess)?;
+        let f_cnt = friend_list.len() as i64;
+        let g_cnt = group_list.len() as i64;
+        let mut all = friend_list;
+        all.extend(group_list);
+        let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.upsert_conversations(&sess.uid, &all)?;
+        Ok((f_cnt, g_cnt))
+    }
+
+    pub fn get_messages(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        before_ts: Option<i64>,
+        limit: i64,
+    ) -> Result<(Vec<ChatMessage>, bool), String> {
+        let uid = self.current_uid()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_messages(&uid, thread_type, thread_id, before_ts, Some(limit))
+    }
+
+    pub fn send_text(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        text: &str,
+        mentions: &[MentionSpan],
+        quote_msg_id: Option<&str>,
+    ) -> Result<ChatMessage, String> {
+        let sess = self.require_session()?;
+        let quote_meta = if let Some(qid) = quote_msg_id {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.get_message_by_id(&sess.uid, qid)?
+        } else {
+            None
+        };
+        let (msg_id, cli_msg_id) = messaging::send_text_message(
+            &self.http,
+            &sess,
+            thread_type,
+            thread_id,
+            text,
+            mentions,
+            quote_meta.as_ref(),
+        )?;
+        let ts = chrono::Utc::now().timestamp_millis();
+        let quote_info = quote_meta.map(|q| QuoteInfo {
+            msg_id: q.msg_id,
+            sender_id: q.sender_id,
+            sender_name: String::new(),
+            text: q.text,
+        });
+        let inc = IncomingMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id: msg_id.clone(),
+            cli_msg_id,
+            sender_id: sess.uid.clone(),
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "text".to_string(),
+            text: text.trim().to_string(),
+            url: String::new(),
+            thumb: String::new(),
+            file_name: String::new(),
+            deleted: false,
+            quote: quote_info.clone(),
+            msg_type: "webchat".to_string(),
+            ttl: 0,
+            raw_json: "{}".to_string(),
+        };
+        {
+            let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = db.save_message(&sess.uid, &inc)?;
+        }
+        Ok(ChatMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id,
+            sender_id: sess.uid,
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "text".to_string(),
+            text: text.trim().to_string(),
+            url: String::new(),
+            thumb: String::new(),
+            file_name: String::new(),
+            deleted: false,
+            quote: quote_info,
+            reactions: Vec::new(),
+        })
+    }
+
+    pub fn send_image_bytes(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        file_name: &str,
+        bytes: &[u8],
+        caption: &str,
+    ) -> Result<ChatMessage, String> {
+        let sess = self.require_session()?;
+        let (msg_id, cli_msg_id, url, thumb) = messaging::upload_and_send_image(
+            &self.http,
+            &sess,
+            thread_type,
+            thread_id,
+            file_name,
+            bytes,
+            caption,
+        )?;
+        let ts = chrono::Utc::now().timestamp_millis();
+        let clean_name = api::sanitize_file_name(file_name);
+        let inc = IncomingMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id: msg_id.clone(),
+            cli_msg_id,
+            sender_id: sess.uid.clone(),
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "image".to_string(),
+            text: caption.to_string(),
+            url: url.clone(),
+            thumb: thumb.clone(),
+            file_name: clean_name.clone(),
+            deleted: false,
+            quote: None,
+            msg_type: "chat.photo".to_string(),
+            ttl: 0,
+            raw_json: "{}".to_string(),
+        };
+        {
+            let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = db.save_message(&sess.uid, &inc)?;
+        }
+        Ok(ChatMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id,
+            sender_id: sess.uid,
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "image".to_string(),
+            text: caption.to_string(),
+            url,
+            thumb,
+            file_name: clean_name,
+            deleted: false,
+            quote: None,
+            reactions: Vec::new(),
+        })
+    }
+
+    /// Sends any file (image via `photo_original` or general file via streaming `asyncfile`).
+    pub fn send_attachment_path(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        file_path: &Path,
+    ) -> Result<String, String> {
+        let ext = file_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let file_name = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file.bin");
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            let bytes = std::fs::read(file_path).map_err(|e| format!("Đọc ảnh lỗi: {e}"))?;
+            let _ = self.send_image_bytes(thread_type, thread_id, file_name, &bytes, "")?;
+            return Ok(file_name.to_string());
+        }
+        let sess = self.require_session()?;
+        let (msg_id, cli_msg_id, file_url, clean_name) = messaging::upload_and_send_file_streaming(
+            &self.http,
+            &sess,
+            &self.file_done_reg,
+            thread_type,
+            thread_id,
+            file_path,
+        )?;
+        let ts = chrono::Utc::now().timestamp_millis();
+        let inc = IncomingMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id,
+            cli_msg_id,
+            sender_id: sess.uid.clone(),
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "file".to_string(),
+            text: String::new(),
+            url: file_url,
+            thumb: String::new(),
+            file_name: clean_name.clone(),
+            deleted: false,
+            quote: None,
+            msg_type: "share.file".to_string(),
+            ttl: 0,
+            raw_json: "{}".to_string(),
+        };
+        let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let _ = db.save_message(&sess.uid, &inc)?;
+        Ok(clean_name)
+    }
+
+    pub fn add_reaction(&self, thread_type: i32, thread_id: &str, msg_id: &str, icon: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let meta = {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.get_message_by_id(&sess.uid, msg_id)?
+                .ok_or_else(|| "Không tìm thấy tin nhắn để thả cảm xúc".to_string())?
+        };
+        messaging::add_reaction(&self.http, &sess, thread_type, thread_id, &meta.msg_id, &meta.cli_msg_id, icon)?;
+        let counts = {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.upsert_reaction(&sess.uid, msg_id, &sess.uid, icon)?
+        };
+        self.emit_event(UiEvent::Reaction {
+            msg_id: msg_id.to_string(),
+            reactions: counts,
+        });
+        Ok(())
+    }
+
+    pub fn undo_message(&self, thread_type: i32, thread_id: &str, msg_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let meta = {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.get_message_by_id(&sess.uid, msg_id)?
+                .ok_or_else(|| "Không tìm thấy tin nhắn để thu hồi".to_string())?
+        };
+        if !meta.is_self {
+            return Err("Chỉ có thể thu hồi tin nhắn do chính bạn gửi".to_string());
+        }
+        messaging::undo_message(&self.http, &sess, thread_type, thread_id, &meta.msg_id, &meta.cli_msg_id)?;
+        {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.mark_message_deleted(&sess.uid, msg_id)?;
+        }
+        self.emit_event(UiEvent::Undo {
+            global_msg_id: msg_id.to_string(),
+        });
+        Ok(())
+    }
+
+    pub fn get_group_members(&self, group_id: &str) -> Result<Vec<GroupMember>, String> {
+        let sess = self.require_session()?;
+        {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let cached = db.get_group_members(&sess.uid, group_id)?;
+            if !cached.is_empty() {
+                return Ok(cached);
+            }
+        }
+        let fetched = groups::fetch_group_members(&self.http, &sess, group_id)?;
+        if !fetched.is_empty() {
+            let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = db.upsert_group_members(&sess.uid, group_id, &fetched);
+        }
+        Ok(fetched)
+    }
+
+    pub fn search_messages(
+        &self,
+        query: &str,
+        thread_type: Option<i32>,
+        thread_id: Option<&str>,
+    ) -> Result<Vec<SearchResult>, String> {
+        let uid = self.current_uid()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.search_messages(&uid, query, thread_type, thread_id, 50)
+    }
+
+    pub fn get_shared_media(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        kind: &str,
+        limit: usize,
+    ) -> Result<Vec<SharedMediaItem>, String> {
+        let uid = self.current_uid()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_shared_media(&uid, thread_type, thread_id, kind, limit as i64)
+    }
+
+    pub fn send_typing(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        messaging::send_typing(&self.http, &sess, thread_type, thread_id)
+    }
+
+    pub fn mark_seen_remote(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let latest = {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.mark_conversation_read(&sess.uid, thread_type, thread_id)?;
+            db.get_latest_message(&sess.uid, thread_type, thread_id)?
+        };
+        if let Some(meta) = latest {
+            let _ = messaging::send_seen(&self.http, &sess, thread_type, thread_id, &meta);
+        }
+        Ok(())
+    }
+
+    pub fn fetch_image_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
+        let sess = self.session.read().ok().and_then(|g| g.clone());
+        api::fetch_zalo_cdn_image(&self.http, sess.as_ref(), remote_url)
+    }
+
+    pub fn mark_read(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        let uid = self.current_uid()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.mark_conversation_read(&uid, thread_type, thread_id)
+    }
+
+    pub fn mark_unread(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let _ = messaging::add_unread_mark_remote(&self.http, &sess, thread_type, thread_id);
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.mark_conversation_unread(&sess.uid, thread_type, thread_id)
+    }
+
+    pub fn toggle_pin(&self, thread_type: i32, thread_id: &str, pinned: bool) -> Result<bool, String> {
+        let sess = self.require_session()?;
+        let _ = messaging::set_pinned_remote(&self.http, &sess, thread_type, thread_id, pinned);
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.set_conversation_pinned(&sess.uid, thread_type, thread_id, pinned)?;
+        Ok(pinned)
+    }
+
+    pub fn toggle_mute(&self, thread_type: i32, thread_id: &str, muted: bool) -> Result<bool, String> {
+        let sess = self.require_session()?;
+        let _ = messaging::set_mute_remote(&self.http, &sess, thread_type, thread_id, muted);
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.set_conversation_muted(&sess.uid, thread_type, thread_id, muted)?;
+        Ok(muted)
+    }
+
+    pub fn toggle_archive(&self, thread_type: i32, thread_id: &str, archived: bool) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let _ = messaging::set_archived_remote(&self.http, &sess, thread_type, thread_id, archived);
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.set_conversation_archived(&sess.uid, thread_type, thread_id, archived)
+    }
+
+    pub fn set_auto_delete(&self, thread_type: i32, thread_id: &str, ttl_ms: i64) -> Result<(), String> {
+        let sess = self.require_session()?;
+        messaging::set_auto_delete_remote(&self.http, &sess, thread_type, thread_id, ttl_ms)?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.set_conversation_auto_delete(&sess.uid, thread_type, thread_id, ttl_ms)
+    }
+
+    pub fn delete_message(&self, thread_type: i32, thread_id: &str, msg_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let meta = {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.get_message_by_id(&sess.uid, msg_id)?
+        };
+        if let Some(m) = meta {
+            let _ = messaging::delete_message_remote(&self.http, &sess, thread_type, thread_id, &m);
+        }
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.delete_message_local(&sess.uid, thread_type, thread_id, msg_id)
+    }
+
+    pub fn delete_chat_history(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let latest = {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.get_latest_message(&sess.uid, thread_type, thread_id)?
+        };
+        if let Some(m) = latest {
+            let _ = messaging::delete_chat_remote(&self.http, &sess, thread_type, thread_id, &m);
+        }
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.delete_conversation_history_local(&sess.uid, thread_type, thread_id)
+    }
+
+    pub fn find_user_by_phone(&self, phone: &str) -> Result<FoundUser, String> {
+        let sess = self.require_session()?;
+        messaging::find_user_by_phone(&self.http, &sess, phone)
+    }
+
+    pub fn forward_message(
+        &self,
+        _src_type: i32,
+        _src_id: &str,
+        msg_id: &str,
+        dst_type: i32,
+        dst_ids: &[String],
+    ) -> Result<i64, String> {
+        let sess = self.require_session()?;
+        let meta = {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.get_message_by_id(&sess.uid, msg_id)?
+                .ok_or_else(|| "Không tìm thấy tin nhắn để chuyển tiếp".to_string())?
+        };
+        messaging::forward_message(&self.http, &sess, &meta.text, dst_type, dst_ids)
+    }
+
+    pub fn search_stickers(&self, keyword: &str) -> Result<Vec<StickerItem>, String> {
+        let sess = self.require_session()?;
+        messaging::search_stickers(&self.http, &sess, keyword)
+    }
+
+    pub fn send_sticker(&self, thread_type: i32, thread_id: &str, sticker: &StickerItem) -> Result<(), String> {
+        let sess = self.require_session()?;
+        messaging::send_sticker(&self.http, &sess, thread_type, thread_id, sticker)
+    }
+
+    pub fn send_card(&self, thread_type: i32, thread_id: &str, target_user_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        messaging::send_card(&self.http, &sess, thread_type, thread_id, target_user_id)
+    }
+
+    pub fn send_link(&self, thread_type: i32, thread_id: &str, link: &str, msg: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        messaging::send_link(&self.http, &sess, thread_type, thread_id, link, msg)
+    }
+
+    // --- Groups ---
+
+    pub fn create_group(&self, name: &str, member_ids: &[String]) -> Result<String, String> {
+        let sess = self.require_session()?;
+        let gid = groups::create_group(&self.http, &sess, name, member_ids)?;
+        let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let _ = db.upsert_conversations(
+            &sess.uid,
+            &[ConversationSeed {
+                thread_type: 1,
+                thread_id: gid.clone(),
+                name: name.trim().to_string(),
+                avatar_url: String::new(),
+            }],
+        );
+        Ok(gid)
+    }
+
+    pub fn rename_group(&self, group_id: &str, name: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        groups::rename_group(&self.http, &sess, group_id, name)?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let _ = db.rename_conversation(&sess.uid, 1, group_id, name.trim());
+        Ok(())
+    }
+
+    pub fn add_group_members(&self, group_id: &str, member_ids: &[String]) -> Result<(), String> {
+        let sess = self.require_session()?;
+        groups::add_group_members(&self.http, &sess, group_id, member_ids)
+    }
+
+    pub fn remove_group_members(&self, group_id: &str, member_ids: &[String]) -> Result<(), String> {
+        let sess = self.require_session()?;
+        groups::remove_group_members(&self.http, &sess, group_id, member_ids)
+    }
+
+    pub fn toggle_group_deputy(&self, group_id: &str, member_id: &str, is_deputy: bool) -> Result<(), String> {
+        let sess = self.require_session()?;
+        groups::toggle_group_deputy(&self.http, &sess, group_id, member_id, is_deputy)
+    }
+
+    pub fn leave_group(&self, group_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        groups::leave_group(&self.http, &sess, group_id)
+    }
+
+    pub fn disperse_group(&self, group_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        groups::disperse_group(&self.http, &sess, group_id)
+    }
+
+    pub fn get_group_link(&self, group_id: &str) -> Result<GroupLinkInfo, String> {
+        let sess = self.require_session()?;
+        groups::get_group_link(&self.http, &sess, group_id)
+    }
+
+    pub fn toggle_group_link(&self, group_id: &str, enabled: bool) -> Result<GroupLinkInfo, String> {
+        let sess = self.require_session()?;
+        groups::toggle_group_link(&self.http, &sess, group_id, enabled)
+    }
+
+    pub fn get_pending_group_members(&self, group_id: &str) -> Result<Vec<PendingMemberItem>, String> {
+        let sess = self.require_session()?;
+        groups::get_pending_group_members(&self.http, &sess, group_id)
+    }
+
+    pub fn review_pending_group_member(&self, group_id: &str, member_id: &str, approve: bool) -> Result<(), String> {
+        let sess = self.require_session()?;
+        groups::review_pending_group_member(&self.http, &sess, group_id, member_id, approve)
+    }
+
+    pub fn get_group_invitations(&self) -> Result<Vec<GroupInviteItem>, String> {
+        let sess = self.require_session()?;
+        groups::get_group_invitations(&self.http, &sess)
+    }
+
+    pub fn join_group_invitation(&self, group_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        groups::join_group_invitation(&self.http, &sess, group_id)
+    }
+
+    pub fn join_group_by_link(&self, link: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        groups::join_group_by_link(&self.http, &sess, link)
+    }
+
+    // --- Board / Polls / Reminders ---
+
+    pub fn get_group_board(&self, group_id: &str) -> Result<Vec<BoardItem>, String> {
+        let sess = self.require_session()?;
+        board::get_group_board(&self.http, &sess, group_id)
+    }
+
+    pub fn create_group_note(&self, group_id: &str, title: &str, pin_act: bool) -> Result<(), String> {
+        let sess = self.require_session()?;
+        board::create_group_note(&self.http, &sess, group_id, title, pin_act)
+    }
+
+    pub fn create_poll(&self, group_id: &str, question: &str, options: &[String]) -> Result<(), String> {
+        let sess = self.require_session()?;
+        board::create_poll(&self.http, &sess, group_id, question, options)
+    }
+
+    pub fn vote_poll(&self, poll_id: i64, option_ids: &[i64]) -> Result<(), String> {
+        let sess = self.require_session()?;
+        board::vote_poll(&self.http, &sess, poll_id, option_ids)
+    }
+
+    pub fn lock_poll(&self, poll_id: i64) -> Result<(), String> {
+        let sess = self.require_session()?;
+        board::lock_poll(&self.http, &sess, poll_id)
+    }
+
+    pub fn get_reminders(&self, thread_type: i32, thread_id: &str) -> Result<Vec<ReminderItem>, String> {
+        let sess = self.require_session()?;
+        board::get_reminders(&self.http, &sess, thread_type, thread_id)
+    }
+
+    pub fn create_reminder(&self, thread_type: i32, thread_id: &str, title: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        board::create_reminder(&self.http, &sess, thread_type, thread_id, title)
+    }
+
+    pub fn remove_reminder(&self, thread_type: i32, thread_id: &str, reminder_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        board::remove_reminder(&self.http, &sess, thread_type, thread_id, reminder_id)
+    }
+
+    // --- Friends ---
+
+    pub fn send_friend_request(&self, user_id: &str, message: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        friends::send_friend_request(&self.http, &sess, user_id, message)
+    }
+
+    pub fn get_sent_friend_requests(&self) -> Result<Vec<SentFriendRequest>, String> {
+        let sess = self.require_session()?;
+        friends::get_sent_friend_requests(&self.http, &sess)
+    }
+
+    pub fn accept_friend_request(&self, user_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        friends::accept_friend_request(&self.http, &sess, user_id)
+    }
+
+    pub fn reject_friend_request(&self, user_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        friends::reject_friend_request(&self.http, &sess, user_id)
+    }
+
+    pub fn remove_friend(&self, user_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        friends::remove_friend(&self.http, &sess, user_id)
+    }
+
+    pub fn set_block_user(&self, user_id: &str, blocked: bool) -> Result<(), String> {
+        let sess = self.require_session()?;
+        friends::set_block_user(&self.http, &sess, user_id, blocked)
+    }
+
+    pub fn change_friend_alias(&self, user_id: &str, alias: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        friends::change_friend_alias(&self.http, &sess, user_id, alias)?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let _ = db.rename_conversation(&sess.uid, 0, user_id, alias.trim());
+        Ok(())
+    }
+
+    pub fn get_online_friends(&self) -> Result<Vec<OnlineFriend>, String> {
+        let sess = self.require_session()?;
+        friends::get_online_friends(&self.http, &sess)
+    }
+
+    pub fn get_friend_recommendations(&self) -> Result<(Vec<FriendRecommItem>, Vec<FriendRecommItem>), String> {
+        let sess = self.require_session()?;
+        friends::get_friend_recommendations(&self.http, &sess)
+    }
+
+    // --- Account / Privacy / Labels / Quick Messages / Cloud ---
+
+    pub fn get_own_profile(&self) -> Result<OwnProfile, String> {
+        let sess = self.require_session()?;
+        account::fetch_own_profile(&self.http, &sess)
+    }
+
+    pub fn update_account_bio(&self, bio: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        account::update_profile_bio(&self.http, &sess, bio)
+    }
+
+    pub fn get_own_qr_url(&self) -> Result<String, String> {
+        let sess = self.require_session()?;
+        account::fetch_own_qr_url(&self.http, &sess)
+    }
+
+    pub fn get_account_settings(&self) -> Result<PrivacySettings, String> {
+        let sess = self.require_session()?;
+        account::fetch_account_settings(&self.http, &sess)
+    }
+
+    pub fn update_account_setting(&self, key: &str, value: i32) -> Result<(), String> {
+        let sess = self.require_session()?;
+        account::update_account_setting(&self.http, &sess, key, value)
+    }
+
+    pub fn get_labels(&self) -> Result<Vec<LabelItem>, String> {
+        let sess = self.require_session()?;
+        account::fetch_labels(&self.http, &sess)
+    }
+
+    pub fn get_quick_messages(&self) -> Result<Vec<QuickMessageItem>, String> {
+        let sess = self.require_session()?;
+        account::fetch_quick_messages(&self.http, &sess)
+    }
+
+    pub fn add_quick_message(&self, keyword: &str, title: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        account::add_quick_message(&self.http, &sess, keyword, title)
+    }
+
+    pub fn remove_quick_message(&self, id: i64) -> Result<(), String> {
+        let sess = self.require_session()?;
+        account::remove_quick_message(&self.http, &sess, id)
+    }
+
+    pub fn sync_cloud_messages(&self) -> Result<(String, usize), String> {
+        let sess = self.require_session()?;
+        let (tid, msgs) = account::fetch_cloud_messages(&self.http, &sess)?;
+        let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let _ = db.upsert_conversations(
+            &sess.uid,
+            &[ConversationSeed {
+                thread_type: 0,
+                thread_id: tid.clone(),
+                name: "Cloud của tôi".to_string(),
+                avatar_url: String::new(),
+            }],
+        );
+        let mut count = 0usize;
+        for m in &msgs {
+            if db.save_message(&sess.uid, m).unwrap_or(false) {
+                count += 1;
+            }
+        }
+        Ok((tid, count))
+    }
+
+    /// Gracefully stops background threads and checkpoints SQLite WAL on exit.
+    pub fn shutdown(&self) {
+        self.qr_cancel.store(true, Ordering::Relaxed);
+        self.stop_ws();
+        if let Ok(db) = self.store.lock() {
+            db.checkpoint_truncate();
+        }
+    }
+}

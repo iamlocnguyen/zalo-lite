@@ -1,0 +1,303 @@
+//! Group Board, Notes, Polls, and Reminders Zalo APIs.
+use serde_json::{json, Value};
+
+use crate::models::{BoardItem, PollOptionItem, ReminderItem};
+use crate::zalo::api::call_zalo_api;
+use crate::zalo::auth::{value_to_string, ZaloSession};
+
+/// Lists pinned notes & polls on a group board (`getListBoard`).
+pub fn get_group_board(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_id: &str,
+) -> Result<Vec<BoardItem>, String> {
+    let url = format!("{}/api/board/list", session.service_url("group_board")?);
+    let payload = json!({
+        "group_id": group_id.trim(),
+        "board_type": 0,
+        "page": 1,
+        "count": 20,
+        "last_id": 0,
+        "last_type": 0,
+        "imei": session.imei,
+    });
+    let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    let mut out = Vec::new();
+    if let Some(arr) = data.get("items").and_then(|v| v.as_array()) {
+        for item in arr {
+            let board_type = item.get("boardType").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let d = item.get("data").unwrap_or(&Value::Null);
+            let id = value_to_string(d.get("poll_id").or_else(|| d.get("id"))).unwrap_or_default();
+            let created_at = d
+                .get("created_time")
+                .or_else(|| d.get("createTime"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if board_type == 3 {
+                // Poll
+                let question = d.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let closed = d.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mut options = Vec::new();
+                if let Some(opts) = d.get("options").and_then(|v| v.as_array()) {
+                    for o in opts {
+                        options.push(PollOptionItem {
+                            option_id: o.get("option_id").and_then(|v| v.as_i64()).unwrap_or(0),
+                            content: o.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            votes: o.get("votes").and_then(|v| v.as_i64()).unwrap_or(0),
+                            voted: o.get("voted").and_then(|v| v.as_bool()).unwrap_or(false),
+                        });
+                    }
+                }
+                out.push(BoardItem {
+                    board_type,
+                    id,
+                    title: question,
+                    created_at,
+                    closed,
+                    options,
+                });
+            } else {
+                // Note / Topic
+                let params_val = match d.get("params") {
+                    Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                    Some(v) => v.clone(),
+                    None => Value::Null,
+                };
+                let title = params_val
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                out.push(BoardItem {
+                    board_type,
+                    id,
+                    title,
+                    created_at,
+                    closed: false,
+                    options: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Creates a group note (`createNote`).
+pub fn create_group_note(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_id: &str,
+    title: &str,
+    pin_act: bool,
+) -> Result<(), String> {
+    if group_id.trim().is_empty() || title.trim().is_empty() {
+        return Err("Thiếu mã nhóm hoặc nội dung ghi chú".to_string());
+    }
+    let url = format!("{}/api/board/topic/createv2", session.service_url("group_board")?);
+    let payload = json!({
+        "grid": group_id.trim(),
+        "type": 0,
+        "color": -16777216,
+        "emoji": "",
+        "startTime": -1,
+        "duration": -1,
+        "params": json!({ "title": title.trim() }).to_string(),
+        "repeat": 0,
+        "src": 1,
+        "imei": session.imei,
+        "pinAct": i32::from(pin_act),
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Creates a group poll (`createPoll`).
+pub fn create_poll(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_id: &str,
+    question: &str,
+    options: &[String],
+) -> Result<(), String> {
+    let clean_opts: Vec<&str> = options.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if question.trim().is_empty() || clean_opts.len() < 2 {
+        return Err("Bình chọn cần câu hỏi và ít nhất 2 lựa chọn".to_string());
+    }
+    let url = format!("{}/api/poll/create", session.service_url("group")?);
+    let payload = json!({
+        "group_id": group_id.trim(),
+        "question": question.trim(),
+        "options": clean_opts,
+        "expired_time": 0,
+        "pinAct": false,
+        "allow_multi_choices": true,
+        "allow_add_new_option": true,
+        "is_hide_vote_preview": false,
+        "is_anonymous": false,
+        "poll_type": 0,
+        "src": 1,
+        "imei": session.imei,
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Votes on a poll (`votePoll`).
+pub fn vote_poll(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    poll_id: i64,
+    option_ids: &[i64],
+) -> Result<(), String> {
+    if poll_id <= 0 || option_ids.is_empty() {
+        return Err("pollId không hợp lệ hoặc chưa chọn phương án".to_string());
+    }
+    let url = format!("{}/api/poll/vote", session.service_url("group")?);
+    let payload = json!({
+        "poll_id": poll_id,
+        "option_ids": option_ids,
+        "imei": session.imei,
+    });
+    let _ = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Locks a poll to prevent further votes (`lockPoll`).
+pub fn lock_poll(agent: &ureq::Agent, session: &ZaloSession, poll_id: i64) -> Result<(), String> {
+    if poll_id <= 0 {
+        return Err("pollId không hợp lệ".to_string());
+    }
+    let url = format!("{}/api/poll/end", session.service_url("group")?);
+    let payload = json!({ "poll_id": poll_id, "imei": session.imei });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Lists reminders for a user or group thread (`getListReminder`).
+pub fn get_reminders(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+) -> Result<Vec<ReminderItem>, String> {
+    let base = session.service_url("group_board")?;
+    let is_group = thread_type == 1;
+    let url = if is_group {
+        format!("{base}/api/board/listReminder")
+    } else {
+        format!("{base}/api/board/oneone/list")
+    };
+    let payload = if is_group {
+        json!({ "objectData": json!({ "group_id": thread_id, "board_type": 1, "page": 1, "count": 20, "last_id": 0, "last_type": 0 }).to_string() })
+    } else {
+        json!({ "objectData": json!({ "uid": thread_id, "board_type": 1, "page": 1, "count": 20, "last_id": 0, "last_type": 0 }).to_string() })
+    };
+    let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    let parsed = match &data {
+        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+        v => v.clone(),
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = parsed.as_array() {
+        for r in arr {
+            let id = value_to_string(r.get("id").or_else(|| r.get("reminderId"))).unwrap_or_default();
+            let title = r
+                .pointer("/params/title")
+                .or_else(|| r.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let start_time = r.get("startTime").and_then(|v| v.as_i64()).unwrap_or(0);
+            if !id.is_empty() {
+                out.push(ReminderItem { id, title, start_time });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Creates a reminder in a user or group thread (`createReminder`).
+pub fn create_reminder(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    title: &str,
+) -> Result<(), String> {
+    if title.trim().is_empty() {
+        return Err("Nội dung nhắc hẹn không được để trống".to_string());
+    }
+    let base = session.service_url("group_board")?;
+    let is_group = thread_type == 1;
+    let start_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    let (url, payload) = if is_group {
+        (
+            format!("{base}/api/board/topic/createv2"),
+            json!({
+                "grid": thread_id,
+                "type": 1,
+                "color": -16777216,
+                "emoji": "⏰",
+                "startTime": start_ms,
+                "duration": -1,
+                "params": json!({ "title": title.trim(), "setTitle": true }).to_string(),
+                "repeat": 0,
+                "src": 1,
+                "imei": session.imei,
+                "pinAct": 0,
+            }),
+        )
+    } else {
+        (
+            format!("{base}/api/board/oneone/create"),
+            json!({
+                "objectData": json!({
+                    "toUid": thread_id,
+                    "type": 0,
+                    "color": -16777216,
+                    "callInfo": {},
+                    "clientId": chrono::Utc::now().timestamp_millis().to_string(),
+                    "reminderId": "",
+                    "emoji": "⏰",
+                    "startTime": start_ms,
+                    "duration": -1,
+                    "params": { "title": title.trim() },
+                    "needPin": false,
+                    "repeat": 0,
+                    "creatorUid": session.uid,
+                    "src": 1,
+                }).to_string()
+            }),
+        )
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Removes a reminder (`removeReminder`).
+pub fn remove_reminder(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    reminder_id: &str,
+) -> Result<(), String> {
+    if reminder_id.trim().is_empty() {
+        return Err("Thiếu mã nhắc hẹn".to_string());
+    }
+    let base = session.service_url("group_board")?;
+    let is_group = thread_type == 1;
+    let (url, payload) = if is_group {
+        (
+            format!("{base}/api/board/topic/remove"),
+            json!({ "grid": thread_id, "topicId": reminder_id.trim(), "imei": session.imei }),
+        )
+    } else {
+        (
+            format!("{base}/api/board/oneone/remove"),
+            json!({ "reminderId": reminder_id.trim() }),
+        )
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}

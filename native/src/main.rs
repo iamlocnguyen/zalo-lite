@@ -12,6 +12,7 @@ mod ui;
 mod win_clip;
 mod win_mem;
 mod win_tray;
+mod zalo;
 mod zalo_icon;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -87,19 +88,25 @@ const REACTIONS: &[(&str, &str)] = &[
     (":-h", "Giận"),
 ];
 
-/// Entry point: enforces single-instance execution, spawns hidden Node.js backend,
-/// configures Vietnamese fonts + SaaS theme, and runs `eframe`.
+/// Entry point: enforces single-instance execution, initializes the 100% pure Rust
+/// in-process `ZaloEngine` (0 Node.js), configures Vietnamese fonts + Dark Mode, and runs `eframe`.
 fn main() -> eframe::Result<()> {
-    // Enforce single-instance before spawning Node.js so a 2nd launch immediately
-    // wakes the running/tray instance without starting a duplicate backend.
+    // Optional headless verification mode (`--self-check`) for Step 5 live checks (DPAPI, crypto, SQLite).
+    if std::env::args().any(|a| a == "--self-check") {
+        run_self_check();
+        return Ok(());
+    }
+
+    // Enforce single-instance before initializing engine so a 2nd launch immediately
+    // wakes the running/tray instance without starting a duplicate connection.
     let _single_instance_guard = match win_tray::acquire_or_activate_existing() {
         win_tray::SingleInstanceResult::Primary(guard) => guard,
         win_tray::SingleInstanceResult::ActivatedExisting => return Ok(()),
     };
 
-    let project_root = resolve_project_root().expect("Không tìm thấy src/server.js");
+    let project_root = resolve_project_root().expect("Không xác định được thư mục ứng dụng");
     let backend_proc =
-        BackendProcess::spawn(&project_root).expect("Không khởi chạy được backend Node");
+        BackendProcess::spawn(&project_root).expect("Không khởi tạo được ZaloEngine (Rust)");
     let api = backend_proc.client();
 
     let icon_rgba = zalo_icon::generate_zalo_rgba(64);
@@ -3743,4 +3750,96 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         collected
     }
+}
+
+/// Headless diagnostic check invoked via `--self-check` to verify crypto vectors,
+/// Win32 DPAPI compatibility with existing `session.enc`, SSRF allowlist, and SQLite WAL copy.
+fn run_self_check() {
+    use std::collections::BTreeMap;
+    let enc = zalo::crypto::ParamsEncryptor::with_zcid_ext(
+        30,
+        "11111111-2222-4333-8444-555555555555-abcd",
+        1700000000000,
+        "abcdef1234".to_string(),
+    )
+    .expect("ParamsEncryptor failed");
+    let enc_b64 = enc
+        .encrypt_base64(r#"{"hello":"zalo"}"#)
+        .expect("encrypt_base64 failed");
+    let dec_val = zalo::crypto::decrypt_login_resp(&enc.encrypt_key, &enc_b64)
+        .expect("decrypt_login_resp failed");
+
+    let mut sp = BTreeMap::new();
+    sp.insert("b".to_string(), "2".to_string());
+    sp.insert("a".to_string(), "1".to_string());
+    let sign = zalo::crypto::get_sign_key("getlogininfo", &sp);
+
+    // Win32 DPAPI round-trip + read-only check on existing session.enc
+    let dpapi_blob = zalo::dpapi::protect_string("zalo-dpapi-test").expect("protect_string failed");
+    let dpapi_plain = zalo::dpapi::unprotect_string(&dpapi_blob).expect("unprotect_string failed");
+    let existing_session_path = zalo::dpapi::data_dir().join("session.enc");
+    let existing_session_ok = match zalo::dpapi::load_encrypted_session(&existing_session_path) {
+        Ok(Some(s)) => format!("DECRYPTED_OK(imei_len={},ua_len={})", s.imei.len(), s.user_agent.len()),
+        Ok(None) => "NO_SESSION_FILE".to_string(),
+        Err(e) => format!("ERR({e})"),
+    };
+
+    // SSRF & filename sanitization negative checks
+    let ssrf_bad_local = zalo::api::is_allowed_zalo_cdn_url("http://127.0.0.1:8080/secret");
+    let ssrf_bad_evil = zalo::api::is_allowed_zalo_cdn_url("https://evil.com/zdn.vn/a.png");
+    let ssrf_good_cdn = zalo::api::is_allowed_zalo_cdn_url("https://f1-zpg-r.zdn.vn/a.jpg");
+    let sanitized = zalo::api::sanitize_file_name("../../Windows/system32/evil\0.png");
+
+    // Copy existing chat.db to %TEMP% and verify rusqlite WAL compatibility
+    let src_db = zalo::dpapi::data_dir().join("chat.db");
+    let tmp_db = std::env::temp_dir().join("zalo-lite-selfcheck-chat.db");
+    let _ = std::fs::remove_file(&tmp_db);
+    let sqlite_status = if src_db.exists() {
+        if std::fs::copy(&src_db, &tmp_db).is_ok() {
+            match zalo::store::ChatStore::open(&tmp_db) {
+                Ok(store) => {
+                    store.checkpoint_truncate();
+                    let _ = std::fs::remove_file(&tmp_db);
+                    "OPEN_AND_MIGRATE_OK".to_string()
+                }
+                Err(e) => format!("ERR({e})"),
+            }
+        } else {
+            "COPY_FAILED".to_string()
+        }
+    } else {
+        "NO_CHAT_DB".to_string()
+    };
+
+    // PendingFileDoneRegistry early-arrival & timeout RAII check
+    let reg = zalo::ws::PendingFileDoneRegistry::new();
+    reg.dispatch(zalo::ws::FileDoneEvent {
+        file_id: "early-1".to_string(),
+        file_url: "https://f1.zdn.vn/early.pdf".to_string(),
+    });
+    let reg_early_ok = reg
+        .wait_for("early-1", Duration::from_millis(200))
+        .map(|ev| ev.file_url == "https://f1.zdn.vn/early.pdf")
+        .unwrap_or(false);
+    let reg_timeout_ok = reg.wait_for("missing-1", Duration::from_millis(50)).is_err();
+
+    let report = serde_json::json!({
+        "zcid": enc.zcid,
+        "encryptKey": enc.encrypt_key,
+        "encB64": enc_b64,
+        "decOk": dec_val["hello"] == "zalo",
+        "signkey": sign,
+        "dpapiRoundtripOk": dpapi_plain == "zalo-dpapi-test",
+        "existingSession": existing_session_ok,
+        "ssrfBlockedLocal": !ssrf_bad_local,
+        "ssrfBlockedEvil": !ssrf_bad_evil,
+        "ssrfAllowedCdn": ssrf_good_cdn,
+        "sanitizedName": sanitized,
+        "sqliteCheck": sqlite_status,
+        "fileDoneEarlyOk": reg_early_ok,
+        "fileDoneTimeoutOk": reg_timeout_ok,
+    });
+    let out_path = std::env::temp_dir().join("zalo-lite-selfcheck.json");
+    let _ = std::fs::write(&out_path, report.to_string());
+    println!("{report}");
 }

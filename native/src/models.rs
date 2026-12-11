@@ -56,7 +56,7 @@ pub struct Conversation {
 }
 
 /// Quoted message snippet attached to a reply.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuoteInfo {
     #[serde(default)]

@@ -1,0 +1,262 @@
+//! Account, Privacy Settings, Labels, Quick Messages, and Cloud Sync Zalo APIs.
+use serde_json::{json, Value};
+
+use crate::models::{LabelItem, OwnProfile, PrivacySettings, QuickMessageItem};
+use crate::zalo::api::call_zalo_api;
+use crate::zalo::auth::{value_to_string, ZaloSession};
+use crate::zalo::store::IncomingMessage;
+use crate::zalo::ws::normalize_ws_message;
+
+/// Fetches the logged-in user's full profile (`fetchAccountInfo`).
+pub fn fetch_own_profile(agent: &ureq::Agent, session: &ZaloSession) -> Result<OwnProfile, String> {
+    let url = format!("{}/api/social/profile/me-v2", session.service_url("profile")?);
+    let data = call_zalo_api(agent, session, "GET", &url, &[], None)?;
+    let prof = data.get("profile").unwrap_or(&data);
+    Ok(OwnProfile {
+        user_id: value_to_string(prof.get("userId")).unwrap_or_else(|| session.uid.clone()),
+        name: prof
+            .get("displayName")
+            .or_else(|| prof.get("zaloName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Zalo User")
+            .to_string(),
+        bio: prof
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        phone: prof
+            .get("phoneNumber")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+/// Updates the account bio/status (`updateProfileBio`).
+pub fn update_profile_bio(agent: &ureq::Agent, session: &ZaloSession, bio: &str) -> Result<(), String> {
+    let url = format!("{}/api/social/profile/status", session.service_url("profile")?);
+    let payload = json!({
+        "status": bio.trim(),
+        "imei": session.imei,
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Fetches the user's personal QR code image URL (`getQR`).
+pub fn fetch_own_qr_url(agent: &ureq::Agent, session: &ZaloSession) -> Result<String, String> {
+    let url = format!("{}/api/friend/mget-qr", session.service_url("friend")?);
+    let payload = json!({ "fids": [session.uid] });
+    let data = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    let qr_url = data
+        .get(&session.uid)
+        .and_then(|v| v.as_str())
+        .or_else(|| data.as_object().and_then(|m| m.values().next()).and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if qr_url.is_empty() {
+        return Err("Zalo không trả về URL mã QR cá nhân".to_string());
+    }
+    Ok(qr_url)
+}
+
+/// Fetches Zalo account privacy settings (`getSettings`).
+pub fn fetch_account_settings(agent: &ureq::Agent, session: &ZaloSession) -> Result<PrivacySettings, String> {
+    let data = call_zalo_api(
+        agent,
+        session,
+        "GET",
+        "https://wpa.chat.zalo.me/api/setting/me",
+        &[],
+        Some(&json!({})),
+    )?;
+    let s = data.get("setting").unwrap_or(&data);
+    let get_i = |k: &str| s.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    Ok(PrivacySettings {
+        show_online_status: get_i("show_online_status"),
+        display_seen_status: get_i("display_seen_status"),
+        receive_message: get_i("receive_message"),
+        accept_call: get_i("accept_call"),
+        add_friend_via_phone: get_i("add_friend_via_phone"),
+        add_friend_via_qr: get_i("add_friend_via_qr"),
+        archived_chat: get_i("archived_chat"),
+        quick_message: get_i("quick_message"),
+    })
+}
+
+/// Updates a single Zalo privacy setting key with strict domain validation (`updateSettings`).
+pub fn update_account_setting(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    key: &str,
+    value: i32,
+) -> Result<(), String> {
+    let valid = match key {
+        "show_online_status"
+        | "display_seen_status"
+        | "add_friend_via_phone"
+        | "add_friend_via_qr"
+        | "add_friend_via_group"
+        | "archived_chat" => matches!(value, 0 | 1),
+        "receive_message" => matches!(value, 1 | 2),
+        "accept_call" => matches!(value, 1 | 2 | 3),
+        _ => return Err(format!("Khóa cài đặt không hợp lệ: '{key}'")),
+    };
+    if !valid {
+        return Err(format!("Giá trị {value} ngoài miền hợp lệ cho '{key}'"));
+    }
+    let mut map = serde_json::Map::new();
+    map.insert(key.to_string(), json!(value));
+    let _ = call_zalo_api(
+        agent,
+        session,
+        "GET",
+        "https://wpa.chat.zalo.me/api/setting/update",
+        &[],
+        Some(&Value::Object(map)),
+    )?;
+    Ok(())
+}
+
+/// Lists conversation classification labels (`getLabels`).
+pub fn fetch_labels(agent: &ureq::Agent, session: &ZaloSession) -> Result<Vec<LabelItem>, String> {
+    let url = format!("{}/api/convlabel/get", session.service_url("label")?);
+    let data = call_zalo_api(
+        agent,
+        session,
+        "GET",
+        &url,
+        &[],
+        Some(&json!({ "imei": session.imei })),
+    )?;
+    let label_data = match data.get("labelData") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+        Some(v) => v.clone(),
+        None => data,
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = label_data.as_array() {
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let text = item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let color = item
+                .get("color")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let conversations: Vec<String> = item
+                .get("conversations")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| value_to_string(Some(x))).collect())
+                .unwrap_or_default();
+            out.push(LabelItem {
+                id,
+                text,
+                color,
+                conversations,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Lists saved quick-reply messages (`getQuickMessageList`).
+pub fn fetch_quick_messages(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+) -> Result<Vec<QuickMessageItem>, String> {
+    let url = format!("{}/api/quickmessage/list", session.service_url("quick_message")?);
+    let payload = json!({ "version": 0, "lang": 0, "imei": session.imei });
+    let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    let mut out = Vec::new();
+    if let Some(arr) = data.get("items").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let keyword = item
+                .get("keyword")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let title = item
+                .pointer("/message/title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if id > 0 && !keyword.is_empty() {
+                out.push(QuickMessageItem { id, keyword, title });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Adds a quick-reply message (`addQuickMessage`).
+pub fn add_quick_message(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    keyword: &str,
+    title: &str,
+) -> Result<(), String> {
+    if keyword.trim().is_empty() || title.trim().is_empty() {
+        return Err("Từ khóa và nội dung tin nhắn nhanh không được để trống".to_string());
+    }
+    let url = format!("{}/api/quickmessage/create", session.service_url("quick_message")?);
+    let payload = json!({
+        "keyword": keyword.trim(),
+        "message": { "title": title.trim(), "params": "" },
+        "type": 0,
+        "imei": session.imei,
+    });
+    let _ = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Deletes a quick-reply message by ID (`removeQuickMessage`).
+pub fn remove_quick_message(agent: &ureq::Agent, session: &ZaloSession, id: i64) -> Result<(), String> {
+    if id <= 0 {
+        return Err("ID tin nhắn nhanh không hợp lệ".to_string());
+    }
+    let url = format!("{}/api/quickmessage/delete", session.service_url("quick_message")?);
+    let payload = json!({ "itemIds": [id] });
+    let _ = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Fetches recent messages from "Cloud của tôi" (`getCloudMessage`).
+pub fn fetch_cloud_messages(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+) -> Result<(String, Vec<IncomingMessage>), String> {
+    let url = format!(
+        "{}/api/cm/getrecentv2",
+        session.service_url("group_cloud_message")?
+    );
+    let payload = json!({
+        "groupId": session.uid,
+        "globalMsgId": "0",
+        "count": 50,
+        "msgIds": [],
+        "imei": session.imei,
+        "src": 1,
+    });
+    let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    let mut msgs = Vec::new();
+    let arr_opt = data
+        .get("msgs")
+        .or_else(|| data.get("messages"))
+        .and_then(|v| v.as_array());
+    if let Some(arr) = arr_opt {
+        for raw in arr {
+            if let Some(mut inc) = normalize_ws_message(raw, false, &session.uid) {
+                inc.thread_id = session.uid.clone();
+                msgs.push(inc);
+            }
+        }
+    }
+    Ok((session.uid.clone(), msgs))
+}

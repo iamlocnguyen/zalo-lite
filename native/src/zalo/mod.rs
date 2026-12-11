@@ -1,0 +1,8 @@
+//! Pure Rust Zalo Web protocol, DPAPI session storage, SQLite WAL store, and in-process engine.
+pub mod api;
+pub mod auth;
+pub mod crypto;
+pub mod dpapi;
+pub mod engine;
+pub mod store;
+pub mod ws;
