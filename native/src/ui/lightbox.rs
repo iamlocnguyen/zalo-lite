@@ -3,7 +3,7 @@
 //! so GPU/RAM returns to baseline (<130 MB target).
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme;
-use eframe::egui;
+use egui;
 
 #[derive(Default)]
 pub struct LightboxState {

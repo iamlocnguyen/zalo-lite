@@ -2,7 +2,7 @@
 //! Releases the My QR `TextureHandle` immediately on close to keep RAM strictly under 200 MB.
 use crate::models::{OwnProfile, PrivacySettings, QuickMessageItem};
 use crate::ui::theme;
-use eframe::egui;
+use egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {

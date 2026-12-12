@@ -1,7 +1,7 @@
 //! Shared Zalo PC Dark Mode design system tokens and reusable UI primitives.
 //! All colors, spacing, and helpers are zero-allocation compile-time constants or
 //! immediate-mode Painter widgets so they add 0 bytes of persistent RAM or GPU textures.
-use eframe::egui;
+use egui;
 
 // Core Brand & Accent Colors
 pub const C_NAV_BLUE: egui::Color32 = egui::Color32::from_rgb(0, 104, 255);

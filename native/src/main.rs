@@ -1,13 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Zalo Lite Native GUI v0.2 (Rust `eframe` + `egui` + `glow`).
-//! Full A–Z personal Zalo messaging client engineered to stay strictly under 200 MB RAM:
+//! Zalo Lite Native GUI (Rust pure CPU software-rendered `egui` + `softbuffer` + `winit`).
+//! Full A–Z personal Zalo messaging client engineered for ultra-low RAM (0 OpenGL/GPU drivers):
 //! - Zero embedded default fonts (uses Windows `segoeui.ttf`)
-//! - Automatic Windows `SetProcessWorkingSetSize` trimming on minimize
-//! - Bounded LRU cache (max 20 downscaled thumbnails) for inline images & stickers
+//! - CPU software rendering (`egui_software_backend` + `softbuffer`)
+//! - Automatic Windows `SetProcessWorkingSetSize` trimming + surface/cache disposal on tray hide
+//! - Bounded LRU cache (max 10 downscaled thumbnails) for inline images & stickers
 //! - On-demand temporary `chat.zalo.me` call window (frees 100% WebRTC RAM on close)
 
 mod backend;
 mod models;
+mod sw_host;
 mod ui;
 mod win_clip;
 mod win_mem;
@@ -24,9 +26,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use chrono::{Local, TimeZone};
-use eframe::egui;
+use egui;
 
 use crate::backend::{resolve_project_root, spawn_ws_listener, ApiClient, BackendProcess};
+use crate::sw_host::SwApp;
 use crate::models::{
     BackendState, ChatMessage, Conversation, FoundUser, GroupMember, LabelItem, MentionSpan,
     QuickMessageItem, SearchResult, SharedNotifyState, StickerItem, UiEvent,
@@ -69,8 +72,9 @@ const REACTIONS: &[(&str, &str)] = &[
 ];
 
 /// Entry point: enforces single-instance execution, initializes the 100% pure Rust
-/// in-process `ZaloEngine` (0 Node.js), configures Vietnamese fonts + Dark Mode, and runs `eframe`.
-fn main() -> eframe::Result<()> {
+/// in-process `ZaloEngine` (0 Node.js), configures Vietnamese fonts + Dark Mode, and runs the
+/// CPU software-rendered `winit` + `softbuffer` host (0 OpenGL).
+fn main() -> Result<(), String> {
     // Optional headless verification mode (`--self-check`) for Step 5 live checks (DPAPI, crypto, SQLite).
     if std::env::args().any(|a| a == "--self-check") {
         run_self_check();
@@ -94,45 +98,38 @@ fn main() -> eframe::Result<()> {
     let api = backend_proc.client();
 
     let icon_rgba = zalo_icon::generate_zalo_rgba(64);
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Zalo Lite")
-            .with_icon(Arc::new(egui::IconData {
-                rgba: icon_rgba,
-                width: 64,
-                height: 64,
-            }))
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([840.0, 520.0]),
-        ..Default::default()
-    };
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Zalo Lite")
+        .with_icon(Arc::new(egui::IconData {
+            rgba: icon_rgba,
+            width: 64,
+            height: 64,
+        }))
+        .with_inner_size([1120.0, 720.0])
+        .with_min_inner_size([840.0, 520.0]);
 
-    eframe::run_native(
-        "Zalo Lite",
-        options,
-        Box::new(move |cc| {
-            configure_vietnamese_fonts(&cc.egui_ctx);
-            configure_saas_theme(&cc.egui_ctx);
+    sw_host::run_software_app(viewport, move |ctx| {
+        configure_vietnamese_fonts(ctx);
+        configure_saas_theme(ctx);
 
-            let (tx, rx) = mpsc::channel();
-            let notify_state = Arc::new(Mutex::new(SharedNotifyState::default()));
-            spawn_ws_listener(
-                api.clone(),
-                tx.clone(),
-                cc.egui_ctx.clone(),
-                Arc::clone(&notify_state),
-            );
+        let (tx, rx) = mpsc::channel();
+        let notify_state = Arc::new(Mutex::new(SharedNotifyState::default()));
+        spawn_ws_listener(
+            api.clone(),
+            tx.clone(),
+            ctx.clone(),
+            Arc::clone(&notify_state),
+        );
 
-            Ok(Box::new(ZaloLiteApp::new(
-                backend_proc,
-                api,
-                tx,
-                rx,
-                cc.egui_ctx.clone(),
-                notify_state,
-            )))
-        }),
-    )
+        ZaloLiteApp::new(
+            backend_proc,
+            api,
+            tx,
+            rx,
+            ctx.clone(),
+            notify_state,
+        )
+    })
 }
 
 /// Loads Windows Segoe UI (fallback Arial/Tahoma) without bundling unused egui default fonts.
@@ -209,7 +206,6 @@ struct ZaloLiteApp {
     hidden_to_tray: bool,
     force_quit: bool,
     window_focused: bool,
-    last_focus_resync: Option<Instant>,
 
     // Bounded LRU texture cache (cleared on conversation switch) + single sequential image worker
     image_cache: HashMap<String, egui::TextureHandle>,
@@ -374,7 +370,6 @@ impl ZaloLiteApp {
             hidden_to_tray: false,
             force_quit: false,
             window_focused: true,
-            last_focus_resync: None,
             image_cache: HashMap::new(),
             image_lru: VecDeque::new(),
             image_loading: HashSet::new(),
@@ -560,25 +555,6 @@ impl ZaloLiteApp {
             Err(e) => {
                 let _ = tx.send(UiEvent::Toast(format!("Không tải được hội thoại: {e}")));
             }
-        });
-    }
-
-    /// Triggers an immediate background WS message backfill (`cmd 510`/`511`) with a 15s debounce
-    /// when the user activates, restores, or focuses the app window.
-    fn request_focus_resync(&mut self, ctx: &egui::Context) {
-        if self.state.account.is_none() {
-            return;
-        }
-        let due = self
-            .last_focus_resync
-            .map(|t| t.elapsed() >= Duration::from_secs(15))
-            .unwrap_or(true);
-        if !due {
-            return;
-        }
-        self.last_focus_resync = Some(Instant::now());
-        self.spawn_task(ctx, |api, _| {
-            let _ = api.trigger_resync();
         });
     }
 
@@ -2599,7 +2575,7 @@ impl ZaloLiteApp {
                                     cw = 152.0;
                                 } else {
                                     if !m.text.is_empty() && m.kind != "sticker" {
-                                        let g = ui.fonts(|f| {
+                                        let g = ui.fonts_mut(|f| {
                                             f.layout(
                                                 m.text.clone(),
                                                 egui::FontId::proportional(13.8),
@@ -3072,7 +3048,7 @@ impl ZaloLiteApp {
                                         .response;
 
                                         if menu_open {
-                                            let screen = ctx.screen_rect();
+                                            let screen = ctx.content_rect();
                                             let menu_pos = egui::pos2(
                                                 (pill_resp.rect.right() - 144.0)
                                                     .clamp(8.0, screen.right() - 152.0),
@@ -4470,8 +4446,60 @@ impl ZaloLiteApp {
     }
 }
 
-impl eframe::App for ZaloLiteApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl SwApp for ZaloLiteApp {
+    fn is_hidden_to_tray(&self) -> bool {
+        self.hidden_to_tray
+    }
+
+    /// Evicts transient UI textures, message slices, drawer/modal buffers, and SQLite cache
+    /// when hidden to the System Tray so background RAM stays minimal.
+    fn release_hidden_resources(&mut self) {
+        self.thread_gen.fetch_add(1, Ordering::Relaxed);
+        self.image_cache.clear();
+        self.image_cache.shrink_to_fit();
+        self.image_lru.clear();
+        self.image_lru.shrink_to_fit();
+        self.image_loading.clear();
+        self.image_loading.shrink_to_fit();
+        self.messages.clear();
+        self.messages.shrink_to_fit();
+        self.group_members.clear();
+        self.group_members.shrink_to_fit();
+        self.msg_search_results.clear();
+        self.msg_search_results.shrink_to_fit();
+        self.stickers.clear();
+        self.stickers.shrink_to_fit();
+        self.forward_selected.clear();
+        self.forward_selected.shrink_to_fit();
+        self.qr_texture = None;
+        self.qr_cached_src.clear();
+        self.lightbox.close();
+        self.drawer.reset_for_thread("");
+        self._backend_proc.shrink_memory();
+        self.last_ram_trim = Instant::now();
+        win_mem::trim_current_process();
+    }
+
+    /// Reloads conversations and the active chat from SQLite if caches were evicted while hidden.
+    fn on_restored_from_tray(&mut self, ctx: &egui::Context) {
+        self.reload_conversations(ctx);
+        if self.messages.is_empty() {
+            if let Some((tt, tid, _)) = self.active_thread.clone() {
+                self.spawn_task(ctx, move |api, tx| {
+                    if let Ok(messages) = api.get_messages(tt, &tid, None, MAX_UI_MESSAGES as i32) {
+                        let _ = tx.send(UiEvent::Messages {
+                            thread_type: tt,
+                            thread_id: tid,
+                            messages,
+                            prepend: false,
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    fn update_frame(&mut self, ctx: &egui::Context) {
         self.drain_events(ctx);
 
         // Process System Tray menu/click commands
@@ -4496,17 +4524,15 @@ impl eframe::App for ZaloLiteApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
-                    win_tray::TrayCommand::QuitApp => {
+                    win_tray::TrayCommand::QuitApp | win_tray::TrayCommand::SystemShutdown => {
                         quit_from_tray = true;
                     }
                 }
             }
             if let Some((tt, tid, name)) = open_target {
-                self.request_focus_resync(ctx);
                 self.reload_conversations(ctx);
                 self.select_conversation(ctx, tt, tid, name);
             } else if restored {
-                self.request_focus_resync(ctx);
                 self.reload_conversations(ctx);
                 if let Some((tt, tid, _)) = self.active_thread.clone() {
                     self.spawn_task(ctx, move |api, tx| {
@@ -4546,16 +4572,17 @@ impl eframe::App for ZaloLiteApp {
             }
         }
 
+        // Skip expensive UI layout while hidden in System Tray (tray commands above still wake us).
+        if self.hidden_to_tray {
+            return;
+        }
+
         let new_focused = ctx.input(|i| i.viewport().focused == Some(true));
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        let regained_focus = (new_focused && !self.window_focused) || (!minimized && self.was_minimized);
         if new_focused != self.window_focused || minimized != self.was_minimized {
             self.window_focused = new_focused;
             self.was_minimized = minimized;
             self.sync_notify_state(ctx);
-        }
-        if regained_focus {
-            self.request_focus_resync(ctx);
         }
 
         // Trim Windows working set RAM automatically when minimized or periodically (every 30s)
@@ -4766,13 +4793,26 @@ fn run_self_check() {
                     let clear_ok = store.mark_resume_sync_pending("__selfcheck_acc__", 1_765_550_003_000).is_ok()
                         && store.clear_resume_sync("__selfcheck_acc__").is_ok()
                         && !store.claim_resume_sync("__selfcheck_acc__").unwrap_or(true);
+                    let empty_rt_rejected = store.begin_runtime_session("   ", 1_765_550_000_000).is_err();
+                    let rt_first_clean = !store.begin_runtime_session("__selfcheck_acc__", 1_765_550_004_000).unwrap_or(true);
+                    let rt_unclean_detected = store.begin_runtime_session("__selfcheck_acc__", 1_765_550_005_000).unwrap_or(false);
+                    let rt_other_clean = !store.begin_runtime_session("__selfcheck_other__", 1_765_550_005_000).unwrap_or(true);
+                    let rt_clean_ok = store.mark_runtime_clean("__selfcheck_acc__", 1_765_550_006_000).is_ok()
+                        && !store.begin_runtime_session("__selfcheck_acc__", 1_765_550_007_000).unwrap_or(true)
+                        && store.clear_runtime_state("__selfcheck_acc__").is_ok()
+                        && store.clear_runtime_state("__selfcheck_other__").is_ok();
                     let resume_marker_ok = empty_uid_rejected
                         && mark_a_ok
                         && mark_a_dup_ok
                         && wrong_acc_false
                         && claim_a_true
                         && reclaim_a_false
-                        && clear_ok;
+                        && clear_ok
+                        && empty_rt_rejected
+                        && rt_first_clean
+                        && rt_unclean_detected
+                        && rt_other_clean
+                        && rt_clean_ok;
                     store.checkpoint_truncate();
                     let _ = std::fs::remove_file(&tmp_db);
                     if first_ins == 1 && dup_ins == 0 && unread_zero && latest_ts_ok && resume_marker_ok {

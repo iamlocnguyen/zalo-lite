@@ -1,0 +1,422 @@
+//! Zero-OpenGL CPU software rendering host for `egui` (`winit` + `egui-winit` + `softbuffer` +
+//! `egui_software_backend`). Eliminates GPU/OpenGL driver DLL overhead (~70+ MB commit) while
+//! preserving full System Tray hide/restore, `ViewportCommand` routing, Vietnamese IME, and
+//! zero-CPU idle sleeping.
+use std::collections::VecDeque;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::{ViewportBuilder, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo};
+use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+use egui_winit::ActionRequested;
+use softbuffer::{Context as SoftContext, Surface as SoftSurface};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::window::{Window, WindowId};
+
+/// Application trait implemented by `ZaloLiteApp` to run inside [`run_software_app`].
+pub trait SwApp {
+    /// Runs one immediate-mode UI/event frame with `ctx`.
+    fn update_frame(&mut self, ctx: &egui::Context);
+
+    /// Returns `true` when the window is hidden to the System Tray (`Visible(false)`).
+    fn is_hidden_to_tray(&self) -> bool;
+
+    /// Releases transient UI caches and trims memory when entering the System Tray.
+    fn release_hidden_resources(&mut self);
+
+    /// Reloads visible state from SQLite when restored from the System Tray.
+    fn on_restored_from_tray(&mut self, ctx: &egui::Context);
+}
+
+#[derive(Debug)]
+enum HostEvent {
+    RequestRepaint {
+        when: Instant,
+        cumulative_pass_nr: u64,
+    },
+}
+
+/// Runs `app_factory` inside a zero-OpenGL CPU software-rendered `winit` event loop.
+///
+/// # Arguments
+/// * `viewport_builder` - Initial window title, size, minimum size, and RGBA icon.
+/// * `app_factory` - Closure constructing the [`SwApp`] once `egui::Context` is ready.
+///
+/// # Errors
+/// Returns a descriptive error string if the `winit` event loop fails to initialize or run.
+pub fn run_software_app<A, F>(
+    viewport_builder: ViewportBuilder,
+    app_factory: F,
+) -> Result<(), String>
+where
+    A: SwApp + 'static,
+    F: FnOnce(&egui::Context) -> A,
+{
+    let event_loop = EventLoop::<HostEvent>::with_user_event()
+        .build()
+        .map_err(|e| format!("Khởi tạo winit EventLoop thất bại: {e}"))?;
+    let proxy = event_loop.create_proxy();
+
+    let egui_ctx = egui::Context::default();
+    install_repaint_callback(&egui_ctx, proxy);
+
+    let app = app_factory(&egui_ctx);
+    let mut host = SoftwareHost {
+        egui_ctx,
+        viewport_builder,
+        app,
+        renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra),
+        window: None,
+        sb_ctx: None,
+        surface: None,
+        egui_state: None,
+        vp_info: ViewportInfo::default(),
+        first_frame: true,
+        pending_close_requested: false,
+        was_hidden: false,
+        next_repaint_at: None,
+        queued_egui_events: VecDeque::new(),
+        init_error: None,
+    };
+
+    event_loop
+        .run_app(&mut host)
+        .map_err(|e| format!("Lỗi vòng lặp cửa sổ winit: {e}"))?;
+
+    if let Some(err) = host.init_error {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn install_repaint_callback(egui_ctx: &egui::Context, proxy: EventLoopProxy<HostEvent>) {
+    egui_ctx.set_request_repaint_callback(move |info| {
+        if info.viewport_id != ViewportId::ROOT {
+            return;
+        }
+        let when = Instant::now() + info.delay;
+        let _ = proxy.send_event(HostEvent::RequestRepaint {
+            when,
+            cumulative_pass_nr: info.current_cumulative_pass_nr,
+        });
+    });
+}
+
+struct SoftwareHost<A: SwApp> {
+    egui_ctx: egui::Context,
+    viewport_builder: ViewportBuilder,
+    app: A,
+    renderer: EguiSoftwareRender,
+    window: Option<Arc<Window>>,
+    sb_ctx: Option<SoftContext<Arc<Window>>>,
+    surface: Option<SoftSurface<Arc<Window>, Arc<Window>>>,
+    egui_state: Option<egui_winit::State>,
+    vp_info: ViewportInfo,
+    first_frame: bool,
+    pending_close_requested: bool,
+    was_hidden: bool,
+    next_repaint_at: Option<Instant>,
+    queued_egui_events: VecDeque<egui::Event>,
+    init_error: Option<String>,
+}
+
+impl<A: SwApp> SoftwareHost<A> {
+    fn ensure_surface<'s>(
+        surface: &'s mut Option<SoftSurface<Arc<Window>, Arc<Window>>>,
+        window: &Option<Arc<Window>>,
+        sb_ctx: &Option<SoftContext<Arc<Window>>>,
+    ) -> Result<&'s mut SoftSurface<Arc<Window>, Arc<Window>>, String> {
+        if surface.is_none() {
+            let win = window
+                .as_ref()
+                .ok_or_else(|| "Window chưa được khởi tạo".to_string())?;
+            let ctx = sb_ctx
+                .as_ref()
+                .ok_or_else(|| "softbuffer::Context chưa được khởi tạo".to_string())?;
+            let created = SoftSurface::new(ctx, Arc::clone(win))
+                .map_err(|e| format!("Tạo softbuffer::Surface thất bại: {e}"))?;
+            *surface = Some(created);
+        }
+        Ok(surface.as_mut().expect("surface initialized"))
+    }
+
+    fn schedule_repaint(&mut self, delay: Duration) {
+        if let Some(win) = self.window.as_ref() {
+            if delay.is_zero() {
+                self.next_repaint_at = None;
+                win.request_redraw();
+            } else if delay < Duration::from_secs(3600) {
+                let target = Instant::now() + delay;
+                self.next_repaint_at = Some(match self.next_repaint_at {
+                    Some(prev) => prev.min(target),
+                    None => target,
+                });
+            }
+        }
+    }
+
+    fn render_egui_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(win) = self.window.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let Some(state) = self.egui_state.as_mut() else {
+            return;
+        };
+
+        let mut raw_input = state.take_egui_input(&win);
+        while let Some(ev) = self.queued_egui_events.pop_front() {
+            raw_input.events.push(ev);
+        }
+        egui_winit::update_viewport_info(&mut self.vp_info, &self.egui_ctx, &win, self.first_frame);
+        self.first_frame = false;
+        raw_input
+            .viewports
+            .insert(ViewportId::ROOT, self.vp_info.clone());
+
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            self.app.update_frame(ctx);
+        });
+
+        state.handle_platform_output(&win, full_output.platform_output);
+
+        // Inspect close/cancel commands before forwarding viewport commands to winit.
+        let mut should_close = self.pending_close_requested;
+        self.pending_close_requested = false;
+        let mut repaint_delay = Duration::MAX;
+
+        if let Some(vp_out) = full_output.viewport_output.get(&ViewportId::ROOT) {
+            repaint_delay = vp_out.repaint_delay;
+            for cmd in &vp_out.commands {
+                match cmd {
+                    ViewportCommand::Close => should_close = true,
+                    ViewportCommand::CancelClose => should_close = false,
+                    _ => {}
+                }
+            }
+            let mut actions: Vec<ActionRequested> = Vec::new();
+            egui_winit::process_viewport_commands(
+                &self.egui_ctx,
+                &mut self.vp_info,
+                vp_out.commands.iter().cloned(),
+                &win,
+                &mut actions,
+            );
+            for act in actions {
+                match act {
+                    ActionRequested::Cut => self.queued_egui_events.push_back(egui::Event::Cut),
+                    ActionRequested::Copy => self.queued_egui_events.push_back(egui::Event::Copy),
+                    ActionRequested::Paste => {
+                        if let Some(txt) = state.clipboard_text() {
+                            if !txt.is_empty() {
+                                self.queued_egui_events
+                                    .push_back(egui::Event::Paste(txt.replace("\r\n", "\n")));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.vp_info.events.clear();
+
+        if should_close {
+            win.set_visible(false);
+            self.surface = None;
+            event_loop.exit();
+            return;
+        }
+
+        let is_hidden = self.app.is_hidden_to_tray();
+        if is_hidden && !self.was_hidden {
+            // Free the Win32 DIB surface and UI caches immediately when hidden in tray.
+            self.surface = None;
+            self.next_repaint_at = None;
+            self.app.release_hidden_resources();
+            self.was_hidden = true;
+            return;
+        }
+        if !is_hidden && self.was_hidden {
+            self.was_hidden = false;
+            self.app.on_restored_from_tray(&self.egui_ctx);
+            win.request_redraw();
+        }
+        if is_hidden {
+            self.next_repaint_at = None;
+            return;
+        }
+
+        let minimized = win.is_minimized().unwrap_or(false);
+        let size = win.inner_size();
+        if !minimized && size.width > 0 && size.height > 0 {
+            let clipped = self
+                .egui_ctx
+                .tessellate(full_output.shapes, full_output.pixels_per_point);
+            if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+                if let Ok(surface) = Self::ensure_surface(&mut self.surface, &self.window, &self.sb_ctx) {
+                    if surface.resize(w, h).is_ok() {
+                        if let Ok(mut buf) = surface.buffer_mut() {
+                            // Why: softbuffer exposes `&mut [u32]` BGRA pixels; `[u8; 4]` has matching
+                            // size (4) and weaker alignment (1), so casting the slice in-place is safe
+                            // and avoids allocating an intermediate frame copy.
+                            assert_eq!(std::mem::size_of::<u32>(), std::mem::size_of::<[u8; 4]>());
+                            let pixels: &mut [[u8; 4]] = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    buf.as_mut_ptr().cast::<[u8; 4]>(),
+                                    buf.len(),
+                                )
+                            };
+                            let mut target =
+                                BufferMutRef::new(pixels, w.get() as usize, h.get() as usize);
+                            self.renderer.render(
+                                &mut target,
+                                &clipped,
+                                &full_output.textures_delta,
+                                full_output.pixels_per_point,
+                            );
+                            let _ = buf.present();
+                        }
+                    }
+                }
+            }
+        } else if !full_output.textures_delta.is_empty() {
+            // Flush any font/texture delta even when minimized so textures stay synchronized.
+            let mut dummy = [[0u8; 4]; 1];
+            let mut target = BufferMutRef::new(&mut dummy, 1, 1);
+            self.renderer.render(
+                &mut target,
+                &[],
+                &full_output.textures_delta,
+                full_output.pixels_per_point,
+            );
+        }
+
+        if repaint_delay < Duration::from_secs(3600) {
+            self.schedule_repaint(repaint_delay);
+        }
+    }
+}
+
+impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let win = match egui_winit::create_window(
+            &self.egui_ctx,
+            event_loop,
+            &self.viewport_builder,
+        ) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.init_error = Some(format!("Không tạo được cửa sổ ứng dụng: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let sb_ctx = match SoftContext::new(Arc::clone(&win)) {
+            Ok(c) => c,
+            Err(e) => {
+                self.init_error = Some(format!("Không tạo được softbuffer::Context: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let native_ppp = Some(win.scale_factor() as f32);
+        let state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            ViewportId::ROOT,
+            &win,
+            native_ppp,
+            win.theme(),
+            Some(8192),
+        );
+        win.request_redraw();
+
+        self.window = Some(win);
+        self.sb_ctx = Some(sb_ctx);
+        self.egui_state = Some(state);
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: HostEvent) {
+        match event {
+            HostEvent::RequestRepaint {
+                when,
+                cumulative_pass_nr,
+            } => {
+                let cur = self.egui_ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+                if cur == cumulative_pass_nr || cur == cumulative_pass_nr.saturating_add(1) {
+                    let now = Instant::now();
+                    if when <= now {
+                        self.next_repaint_at = None;
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    } else {
+                        self.next_repaint_at = Some(match self.next_repaint_at {
+                            Some(prev) => prev.min(when),
+                            None => when,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(win) = self.window.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if win.id() != window_id {
+            return;
+        }
+
+        match event {
+            WindowEvent::RedrawRequested => {
+                self.render_egui_frame(event_loop);
+            }
+            WindowEvent::CloseRequested => {
+                self.pending_close_requested = true;
+                self.vp_info.events.push(ViewportEvent::Close);
+                win.request_redraw();
+            }
+            other => {
+                if let Some(state) = self.egui_state.as_mut() {
+                    let resp = state.on_window_event(&win, &other);
+                    if resp.repaint {
+                        win.request_redraw();
+                    }
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if event_loop.exiting() {
+            return;
+        }
+        if let Some(when) = self.next_repaint_at {
+            let now = Instant::now();
+            if now >= when {
+                self.next_repaint_at = None;
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(when));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}

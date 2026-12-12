@@ -5,8 +5,11 @@ edition = "2021"
 description = "100% Pure Rust native desktop client for Zalo Lite (0 Node.js, Windows Schannel + DPAPI + SQLite WAL)"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow"] }
-egui = { version = "0.31", default-features = false }
+egui = { version = "0.33", default-features = false }
+egui-winit = { version = "0.33", default-features = false, features = ["clipboard", "links"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+softbuffer = "0.4"
+egui_software_backend = { version = "0.0.2", default-features = false }
 ureq = { version = "2", default-features = false, features = ["json", "native-tls", "gzip"] }
 native-tls = "0.2"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "native-tls"] }

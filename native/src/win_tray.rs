@@ -17,13 +17,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use eframe::egui;
+use egui;
 
 const WM_APP: u32 = 0x8000;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_NOTIFY_PAYLOAD: u32 = WM_APP + 2;
 const WM_ACTIVATE_EXISTING: u32 = WM_APP + 3;
 const WM_CLOSE: u32 = 0x0010;
+const WM_QUERYENDSESSION: u32 = 0x0011;
+const WM_ENDSESSION: u32 = 0x0016;
 const WM_DESTROY: u32 = 0x0002;
 const WM_COMMAND: u32 = 0x0111;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -271,6 +273,7 @@ pub enum TrayCommand {
     ShowWindow,
     OpenConversation(i32, String, String),
     QuitApp,
+    SystemShutdown,
 }
 
 struct SharedTrayBus {
@@ -285,7 +288,8 @@ static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 static TRAY_HICON: AtomicUsize = AtomicUsize::new(0);
 static FORCE_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Returns `true` if the user clicked "Thoát hẳn" in the System Tray menu.
+/// Returns `true` if the user clicked "Thoát hẳn" in the System Tray menu
+/// or Windows requested session shutdown (`WM_ENDSESSION`).
 pub fn is_force_quit_requested() -> bool {
     FORCE_QUIT_REQUESTED.load(Ordering::Acquire)
 }
@@ -491,6 +495,22 @@ unsafe extern "system" fn tray_wnd_proc(
             focus_current_process_main_window(hwnd);
             0
         }
+        WM_QUERYENDSESSION => {
+            // Respond immediately with TRUE (1) without blocking I/O so Windows can proceed.
+            1
+        }
+        WM_ENDSESSION => {
+            // Only act when wparam != 0 (session actually ending; wparam == 0 means shutdown cancelled).
+            if wparam != 0 {
+                FORCE_QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                let mut nid = make_base_nid(hwnd);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                dispatch_tray_cmd(TrayCommand::SystemShutdown);
+                close_current_process_main_window(hwnd);
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            0
+        }
         WM_CLOSE => {
             let mut nid = make_base_nid(hwnd);
             let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
@@ -525,7 +545,7 @@ unsafe fn show_context_menu(hwnd: *mut c_void) {
 fn dispatch_tray_cmd(cmd: TrayCommand) {
     if let Some(bus) = TRAY_BUS.get() {
         let should_show = matches!(cmd, TrayCommand::ShowWindow | TrayCommand::OpenConversation(..));
-        let is_quit = matches!(cmd, TrayCommand::QuitApp);
+        let is_quit = matches!(cmd, TrayCommand::QuitApp | TrayCommand::SystemShutdown);
         let _ = bus.cmd_tx.send(cmd);
         // Immediately wake the viewport even when hidden so eframe processes the command right away
         if should_show {

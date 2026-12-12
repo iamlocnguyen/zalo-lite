@@ -176,6 +176,12 @@ impl ChatStore {
                 account_id TEXT PRIMARY KEY,
                 requested_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS app_runtime_state (
+                account_id TEXT PRIMARY KEY,
+                is_running INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("Init chat.db schema failed: {e}"))?;
@@ -438,6 +444,92 @@ impl ChatStore {
                 params![uid],
             )
             .map_err(|e| format!("Clear pending_resume_sync failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Marks the start of an active process session for `account_id` inside an atomic transaction
+    /// and detects whether the previous run terminated uncleanly (e.g. Windows shutdown/restart
+    /// kill, power loss, crash, or Task Manager kill while `is_running == 1`).
+    ///
+    /// # Arguments
+    /// * `account_id` - Stable Zalo user ID of the signed-in account (non-empty).
+    /// * `now_ms` - Current Unix timestamp in milliseconds.
+    ///
+    /// # Returns
+    /// `Ok(true)` if the previous session for `account_id` had `is_running == 1` (unclean exit),
+    /// `Ok(false)` if this is a fresh account or the previous run exited cleanly (`is_running == 0`).
+    ///
+    /// # Errors
+    /// Returns an error if `account_id` is empty/whitespace or if the SQLite transaction fails.
+    pub fn begin_runtime_session(&mut self, account_id: &str, now_ms: i64) -> Result<bool, String> {
+        let uid = account_id.trim();
+        if uid.is_empty() {
+            return Err("account_id không được rỗng khi ghi app_runtime_state".to_string());
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin app_runtime_state tx failed: {e}"))?;
+        let prev_running: Option<i64> = tx
+            .query_row(
+                "SELECT is_running FROM app_runtime_state WHERE account_id = ?1",
+                params![uid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Read app_runtime_state failed: {e}"))?;
+        tx.execute(
+            "INSERT INTO app_runtime_state (account_id, is_running, updated_at_ms)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(account_id) DO UPDATE SET
+                is_running = 1,
+                updated_at_ms = excluded.updated_at_ms",
+            params![uid, now_ms],
+        )
+        .map_err(|e| format!("Upsert app_runtime_state failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Commit app_runtime_state tx failed: {e}"))?;
+        Ok(prev_running == Some(1))
+    }
+
+    /// Marks the current session for `account_id` as cleanly exited (`is_running = 0`)
+    /// during graceful "Thoát hẳn" or Windows `WM_ENDSESSION` shutdown.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite upsert fails.
+    pub fn mark_runtime_clean(&self, account_id: &str, now_ms: i64) -> Result<(), String> {
+        let uid = account_id.trim();
+        if uid.is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "INSERT INTO app_runtime_state (account_id, is_running, updated_at_ms)
+                 VALUES (?1, 0, ?2)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                    is_running = 0,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![uid, now_ms],
+            )
+            .map_err(|e| format!("Mark app_runtime_state clean failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Removes persisted runtime state for `account_id` (e.g. on explicit logout).
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite delete fails.
+    pub fn clear_runtime_state(&self, account_id: &str) -> Result<(), String> {
+        let uid = account_id.trim();
+        if uid.is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "DELETE FROM app_runtime_state WHERE account_id = ?1",
+                params![uid],
+            )
+            .map_err(|e| format!("Clear app_runtime_state failed: {e}"))?;
         Ok(())
     }
 
@@ -1090,6 +1182,11 @@ impl ChatStore {
             out.push(r.map_err(|e| format!("Read group_member row failed: {e}"))?);
         }
         Ok(out)
+    }
+
+    /// Releases freeable SQLite page cache memory while idle or hidden in System Tray.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
     /// Flushes the WAL log cleanly on application shutdown.

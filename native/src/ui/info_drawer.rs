@@ -9,7 +9,7 @@ use crate::models::{
 };
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme;
-use eframe::egui;
+use egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {

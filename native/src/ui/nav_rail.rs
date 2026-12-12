@@ -1,7 +1,7 @@
 //! Official Zalo PC / Zalo Web far-left Navigation Rail (64px, Zalo Blue `#0068FF`).
 //! Uses pure `Painter` vector icons (0 GPU textures, 0 extra RAM) for Chat, Contacts,
 //! My Cloud, Quick Messages, and Settings, plus user avatar with online status dot.
-use eframe::egui;
+use egui;
 
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme;

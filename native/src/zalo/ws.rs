@@ -22,8 +22,6 @@ use crate::zalo::crypto::decode_ws_event_data;
 use crate::zalo::dpapi::data_dir;
 use crate::zalo::store::{ChatStore, IncomingMessage};
 
-/// Interval for periodic background backfill of recent 1-on-1 (`cmd 510`) and group (`cmd 511`) messages.
-const RESYNC_INTERVAL: Duration = Duration::from_secs(90);
 /// Maximum pages fetched per `requestOldMessages` cycle to cover busy multi-hour backlogs safely.
 const MAX_OLD_MSG_PAGES: u32 = 40;
 /// Timeout after which an unanswered `cmd 510/511` batch unlocks `in_flight` so future resyncs are not blocked.
@@ -326,7 +324,8 @@ impl WsCommandHub {
 
 /// Spawns the direct Zalo WebSocket listener thread for an authenticated `ZaloSession`.
 /// Stops cleanly when `stop_flag` is set to `true` or when Zalo kicks the session (close 3000/3003).
-/// Automatically backfills recent messages on connect, every `RESYNC_INTERVAL`, and whenever `force_resync` is raised.
+/// Pulls recent messages (`cmd 510`/`511`) only when `startup_backfill` (cold start / fresh login)
+/// or `force_resync` (manual sync) is raised; never polls periodically or on WS reconnects.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_zalo_ws_listener(
     session: ZaloSession,
@@ -337,6 +336,7 @@ pub fn spawn_zalo_ws_listener(
     file_done_reg: PendingFileDoneRegistry,
     ws_hub: WsCommandHub,
     stop_flag: Arc<AtomicBool>,
+    startup_backfill: Arc<AtomicBool>,
     force_resync: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
@@ -480,19 +480,19 @@ pub fn spawn_zalo_ws_listener(
                             group_in_flight = false;
                         }
 
-                        let due_periodic = last_resync
-                            .map(|t| t.elapsed() >= RESYNC_INTERVAL)
-                            .unwrap_or(true);
-                        let due_manual = !user_in_flight
-                            && !group_in_flight
-                            && force_resync.swap(false, Ordering::AcqRel);
-                        if cipher_key.is_some()
-                            && !user_in_flight
-                            && !group_in_flight
-                            && (due_periodic || due_manual)
-                        {
+                        // Consume startup/manual backfill flags only after cipher_key is ready so an early
+                        // pre-handshake tick never drops the one-shot startup backfill request.
+                        let should_backfill =
+                            if cipher_key.is_some() && !user_in_flight && !group_in_flight {
+                                let due_startup = startup_backfill.swap(false, Ordering::AcqRel);
+                                let due_manual = force_resync.swap(false, Ordering::AcqRel);
+                                due_startup || due_manual
+                            } else {
+                                false
+                            };
+                        if should_backfill {
                             // Backfill missed 1-on-1 (cmd 510) and group (cmd 511) messages
-                            // on connect, every RESYNC_INTERVAL, or when triggered by UI/focus.
+                            // once on cold startup / fresh login or when triggered manually.
                             user_pages = 1;
                             group_pages = 1;
                             user_in_flight = true;

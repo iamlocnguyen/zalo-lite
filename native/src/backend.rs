@@ -51,6 +51,11 @@ impl BackendProcess {
         self.engine.mark_explicit_quit();
     }
 
+    /// Releases idle SQLite page-cache memory when hiding the UI to System Tray.
+    pub fn shrink_memory(&self) {
+        self.engine.shrink_memory();
+    }
+
     /// Gracefully stops WebSocket listeners and checkpoints SQLite WAL before process exit.
     pub fn shutdown(&self) {
         self.engine.shutdown();
@@ -59,6 +64,9 @@ impl BackendProcess {
 
 impl Drop for BackendProcess {
     fn drop(&mut self) {
+        if crate::win_tray::is_force_quit_requested() {
+            self.engine.mark_explicit_quit();
+        }
         self.engine.shutdown();
     }
 }
@@ -95,6 +103,7 @@ impl ApiClient {
     }
 
     /// Requests an immediate WebSocket backfill (`cmd 510`/`511`) of recent messages.
+    #[allow(dead_code)]
     pub fn trigger_resync(&self) -> Result<(), String> {
         self.engine.trigger_resync()
     }

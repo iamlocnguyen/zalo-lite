@@ -6,7 +6,7 @@ use crate::models::{
 };
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme;
-use eframe::egui;
+use egui;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

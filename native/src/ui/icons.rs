@@ -1,6 +1,6 @@
 //! Zero-RAM vector icon primitives painted directly via `egui::Painter`.
 //! Avoids icon fonts, SVG crates, and GPU textures while keeping crisp DPI-scaled shapes.
-use eframe::egui;
+use egui;
 
 use crate::ui::theme;
 

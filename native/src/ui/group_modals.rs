@@ -1,7 +1,7 @@
 //! Modal for creating a new Zalo group by naming it and selecting >= 2 friends.
 use crate::models::Conversation;
 use crate::ui::theme;
-use eframe::egui;
+use egui;
 use std::collections::HashSet;
 
 #[derive(Default)]

@@ -42,7 +42,9 @@ pub struct ZaloEngine {
     state: Arc<RwLock<BackendState>>,
     qr_cancel: Arc<AtomicBool>,
     ws_stop: Arc<Mutex<Arc<AtomicBool>>>,
+    ws_startup_backfill: Arc<AtomicBool>,
     ws_force_resync: Arc<AtomicBool>,
+    runtime_started_uid: Mutex<Option<String>>,
     sync_in_flight: Arc<AtomicBool>,
     sync_cancel: Arc<AtomicBool>,
     ui_bridge: Arc<Mutex<Option<(Sender<UiEvent>, egui::Context, Arc<Mutex<SharedNotifyState>>)>>>,
@@ -74,7 +76,9 @@ impl ZaloEngine {
             })),
             qr_cancel: Arc::new(AtomicBool::new(false)),
             ws_stop: Arc::new(Mutex::new(Arc::new(AtomicBool::new(true)))),
+            ws_startup_backfill: Arc::new(AtomicBool::new(false)),
             ws_force_resync: Arc::new(AtomicBool::new(false)),
+            runtime_started_uid: Mutex::new(None),
             sync_in_flight: Arc::new(AtomicBool::new(false)),
             sync_cancel: Arc::new(AtomicBool::new(false)),
             ui_bridge: Arc::new(Mutex::new(None)),
@@ -152,6 +156,7 @@ impl ZaloEngine {
                 self.file_done_reg.clone(),
                 self.ws_hub.clone(),
                 stop_flag,
+                Arc::clone(&self.ws_startup_backfill),
                 Arc::clone(&self.ws_force_resync),
             );
         }
@@ -177,14 +182,35 @@ impl ZaloEngine {
                             avatar: String::new(),
                         });
                     }
-                    // Only run cmd 590 delta catch-up if the previous run ended via "Thoát hẳn".
-                    // Normal X-to-tray hide/restore, Alt-Tab focus, or reconnect() will never trigger it.
-                    let should_delta_sync = self
-                        .store
+                    // Only run startup backfill & cmd 590 delta catch-up once on cold process start
+                    // for this account (never on in-process reconnect(), Alt-Tab, or tray restore).
+                    let is_cold_start = self
+                        .runtime_started_uid
                         .lock()
-                        .ok()
-                        .and_then(|db| db.claim_resume_sync(&uid).ok())
+                        .map(|mut g| {
+                            let first = g.as_deref() != Some(uid.as_str());
+                            if first {
+                                *g = Some(uid.clone());
+                            }
+                            first
+                        })
                         .unwrap_or(false);
+                    let should_delta_sync = if is_cold_start {
+                        self.ws_startup_backfill.store(true, Ordering::Release);
+                        self.store
+                            .lock()
+                            .ok()
+                            .map(|mut db| {
+                                let now_ms = chrono::Utc::now().timestamp_millis();
+                                let was_unclean =
+                                    db.begin_runtime_session(&uid, now_ms).unwrap_or(false);
+                                let had_pending = db.claim_resume_sync(&uid).unwrap_or(false);
+                                was_unclean || had_pending
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
                     self.start_ws(sess);
                     self.emit_state("online", "Đã kết nối Zalo (100% Rust)", None);
                     let eng = Arc::clone(self);
@@ -244,9 +270,17 @@ impl ZaloEngine {
                     if let Ok(mut a) = eng.account.write() {
                         *a = Some(account_info);
                     }
-                    if let Ok(db) = eng.store.lock() {
-                        let _ = db.clear_resume_sync(&uid);
+                    if let Ok(mut g) = eng.runtime_started_uid.lock() {
+                        *g = Some(uid.clone());
                     }
+                    if let Ok(mut db) = eng.store.lock() {
+                        let _ = db.clear_resume_sync(&uid);
+                        let _ = db.begin_runtime_session(
+                            &uid,
+                            chrono::Utc::now().timestamp_millis(),
+                        );
+                    }
+                    eng.ws_startup_backfill.store(true, Ordering::Release);
                     eng.start_ws(sess);
                     eng.emit_state("online", "Đăng nhập thành công (100% Rust)", None);
                     let _ = eng.sync_contacts();
@@ -271,10 +305,11 @@ impl ZaloEngine {
         Ok(())
     }
 
-    /// Signs out of the current session, clears any pending full-exit sync marker for that
-    /// account so another account cannot inherit it, and deletes `session.enc`.
+    /// Signs out of the current session, clears any pending resume/runtime markers for that
+    /// account so another account cannot inherit them, and deletes `session.enc`.
     pub fn logout(&self) -> Result<(), String> {
         self.qr_cancel.store(true, Ordering::Relaxed);
+        self.ws_startup_backfill.store(false, Ordering::Release);
         self.stop_ws();
         let uid_opt = self
             .account
@@ -290,7 +325,11 @@ impl ZaloEngine {
         if let Some(uid) = uid_opt {
             if let Ok(db) = self.store.lock() {
                 let _ = db.clear_resume_sync(&uid);
+                let _ = db.clear_runtime_state(&uid);
             }
+        }
+        if let Ok(mut g) = self.runtime_started_uid.lock() {
+            *g = None;
         }
         if let Ok(mut g) = self.session.write() {
             *g = None;
@@ -304,7 +343,8 @@ impl ZaloEngine {
     }
 
     /// Persists a per-account marker in `chat.db` indicating the user explicitly clicked
-    /// "Thoát hẳn" so the next cold launch performs a delta catch-up sync (`cmd 590`).
+    /// "Thoát hẳn" or Windows initiated shutdown/restart (`WM_ENDSESSION`) so the next
+    /// cold launch performs a delta catch-up sync (`cmd 590`), and marks `app_runtime_state` clean.
     ///
     /// No-op when not signed in or if the DB lock is unavailable so shutdown never blocks.
     pub fn mark_explicit_quit(&self) {
@@ -322,7 +362,9 @@ impl ZaloEngine {
         if let Some(uid) = uid_opt {
             if !uid.trim().is_empty() {
                 if let Ok(db) = self.store.lock() {
-                    let _ = db.mark_resume_sync_pending(&uid, chrono::Utc::now().timestamp_millis());
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let _ = db.mark_resume_sync_pending(&uid, now_ms);
+                    let _ = db.mark_runtime_clean(&uid, now_ms);
                 }
             }
         }
@@ -336,6 +378,7 @@ impl ZaloEngine {
     ///
     /// # Errors
     /// Returns an error if the engine is not currently signed in.
+    #[allow(dead_code)]
     pub fn trigger_resync(&self) -> Result<(), String> {
         let _ = self.require_session()?;
         self.ws_force_resync.store(true, Ordering::Release);
@@ -461,7 +504,9 @@ impl ZaloEngine {
             let _ = self.sync_contacts();
         }
         let _ = self.sync_cloud_messages();
-        self.ws_force_resync.store(true, Ordering::Release);
+        if !quiet {
+            self.ws_force_resync.store(true, Ordering::Release);
+        }
         self.emit_event(UiEvent::ContactsSynced);
         Ok(summary)
     }
@@ -1300,6 +1345,13 @@ impl ZaloEngine {
             }
         }
         Ok((tid, count))
+    }
+
+    /// Asks SQLite to release idle page-cache memory (e.g. when hidden to System Tray).
+    pub fn shrink_memory(&self) {
+        if let Ok(db) = self.store.lock() {
+            db.shrink_memory();
+        }
     }
 
     /// Gracefully stops background threads and checkpoints SQLite WAL on exit.

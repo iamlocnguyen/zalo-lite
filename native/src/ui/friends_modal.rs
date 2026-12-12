@@ -2,7 +2,7 @@
 //! incoming friend request by User ID, and check online friends on-demand.
 use crate::models::{Conversation, OnlineFriend, SentFriendRequest};
 use crate::ui::theme;
-use eframe::egui;
+use egui;
 
 #[derive(Default)]
 pub struct FriendsModalState {
