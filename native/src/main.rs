@@ -33,7 +33,7 @@ mod zalo_icon;
 compile_error!("Zalo Lite desktop currently supports Windows and macOS only.");
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -67,8 +67,32 @@ use crate::ui::theme::{
 };
 
 const MAX_UI_MESSAGES: usize = 40;
+const MAX_EXPANDED_MESSAGES: usize = 200;
 const MAX_IMAGE_CACHE: usize = 10;
+const MAX_VISIBLE_IMAGE_PIN: usize = 24;
 const MAX_THUMB_DIM: u32 = 220;
+
+#[derive(Debug, Clone)]
+enum PendingConfirmAction {
+    Logout,
+    QuitApp,
+    DeleteMessage(String),
+    UndoMessage(String),
+    RemoveGroupMember(String),
+    RemoveFriend(String),
+    SetBlockUser(String, bool),
+    LockPoll(i64),
+    RemoveReminder(String),
+    RemoveQuickMessage(i64),
+}
+
+struct PendingConfirm {
+    title: String,
+    body: String,
+    confirm_label: String,
+    is_danger: bool,
+    action: PendingConfirmAction,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConvFilter {
@@ -86,10 +110,57 @@ const REACTIONS: &[(&str, &str)] = &[
     (":-h", "Giận"),
 ];
 
+/// Appends a timestamped metadata-only diagnostic line to `%LOCALAPPDATA%\ZaloLite\error.log`.
+///
+/// # Arguments
+/// * `tag` - Subsystem tag (e.g., `"PANIC"`, `"exit"`, `"sw_host"`).
+/// * `msg` - Diagnostic message containing no tokens, cookies, or message content.
+pub(crate) fn append_error_log(tag: &str, msg: &str) {
+    let dir = zalo::dpapi::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("error.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(file, "[{ts}] [{tag}] {msg}");
+    }
+}
+
+/// Registers a global panic hook so silent crashes under `windows_subsystem = "windows"`
+/// record their thread, source location, message, and backtrace into `error.log`.
+fn install_panic_logger() {
+    std::panic::set_hook(Box::new(|info| {
+        let cur = thread::current();
+        let tname = cur.name().unwrap_or("unnamed");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        append_error_log(
+            "PANIC",
+            &format!("thread={tname} at {loc}: {payload}\n{bt}"),
+        );
+    }));
+}
+
 /// Entry point: enforces single-instance execution, initializes the 100% pure Rust
 /// in-process `ZaloEngine` (0 Node.js), configures Vietnamese fonts + Dark Mode, and runs the
 /// CPU software-rendered `winit` + `softbuffer` host (0 OpenGL).
 fn main() -> Result<(), String> {
+    install_panic_logger();
+
     if let Some(icon_path) =
         std::env::args().find_map(|arg| arg.strip_prefix("--export-icon=").map(str::to_owned))
     {
@@ -159,7 +230,7 @@ fn main() -> Result<(), String> {
     })
 }
 
-/// Loads Windows Segoe UI (fallback Arial/Tahoma) without bundling unused egui default fonts.
+/// Loads Windows Segoe UI (fallback Arial/Tahoma) + Segoe UI Symbol for emojis without bundling unused egui default fonts.
 fn configure_vietnamese_fonts(ctx: &egui::Context) {
     #[cfg(windows)]
     let candidates = [
@@ -179,12 +250,19 @@ fn configure_vietnamese_fonts(ctx: &egui::Context) {
             fonts
                 .font_data
                 .insert("win_vn".to_owned(), egui::FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .insert(egui::FontFamily::Proportional, vec!["win_vn".to_owned()]);
-            fonts
-                .families
-                .insert(egui::FontFamily::Monospace, vec!["win_vn".to_owned()]);
+            let mut prop = vec!["win_vn".to_owned()];
+            let mut mono = vec!["win_vn".to_owned()];
+            // Why: segoeui.ttf has 0 emoji/symbol glyphs; seguisym.ttf (2.5 MB) avoids tofu boxes
+            // for common Unicode emojis without loading the 13 MB COLRv1 seguiemj.ttf.
+            if let Ok(sym_bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+                fonts
+                    .font_data
+                    .insert("win_sym".to_owned(), egui::FontData::from_owned(sym_bytes).into());
+                prop.push("win_sym".to_owned());
+                mono.push("win_sym".to_owned());
+            }
+            fonts.families.insert(egui::FontFamily::Proportional, prop);
+            fonts.families.insert(egui::FontFamily::Monospace, mono);
             ctx.set_fonts(fonts);
             return;
         }
@@ -215,6 +293,7 @@ fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 /// Staged clipboard image waiting for user confirmation/caption before sending.
 struct PendingPasteImage {
     file_name: String,
+    mime: String,
     bytes: Vec<u8>,
     width: u32,
     height: u32,
@@ -241,10 +320,12 @@ struct ZaloLiteApp {
     force_quit: bool,
     window_focused: bool,
 
-    // Bounded LRU texture cache (cleared on conversation switch) + single sequential image worker
+    // Bounded LRU texture cache (cleared on conversation switch) + Pinned Visible Set + negative cache
     image_cache: HashMap<String, egui::TextureHandle>,
     image_lru: VecDeque<String>,
     image_loading: HashSet<String>,
+    visible_image_urls: HashSet<String>,
+    failed_image_urls: HashMap<String, (Instant, u32)>,
     thread_gen: Arc<AtomicU64>,
     img_req_tx: Sender<(u64, String)>,
     last_ram_trim: Instant,
@@ -254,9 +335,14 @@ struct ZaloLiteApp {
     active_thread: Option<(i32, String, String)>, // (threadType, threadId, name)
     messages: Vec<ChatMessage>,
     has_more_history: bool,
+    loading_older_history: bool,
     scroll_to_bottom: bool,
+    scroll_to_msg_id: Option<String>,
+    highlight_msg_id: Option<String>,
+    is_viewing_history_window: bool,
 
     composer_text: String,
+    composer_drafts: HashMap<(i32, String), String>,
     reply_target: Option<(String, String, String)>, // (msgId, senderName, preview)
     pending_paste_image: Option<PendingPasteImage>,
     pending_mentions: Vec<(String, String)>,        // (uid, "@DisplayName")
@@ -264,10 +350,23 @@ struct ZaloLiteApp {
     typing_until: Option<Instant>,
     last_typing_sent: Option<Instant>,
 
+    // Async sync/dialog/clipboard/notification guards
+    sync_status_text: Option<String>,
+    sync_in_flight: bool,
+    labels_auto_loaded: bool,
+    mute_notif_sound: bool,
+    file_picker_open: bool,
+    clipboard_reading: bool,
+    pending_confirm: Option<PendingConfirm>,
+    last_tray_tip: String,
+
     // Message search drawer (Ctrl+F)
     show_msg_search: bool,
+    focus_search_next_frame: bool,
     msg_search_query: String,
     msg_search_global: bool,
+    msg_search_loading: bool,
+    msg_search_submitted: bool,
     msg_search_results: Vec<SearchResult>,
 
     // Find by phone modal
@@ -316,6 +415,9 @@ struct ZaloLiteApp {
     friends_modal: FriendsModalState,
     lightbox: LightboxState,
     active_msg_menu: Option<String>,
+    active_reaction_picker: Option<String>,
+    show_emoji_popover: bool,
+    focus_composer_next_frame: bool,
 }
 
 impl ZaloLiteApp {
@@ -407,6 +509,8 @@ impl ZaloLiteApp {
             image_cache: HashMap::new(),
             image_lru: VecDeque::new(),
             image_loading: HashSet::new(),
+            visible_image_urls: HashSet::new(),
+            failed_image_urls: HashMap::new(),
             thread_gen,
             img_req_tx,
             last_ram_trim: Instant::now(),
@@ -415,17 +519,33 @@ impl ZaloLiteApp {
             active_thread: None,
             messages: Vec::new(),
             has_more_history: false,
+            loading_older_history: false,
             scroll_to_bottom: false,
+            scroll_to_msg_id: None,
+            highlight_msg_id: None,
+            is_viewing_history_window: false,
             composer_text: String::new(),
+            composer_drafts: HashMap::new(),
             reply_target: None,
             pending_paste_image: None,
             pending_mentions: Vec::new(),
             group_members: HashMap::new(),
             typing_until: None,
             last_typing_sent: None,
+            sync_status_text: None,
+            sync_in_flight: false,
+            labels_auto_loaded: false,
+            mute_notif_sound: false,
+            file_picker_open: false,
+            clipboard_reading: false,
+            pending_confirm: None,
+            last_tray_tip: String::new(),
             show_msg_search: false,
+            focus_search_next_frame: false,
             msg_search_query: String::new(),
             msg_search_global: false,
+            msg_search_loading: false,
+            msg_search_submitted: false,
             msg_search_results: Vec::new(),
             show_phone_modal: false,
             phone_input: String::new(),
@@ -458,12 +578,75 @@ impl ZaloLiteApp {
             friends_modal: FriendsModalState::default(),
             lightbox: LightboxState::default(),
             active_msg_menu: None,
+            active_reaction_picker: None,
+            show_emoji_popover: false,
+            focus_composer_next_frame: false,
         }
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
         self.toast_text = msg.into();
         self.toast_until = Some(Instant::now() + Duration::from_millis(3400));
+    }
+
+    fn is_any_modal_open(&self) -> bool {
+        self.show_phone_modal
+            || self.forward_msg_id.is_some()
+            || self.show_sticker_modal
+            || self.show_poll_modal
+            || self.show_card_modal
+            || self.show_link_modal
+            || self.settings_modal.open
+            || self.create_group.open
+            || self.friends_modal.open
+            || self.lightbox.url.is_some()
+            || self.pending_confirm.is_some()
+    }
+
+    /// Clears all in-memory user/session UI buffers on logout so a subsequent account
+    /// never inherits drafts, cached images, labels, quick messages, or drawer state.
+    fn reset_logged_out_ui_state(&mut self) {
+        self.thread_gen.fetch_add(1, Ordering::Relaxed);
+        self.conversations.clear();
+        self.active_thread = None;
+        self.messages.clear();
+        self.has_more_history = false;
+        self.loading_older_history = false;
+        self.is_viewing_history_window = false;
+        self.scroll_to_msg_id = None;
+        self.highlight_msg_id = None;
+        self.composer_text.clear();
+        self.composer_drafts.clear();
+        self.pending_paste_image = None;
+        self.pending_mentions.clear();
+        self.reply_target = None;
+        self.group_members.clear();
+        self.image_cache.clear();
+        self.image_lru.clear();
+        self.image_loading.clear();
+        self.visible_image_urls.clear();
+        self.failed_image_urls.clear();
+        self.labels.clear();
+        self.quick_messages.clear();
+        self.labels_auto_loaded = false;
+        self.sync_status_text = None;
+        self.sync_in_flight = false;
+        self.selected_label_id = None;
+        self.msg_search_results.clear();
+        self.show_msg_search = false;
+        self.contacts = ContactsState::default();
+        self.settings_modal = SettingsModalState::default();
+        self.drawer = DrawerState::default();
+        self.create_group = CreateGroupState::default();
+        self.friends_modal = FriendsModalState::default();
+        self.lightbox.close();
+        self.pending_confirm = None;
+        self.forward_msg_id = None;
+        self.show_phone_modal = false;
+        self.show_sticker_modal = false;
+        self.show_poll_modal = false;
+        self.show_card_modal = false;
+        self.show_link_modal = false;
     }
 
     fn spawn_task<F>(&self, ctx: &egui::Context, f: F)
@@ -480,10 +663,15 @@ impl ZaloLiteApp {
     }
 
     /// Triggers Zalo Web's standard `syncMessages` flow (`cmd 590/591/592` + E2EE `libzproto`)
-    /// for `days` days and displays real synced counts or explicit failure reasons (no fake toast).
+    /// for `days` days and displays a persistent progress banner + final summary toast.
     fn start_sync_recent_messages(&mut self, ctx: &egui::Context, days: i32) {
-        self.toast(&format!(
-            "Đang đồng bộ {days} ngày từ Zalo... Bấm Xác nhận trên điện thoại nếu được hỏi."
+        if self.sync_in_flight {
+            self.toast("Đang đồng bộ tin nhắn từ điện thoại, vui lòng chờ...");
+            return;
+        }
+        self.sync_in_flight = true;
+        self.sync_status_text = Some(format!(
+            "Đang chuẩn bị đồng bộ {days} ngày... Bấm Xác nhận trên điện thoại nếu được hỏi."
         ));
         self.spawn_task(ctx, move |api, tx| match api.sync_recent_messages(days) {
             Ok((convs, saved_new, fetched, batch_errs)) => {
@@ -492,18 +680,21 @@ impl ZaloLiteApp {
                 } else {
                     String::new()
                 };
+                let _ = tx.send(UiEvent::SyncProgress(None));
                 let _ = tx.send(UiEvent::Toast(format!(
                     "Đồng bộ xong {convs} hội thoại: +{saved_new} tin mới (đã rà {fetched} tin){suffix}."
                 )));
                 let _ = tx.send(UiEvent::ContactsSynced);
             }
             Err(e) => {
+                let _ = tx.send(UiEvent::SyncProgress(None));
                 let _ = tx.send(UiEvent::Toast(format!("Đồng bộ thất bại: {e}")));
             }
         });
     }
 
-    /// Queues an allowlisted Zalo image on the single sequential image worker (capped & generation-tagged).
+    /// Queues an allowlisted Zalo image on the single sequential image worker, skipping URLs
+    /// currently inside their failure backoff cooldown so broken CDNs never spin infinitely.
     fn request_inline_image(&mut self, _ctx: &egui::Context, url: &str) {
         if url.is_empty()
             || !url.starts_with("https://")
@@ -512,17 +703,28 @@ impl ZaloLiteApp {
         {
             return;
         }
+        if let Some((retry_at, _)) = self.failed_image_urls.get(url) {
+            if Instant::now() < *retry_at {
+                return;
+            }
+        }
         self.image_loading.insert(url.to_string());
         let gen = self.thread_gen.load(Ordering::Relaxed);
         let _ = self.img_req_tx.send((gen, url.to_string()));
     }
 
-    /// Trims freed OS pages from both Rust GUI and child Node.js processes (throttled to avoid overhead).
+    fn is_image_failed_cooling(&self, url: &str) -> bool {
+        self.failed_image_urls
+            .get(url)
+            .map(|(retry_at, _)| Instant::now() < *retry_at)
+            .unwrap_or(false)
+    }
+
+    /// Trims freed OS pages from the Rust GUI process (throttled to avoid overhead).
     fn trim_ram_if_due(&mut self, min_interval_secs: u64) {
         if self.last_ram_trim.elapsed() >= Duration::from_secs(min_interval_secs) {
             self.last_ram_trim = Instant::now();
             win_mem::trim_current_process();
-            win_mem::trim_process_by_pid(self._backend_proc.child_pid());
         }
     }
 
@@ -535,6 +737,7 @@ impl ZaloLiteApp {
                 .active_thread
                 .as_ref()
                 .map(|(t, id, _)| (*t, id.clone()));
+            st.mute_sound = self.mute_notif_sound;
             st.muted_threads.clear();
             st.conv_names.clear();
             for c in &self.conversations {
@@ -551,6 +754,17 @@ impl ZaloLiteApp {
             .filter(|c| !c.archived && !c.muted)
             .map(|c| c.unread_count)
             .sum();
+        let tray_tip = if self.state.status != "online" {
+            "Zalo Lite (Đang ngoại tuyến)".to_string()
+        } else if total_unread > 0 {
+            format!("Zalo Lite — {total_unread} tin chưa đọc")
+        } else {
+            "Zalo Lite".to_string()
+        };
+        if tray_tip != self.last_tray_tip {
+            self.last_tray_tip = tray_tip.clone();
+            win_tray::update_tray_tooltip(&tray_tip);
+        }
         if total_unread != self.last_title_unread {
             self.last_title_unread = total_unread;
             let title = if total_unread > 0 {
@@ -565,20 +779,33 @@ impl ZaloLiteApp {
     /// Records the explicit "Thoát hẳn" exit marker for next-launch catch-up sync, removes the
     /// tray icon, flushes SQLite WAL, stops background threads, and closes the app cleanly.
     fn exit_app_cleanly(&mut self, ctx: &egui::Context) {
+        static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
         if self.force_quit {
             return;
         }
+        append_error_log(
+            "exit",
+            &format!(
+                "exit_app_cleanly triggered (tray_some={}, win_tray_force={})",
+                self.tray.is_some(),
+                win_tray::is_force_quit_requested()
+            ),
+        );
         self.force_quit = true;
+        // Start the deadline watchdog BEFORE potentially blocking shutdown/checkpoint I/O so
+        // a stalled close never leaves a zombie process holding the single-instance mutex.
+        thread::spawn(|| {
+            thread::sleep(Duration::from_millis(3000));
+            if !SHUTDOWN_COMPLETE.load(Ordering::Acquire) {
+                std::process::exit(0);
+            }
+        });
         self.tray.take();
         // Record marker before shutdown() so checkpoint_truncate() flushes it into chat.db.
         self._backend_proc.mark_explicit_quit();
         self._backend_proc.shutdown();
+        SHUTDOWN_COMPLETE.store(true, Ordering::Release);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        // Fallback hard-exit guard in case winit ignores Close while hidden in the tray.
-        thread::spawn(|| {
-            thread::sleep(Duration::from_millis(350));
-            std::process::exit(0);
-        });
     }
 
     fn reload_conversations(&self, ctx: &egui::Context) {
@@ -599,6 +826,23 @@ impl ZaloLiteApp {
         thread_id: String,
         name: String,
     ) {
+        // Persist draft for the outgoing conversation and restore any saved draft for the target chat.
+        if let Some((prev_tt, prev_tid, _)) = self.active_thread.as_ref() {
+            if *prev_tt != thread_type || prev_tid != &thread_id {
+                if self.composer_text.trim().is_empty() {
+                    self.composer_drafts.remove(&(*prev_tt, prev_tid.clone()));
+                } else {
+                    self.composer_drafts
+                        .insert((*prev_tt, prev_tid.clone()), self.composer_text.clone());
+                }
+                self.composer_text = self
+                    .composer_drafts
+                    .get(&(thread_type, thread_id.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+
         // Bump generation to cancel all in-flight thumbnail decodes from the previous conversation
         self.thread_gen.fetch_add(1, Ordering::Relaxed);
 
@@ -610,11 +854,14 @@ impl ZaloLiteApp {
         self.image_lru.shrink_to_fit();
         self.image_loading.clear();
         self.image_loading.shrink_to_fit();
+        self.visible_image_urls.clear();
+        self.failed_image_urls.clear();
         self.group_members.retain(|gid, _| gid == &thread_id);
         self.group_members.shrink_to_fit();
         self.lightbox.close();
         self.msg_search_results.clear();
         self.msg_search_results.shrink_to_fit();
+        self.msg_search_submitted = false;
 
         self.active_thread = Some((thread_type, thread_id.clone(), name.clone()));
         self.drawer.reset_for_thread(&name);
@@ -624,8 +871,15 @@ impl ZaloLiteApp {
         self.pending_paste_image = None;
         self.pending_mentions.clear();
         self.active_msg_menu = None;
+        self.active_reaction_picker = None;
+        self.show_emoji_popover = false;
+        self.focus_composer_next_frame = true;
         self.typing_until = None;
         self.has_more_history = false;
+        self.loading_older_history = false;
+        self.scroll_to_msg_id = None;
+        self.highlight_msg_id = None;
+        self.is_viewing_history_window = false;
         self.sync_notify_state(ctx);
         self.trim_ram_if_due(5);
 
@@ -644,25 +898,45 @@ impl ZaloLiteApp {
             }
         });
 
-        if self.drawer.open && self.drawer.tab == DrawerTab::Media {
-            let tid_media = thread_id.clone();
-            let kind = self.drawer.media_kind.clone();
-            self.spawn_task(ctx, move |api, tx| {
-                if let Ok(items) = api.get_shared_media(thread_type, &tid_media, &kind) {
-                    let _ = tx.send(UiEvent::SharedMedia { kind, items });
+        if self.drawer.open {
+            match self.drawer.tab {
+                DrawerTab::Media => {
+                    let tid_media = thread_id.clone();
+                    let kind = self.drawer.media_kind.clone();
+                    self.spawn_task(ctx, move |api, tx| {
+                        if let Ok(items) = api.get_shared_media(thread_type, &tid_media, &kind) {
+                            let _ = tx.send(UiEvent::SharedMedia { kind, items });
+                        }
+                    });
                 }
-            });
+                DrawerTab::Board => {
+                    let tid_board = thread_id.clone();
+                    self.spawn_task(ctx, move |api, tx| {
+                        if thread_type == 1 {
+                            if let Ok(items) = api.get_group_board(&tid_board) {
+                                let _ = tx.send(UiEvent::GroupBoard(items));
+                            }
+                        }
+                        if let Ok(rems) = api.get_reminders(thread_type, &tid_board) {
+                            let _ = tx.send(UiEvent::Reminders(rems));
+                        }
+                    });
+                }
+                DrawerTab::Info => {}
+            }
         }
 
         let tid_msgs = thread_id.clone();
         self.spawn_task(ctx, move |api, tx| {
             match api.get_messages(thread_type, &tid_msgs, None, MAX_UI_MESSAGES as i32) {
-                Ok(messages) => {
+                Ok((messages, has_more)) => {
                     let _ = tx.send(UiEvent::Messages {
                         thread_type,
                         thread_id: tid_msgs,
                         messages,
                         prepend: false,
+                        has_more,
+                        jump_msg_id: None,
                     });
                 }
                 Err(e) => {
@@ -690,16 +964,28 @@ impl ZaloLiteApp {
                 UiEvent::State(st) => {
                     let was_logged_in = self.state.account.is_some();
                     let now_logged_in = st.account.is_some();
+                    let keep_workspace = now_logged_in
+                        || matches!(st.status.as_str(), "reconnecting" | "kicked");
                     self.update_qr_texture(ctx, st.qr_image.as_deref());
                     self.state = st;
                     if now_logged_in && !was_logged_in {
                         self.reload_conversations(ctx);
+                        if !self.labels_auto_loaded {
+                            self.labels_auto_loaded = true;
+                            self.spawn_task(ctx, |api, tx| {
+                                if let Ok(labels) = api.get_labels() {
+                                    let _ = tx.send(UiEvent::LabelsLoaded(labels));
+                                }
+                                if let Ok(qms) = api.get_quick_messages() {
+                                    let _ = tx.send(UiEvent::QuickMessagesLoaded(qms));
+                                }
+                            });
+                        }
                     }
-                    if !now_logged_in {
-                        self.conversations.clear();
-                        self.active_thread = None;
-                        self.messages.clear();
+                    if !keep_workspace && was_logged_in {
+                        self.reset_logged_out_ui_state();
                     }
+                    self.sync_notify_state(ctx);
                 }
                 UiEvent::Conversations(list) => {
                     self.conversations = list;
@@ -710,15 +996,25 @@ impl ZaloLiteApp {
                     thread_id,
                     messages,
                     prepend,
+                    has_more,
+                    jump_msg_id,
                 } => {
                     if let Some((at, aid, _)) = &self.active_thread {
                         if *at == thread_type && *aid == thread_id {
-                            self.has_more_history = messages.len() == MAX_UI_MESSAGES;
+                            self.loading_older_history = false;
+                            self.has_more_history = has_more;
                             if prepend {
-                                let mut combined = messages;
+                                let existing_ids: HashSet<String> =
+                                    self.messages.iter().map(|m| m.msg_id.clone()).collect();
+                                let mut combined: Vec<ChatMessage> = messages
+                                    .into_iter()
+                                    .filter(|m| !existing_ids.contains(&m.msg_id))
+                                    .collect();
                                 combined.extend(self.messages.drain(..));
-                                if combined.len() > MAX_UI_MESSAGES {
-                                    combined.truncate(MAX_UI_MESSAGES);
+                                // Keep the NEWEST messages at the bottom if the window exceeds MAX_EXPANDED_MESSAGES.
+                                if combined.len() > MAX_EXPANDED_MESSAGES {
+                                    let drop_old = combined.len() - MAX_EXPANDED_MESSAGES;
+                                    combined.drain(0..drop_old);
                                 }
                                 self.messages = combined;
                             } else {
@@ -726,8 +1022,15 @@ impl ZaloLiteApp {
                                     || self.messages.last().map(|m| &m.msg_id)
                                         != messages.last().map(|m| &m.msg_id);
                                 self.messages = messages;
-                                if changed {
-                                    self.scroll_to_bottom = true;
+                                if let Some(target_id) = jump_msg_id {
+                                    self.scroll_to_msg_id = Some(target_id.clone());
+                                    self.highlight_msg_id = Some(target_id);
+                                    self.is_viewing_history_window = true;
+                                } else {
+                                    self.is_viewing_history_window = false;
+                                    if changed {
+                                        self.scroll_to_bottom = true;
+                                    }
                                 }
                             }
                         }
@@ -748,11 +1051,11 @@ impl ZaloLiteApp {
                                 self.messages
                                     .sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.msg_id.cmp(&b.msg_id)));
                             }
-                            if self.messages.len() > MAX_UI_MESSAGES {
-                                let excess = self.messages.len() - MAX_UI_MESSAGES;
+                            if self.messages.len() > MAX_EXPANDED_MESSAGES {
+                                let excess = self.messages.len() - MAX_EXPANDED_MESSAGES;
                                 self.messages.drain(0..excess);
                             }
-                            if live {
+                            if live && !self.is_viewing_history_window {
                                 self.scroll_to_bottom = true;
                             }
                         }
@@ -767,17 +1070,29 @@ impl ZaloLiteApp {
                     }
 
                     // Immediately update conversation list in memory (0ms badge & preview update)
-                    let preview_str = if !message.text.is_empty() {
+                    let base_preview = if !message.text.is_empty() {
                         message.text.clone()
                     } else if message.kind == "image" {
                         "[Hình ảnh]".to_string()
                     } else if message.kind == "sticker" {
                         "[Sticker]".to_string()
+                    } else if message.kind == "video" {
+                        "[Video]".to_string()
+                    } else if message.kind == "voice" {
+                        "[Tin nhắn thoại]".to_string()
+                    } else if message.kind == "card" {
+                        "[Danh thiếp]".to_string()
                     } else if !message.file_name.is_empty() {
                         format!("[Tệp] {}", message.file_name)
                     } else {
                         "[Tin nhắn mới]".to_string()
                     };
+                    let preview_str = zalo::store::format_conversation_preview(
+                        message.thread_type,
+                        message.is_self,
+                        &message.sender_name,
+                        &base_preview,
+                    );
 
                     let viewing_now =
                         is_active_chat && !self.hidden_to_tray && !self.was_minimized && self.window_focused;
@@ -786,9 +1101,11 @@ impl ZaloLiteApp {
                     } else {
                         message.thread_id.clone()
                     };
+                    let mut found_in_list = false;
                     if let Some(c) = self.conversations.iter_mut().find(|c| {
                         c.thread_type == message.thread_type && c.thread_id == message.thread_id
                     }) {
+                        found_in_list = true;
                         conv_display_name = c.name.clone();
                         if message.ts >= c.last_message_ts {
                             c.last_message_ts = message.ts;
@@ -813,7 +1130,10 @@ impl ZaloLiteApp {
                         ));
                     }
 
-                    self.reload_conversations(ctx);
+                    // Only re-query SQLite if the thread is missing from memory (avoids per-message DB churn).
+                    if !found_in_list {
+                        self.reload_conversations(ctx);
+                    }
                 }
                 UiEvent::Undo { global_msg_id } => {
                     if let Some(m) = self.messages.iter_mut().find(|m| m.msg_id == global_msg_id) {
@@ -851,6 +1171,7 @@ impl ZaloLiteApp {
                     }
                 }
                 UiEvent::SearchResults(res) => {
+                    self.msg_search_loading = false;
                     self.msg_search_results = res;
                 }
                 UiEvent::Stickers(list) => {
@@ -863,22 +1184,46 @@ impl ZaloLiteApp {
                     rgba,
                 } => {
                     self.image_loading.remove(&url);
+                    self.failed_image_urls.remove(&url);
                     if gen != self.thread_gen.load(Ordering::Relaxed) {
                         continue;
                     }
                     let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
                     let tex = ctx.load_texture(&url, color_img, egui::TextureOptions::LINEAR);
-                    // Evict oldest cached texture if exceeding MAX_IMAGE_CACHE
-                    while self.image_lru.len() >= MAX_IMAGE_CACHE {
+                    // Evict only non-visible entries up to `MAX_IMAGE_CACHE` so visible images/stickers
+                    // never thrash when >10 appear on screen at once.
+                    let cap = (MAX_IMAGE_CACHE + self.visible_image_urls.len())
+                        .min(MAX_IMAGE_CACHE + MAX_VISIBLE_IMAGE_PIN);
+                    let mut scan_left = self.image_lru.len();
+                    while self.image_lru.len() >= cap && scan_left > 0 {
+                        scan_left -= 1;
                         if let Some(old_key) = self.image_lru.pop_front() {
-                            self.image_cache.remove(&old_key);
+                            if self.visible_image_urls.contains(&old_key) {
+                                self.image_lru.push_back(old_key);
+                            } else {
+                                self.image_cache.remove(&old_key);
+                            }
                         }
                     }
-                    self.image_lru.push_back(url.clone());
+                    if !self.image_cache.contains_key(&url) {
+                        self.image_lru.push_back(url.clone());
+                    }
                     self.image_cache.insert(url, tex);
                 }
                 UiEvent::ImageLoadFailed { url } => {
                     self.image_loading.remove(&url);
+                    let attempts = self
+                        .failed_image_urls
+                        .get(&url)
+                        .map(|(_, c)| c.saturating_add(1))
+                        .unwrap_or(1);
+                    let cooldown = match attempts {
+                        1 => Duration::from_secs(15),
+                        2 => Duration::from_secs(60),
+                        _ => Duration::from_secs(300),
+                    };
+                    self.failed_image_urls
+                        .insert(url, (Instant::now() + cooldown, attempts));
                 }
                 UiEvent::LightboxImageLoaded {
                     url,
@@ -895,8 +1240,150 @@ impl ZaloLiteApp {
                         );
                         self.lightbox.texture = Some(tex);
                         self.lightbox.raw_bytes = raw_bytes;
+                        self.lightbox.error = None;
                         self.lightbox.loading = false;
                     }
+                }
+                UiEvent::LightboxImageFailed { url, error } => {
+                    if self.lightbox.url.as_deref() == Some(url.as_str()) {
+                        self.lightbox.loading = false;
+                        self.lightbox.error = Some(error.clone());
+                    }
+                    self.toast(format!("Tải ảnh thất bại: {error}"));
+                }
+                UiEvent::ClipboardImageReady {
+                    gen,
+                    thread_type,
+                    thread_id,
+                    file_name,
+                    mime,
+                    width,
+                    height,
+                    bytes,
+                } => {
+                    self.clipboard_reading = false;
+                    if !bytes.is_empty()
+                        && gen == self.thread_gen.load(Ordering::Relaxed)
+                        && self
+                            .active_thread
+                            .as_ref()
+                            .map(|(tt, tid, _)| *tt == thread_type && tid == &thread_id)
+                            .unwrap_or(false)
+                    {
+                        let tex = image::load_from_memory(&bytes).ok().map(|img| {
+                            let thumb = img.thumbnail(96, 96).to_rgba8();
+                            let size = [thumb.width() as usize, thumb.height() as usize];
+                            let color_img =
+                                egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+                            ctx.load_texture(
+                                "pending_paste_preview",
+                                color_img,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
+                        self.pending_paste_image = Some(PendingPasteImage {
+                            file_name,
+                            mime,
+                            bytes,
+                            width,
+                            height,
+                            texture: tex,
+                        });
+                    }
+                }
+                UiEvent::FilePickerReady {
+                    gen,
+                    thread_type,
+                    thread_id,
+                    paths,
+                } => {
+                    self.file_picker_open = false;
+                    if !paths.is_empty()
+                        && gen == self.thread_gen.load(Ordering::Relaxed)
+                        && self
+                            .active_thread
+                            .as_ref()
+                            .map(|(tt, tid, _)| *tt == thread_type && tid == &thread_id)
+                            .unwrap_or(false)
+                    {
+                        let total = paths.len();
+                        let limited: Vec<_> = paths.into_iter().take(5).collect();
+                        if total > 5 {
+                            self.toast("Chỉ gửi tối đa 5 tệp mỗi lần (đã chọn 5 tệp đầu).");
+                        } else {
+                            self.toast(format!("Đang gửi {} tệp...", limited.len()));
+                        }
+                        self.spawn_task(ctx, move |api, tx| {
+                            for p in limited {
+                                match api.send_attachment(thread_type, &thread_id, &p) {
+                                    Ok(name) => {
+                                        let _ = tx.send(UiEvent::Toast(format!("Đã gửi {name}")));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(UiEvent::Toast(format!("Gửi tệp lỗi: {e}")));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                UiEvent::RestoreDraft {
+                    thread_type,
+                    thread_id,
+                    text,
+                } => {
+                    let is_active = self
+                        .active_thread
+                        .as_ref()
+                        .map(|(tt, tid, _)| *tt == thread_type && tid == &thread_id)
+                        .unwrap_or(false);
+                    if is_active && self.composer_text.trim().is_empty() {
+                        self.composer_text = text;
+                    } else if !is_active {
+                        self.composer_drafts
+                            .entry((thread_type, thread_id))
+                            .or_insert(text);
+                    }
+                }
+                UiEvent::RestorePasteImage {
+                    thread_type,
+                    thread_id,
+                    file_name,
+                    mime,
+                    width,
+                    height,
+                    bytes,
+                } => {
+                    let is_active = self
+                        .active_thread
+                        .as_ref()
+                        .map(|(tt, tid, _)| *tt == thread_type && tid == &thread_id)
+                        .unwrap_or(false);
+                    if is_active && self.pending_paste_image.is_none() {
+                        let tex = image::load_from_memory(&bytes).ok().map(|img| {
+                            let thumb = img.thumbnail(96, 96).to_rgba8();
+                            let size = [thumb.width() as usize, thumb.height() as usize];
+                            let color_img =
+                                egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+                            ctx.load_texture(
+                                "pending_paste_preview",
+                                color_img,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
+                        self.pending_paste_image = Some(PendingPasteImage {
+                            file_name,
+                            mime,
+                            bytes,
+                            width,
+                            height,
+                            texture: tex,
+                        });
+                    }
+                }
+                UiEvent::SyncProgress(status_opt) => {
+                    self.sync_in_flight = status_opt.is_some();
+                    self.sync_status_text = status_opt;
                 }
                 UiEvent::SharedMedia { kind, items } => {
                     if self.drawer.media_kind == kind {
@@ -942,7 +1429,12 @@ impl ZaloLiteApp {
                         let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
                         let tex = ctx.load_texture("my_qr_code", color_img, egui::TextureOptions::LINEAR);
                         self.settings_modal.qr_texture = Some(tex);
+                        self.settings_modal.qr_error = None;
                     }
+                }
+                UiEvent::OwnQrFailed(err) => {
+                    self.settings_modal.qr_error = Some(err.clone());
+                    self.toast(format!("Không tải được mã QR: {err}"));
                 }
                 UiEvent::PrivacySettingsLoaded(cfg) => {
                     self.settings_modal.privacy = Some(cfg);
@@ -985,16 +1477,22 @@ impl ZaloLiteApp {
                 UiEvent::ContactsSynced => {
                     self.reload_conversations(ctx);
                     if let Some((tt, tid, _)) = self.active_thread.clone() {
-                        self.spawn_task(ctx, move |api, tx| {
-                            if let Ok(messages) = api.get_messages(tt, &tid, None, MAX_UI_MESSAGES as i32) {
-                                let _ = tx.send(UiEvent::Messages {
-                                    thread_type: tt,
-                                    thread_id: tid,
-                                    messages,
-                                    prepend: false,
-                                });
-                            }
-                        });
+                        if !self.is_viewing_history_window {
+                            self.spawn_task(ctx, move |api, tx| {
+                                if let Ok((messages, has_more)) =
+                                    api.get_messages(tt, &tid, None, MAX_UI_MESSAGES as i32)
+                                {
+                                    let _ = tx.send(UiEvent::Messages {
+                                        thread_type: tt,
+                                        thread_id: tid,
+                                        messages,
+                                        prepend: false,
+                                        has_more,
+                                        jump_msg_id: None,
+                                    });
+                                }
+                            });
+                        }
                     }
                 }
                 UiEvent::Toast(msg) => {
@@ -1022,8 +1520,11 @@ impl ZaloLiteApp {
                 self.qr_texture =
                     Some(ctx.load_texture("zalo_qr", color_img, egui::TextureOptions::LINEAR));
                 self.qr_cached_src = src.to_string();
+                return;
             }
         }
+        self.qr_texture = None;
+        self.qr_cached_src.clear();
     }
 
     fn send_current_text(&mut self, ctx: &egui::Context) {
@@ -1054,12 +1555,19 @@ impl ZaloLiteApp {
         }
 
         let quote_id = self.reply_target.as_ref().map(|(id, _, _)| id.clone());
+        let saved_text = self.composer_text.clone();
         self.composer_text.clear();
+        self.composer_drafts.remove(&(tt, tid.clone()));
         self.pending_mentions.clear();
         self.reply_target = None;
 
         self.spawn_task(ctx, move |api, tx| {
             if let Err(e) = api.send_text(tt, &tid, &clean, &mentions, quote_id.as_deref()) {
+                let _ = tx.send(UiEvent::RestoreDraft {
+                    thread_type: tt,
+                    thread_id: tid,
+                    text: saved_text,
+                });
                 let _ = tx.send(UiEvent::Toast(format!("Gửi thất bại: {e}")));
             }
         });
@@ -1069,95 +1577,107 @@ impl ZaloLiteApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(C_BG_CANVAS))
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(((ui.available_height() - 440.0) * 0.42).max(40.0));
-                    egui::Frame::NONE
-                        .fill(C_SURFACE)
-                        .stroke(egui::Stroke::new(1.0_f32, C_BORDER))
-                        .corner_radius(18.0)
-                        .inner_margin(egui::Margin::same(30))
-                        .show(ui, |ui| {
-                            ui.set_width(340.0);
-                            ui.vertical_centered(|ui| {
-                                let (badge_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(56.0, 56.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().circle_filled(badge_rect.center(), 27.0, C_NAV_BLUE);
-                                ui.painter().text(
-                                    badge_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "Z",
-                                    egui::FontId::proportional(24.0),
-                                    egui::Color32::WHITE,
-                                );
-                                ui.add_space(12.0);
-                                ui.label(
-                                    egui::RichText::new("Zalo Lite")
-                                        .size(21.0)
-                                        .strong()
-                                        .color(C_TEXT),
-                                );
-                                ui.add_space(4.0);
-                                ui.colored_label(C_SUBTEXT, &self.state.status_message);
-                                ui.add_space(16.0);
-
-                                if let Some(tex) = &self.qr_texture {
-                                    // Crisp white frame improves mobile camera QR contrast in Dark Mode.
-                                    egui::Frame::NONE
-                                        .fill(egui::Color32::WHITE)
-                                        .corner_radius(14.0)
-                                        .inner_margin(egui::Margin::same(12))
-                                        .show(ui, |ui| {
-                                            ui.image((tex.id(), egui::vec2(204.0, 204.0)));
-                                        });
-                                    ui.add_space(10.0);
-                                    ui.colored_label(
-                                        C_MUTED,
-                                        egui::RichText::new("Mở Zalo trên điện thoại và quét mã QR")
-                                            .small(),
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((ui.available_height() - 440.0) * 0.42).max(28.0));
+                        egui::Frame::NONE
+                            .fill(C_SURFACE)
+                            .stroke(egui::Stroke::new(1.0_f32, C_BORDER))
+                            .corner_radius(18.0)
+                            .inner_margin(egui::Margin::same(30))
+                            .show(ui, |ui| {
+                                ui.set_width(340.0);
+                                ui.vertical_centered(|ui| {
+                                    let (badge_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(56.0, 56.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(badge_rect.center(), 27.0, C_NAV_BLUE);
+                                    ui.painter().text(
+                                        badge_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Z",
+                                        egui::FontId::proportional(24.0),
+                                        egui::Color32::WHITE,
                                     );
                                     ui.add_space(12.0);
-                                }
+                                    ui.label(
+                                        egui::RichText::new("Zalo Lite")
+                                            .size(21.0)
+                                            .strong()
+                                            .color(C_TEXT),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.colored_label(C_SUBTEXT, &self.state.status_message);
+                                    ui.add_space(16.0);
 
-                                let qr_active = matches!(
-                                    self.state.status.as_str(),
-                                    "qr_generating" | "qr_ready" | "qr_scanned"
-                                );
+                                    if let Some(tex) = &self.qr_texture {
+                                        // Crisp white frame improves mobile camera QR contrast in Dark Mode.
+                                        egui::Frame::NONE
+                                            .fill(egui::Color32::WHITE)
+                                            .corner_radius(14.0)
+                                            .inner_margin(egui::Margin::same(12))
+                                            .show(ui, |ui| {
+                                                ui.image((tex.id(), egui::vec2(204.0, 204.0)));
+                                            });
+                                        ui.add_space(10.0);
+                                        ui.colored_label(
+                                            C_MUTED,
+                                            egui::RichText::new("Mở Zalo trên điện thoại và quét mã QR")
+                                                .small(),
+                                        );
+                                        ui.add_space(12.0);
+                                    }
 
-                                if !qr_active && self.state.status != "restoring" {
-                                    if primary_button(ui, "Tạo mã QR đăng nhập").clicked() {
+                                    let qr_active = matches!(
+                                        self.state.status.as_str(),
+                                        "qr_generating" | "qr_ready" | "qr_scanned"
+                                    );
+
+                                    if !qr_active && self.state.status != "restoring" {
+                                        if primary_button(ui, "Tạo mã QR đăng nhập").clicked() {
+                                            self.spawn_task(ctx, |api, tx| {
+                                                if let Err(e) = api.start_qr() {
+                                                    let _ = tx.send(UiEvent::Toast(e));
+                                                }
+                                            });
+                                        }
+                                    }
+                                    if qr_active && theme::secondary_button(ui, "Hủy mã QR").clicked()
+                                    {
                                         self.spawn_task(ctx, |api, tx| {
-                                            if let Err(e) = api.start_qr() {
+                                            if let Err(e) = api.cancel_qr() {
                                                 let _ = tx.send(UiEvent::Toast(e));
                                             }
                                         });
                                     }
-                                }
-                                if qr_active && theme::secondary_button(ui, "Hủy mã QR").clicked() {
-                                    self.spawn_task(ctx, |api, _| {
-                                        let _ = api.cancel_qr();
-                                    });
-                                }
-                                if self.state.status == "error"
-                                    && primary_button(ui, "Thử kết nối lại").clicked()
-                                {
-                                    self.spawn_task(ctx, |api, _| {
-                                        let _ = api.reconnect();
-                                    });
-                                }
+                                    if matches!(self.state.status.as_str(), "error" | "kicked")
+                                        && primary_button(ui, "Thử kết nối lại").clicked()
+                                    {
+                                        self.spawn_task(ctx, |api, tx| {
+                                            if let Err(e) = api.reconnect() {
+                                                let _ = tx.send(UiEvent::Toast(e));
+                                            }
+                                        });
+                                    }
+                                });
                             });
-                        });
+                    });
                 });
             });
     }
 
+    /// Renders the locked 304px conversation list sidebar, search/filter bar,
+    /// pinned/unread rows, context menu, and bottom sync progress footer.
     fn render_sidebar(&mut self, ctx: &egui::Context) {
         let mut clicked_conv: Option<(i32, String, String)> = None;
+        let mut sidebar_ctx_action: Option<(i32, String, &'static str, bool)> = None;
 
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(304.0)
+            .default_width(304.0)
+            .min_width(304.0)
+            .max_width(304.0)
             .frame(
                 egui::Frame::NONE
                     .fill(C_SIDEBAR)
@@ -1165,8 +1685,18 @@ impl ZaloLiteApp {
                     .inner_margin(egui::Margin::symmetric(10, 12)),
             )
             .show(ctx, |ui| {
+                // Keep all sidebar children strictly bounded inside 304px so nothing pushes
+                // CentralPanel right or leaves an unpainted strip between panels.
+                let sidebar_inner_w = ui.available_width().min(284.0);
+                ui.set_max_width(sidebar_inner_w);
                 // Dark-mode reconnect alert shown ONLY when disconnected
                 if self.state.status != "online" {
+                    let is_kicked = self.state.status == "kicked";
+                    let banner_txt = if is_kicked {
+                        "● Phiên bị đăng nhập nơi khác"
+                    } else {
+                        "● Mất kết nối Zalo"
+                    };
                     egui::Frame::NONE
                         .fill(C_WARN_BG)
                         .stroke(egui::Stroke::new(1.0_f32, C_WARN_BORDER))
@@ -1174,9 +1704,14 @@ impl ZaloLiteApp {
                         .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.colored_label(
-                                    C_WARN,
-                                    egui::RichText::new("● Mất kết nối Zalo").small().strong(),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(banner_txt)
+                                            .color(C_WARN)
+                                            .small()
+                                            .strong(),
+                                    )
+                                    .truncate(),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1195,13 +1730,32 @@ impl ZaloLiteApp {
                                             )
                                             .clicked()
                                         {
-                                            self.spawn_task(ctx, |api, _| {
-                                                let _ = api.reconnect();
+                                            self.spawn_task(ctx, |api, tx| {
+                                                if let Err(e) = api.reconnect() {
+                                                    let _ = tx.send(UiEvent::Toast(e));
+                                                }
+                                            });
+                                        }
+                                        if is_kicked && theme::ghost_button(ui, "QR").on_hover_text("Đăng nhập lại bằng QR").clicked() {
+                                            self.spawn_task(ctx, |api, tx| {
+                                                if let Err(e) = api.start_qr() {
+                                                    let _ = tx.send(UiEvent::Toast(e));
+                                                }
                                             });
                                         }
                                     },
                                 );
                             });
+                            if !self.state.status_message.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&self.state.status_message)
+                                            .size(11.0)
+                                            .color(C_SUBTEXT),
+                                    )
+                                    .truncate(),
+                                );
+                            }
                         });
                     ui.add_space(8.0);
                 }
@@ -1228,7 +1782,13 @@ impl ZaloLiteApp {
                                     Icon::Search,
                                     C_MUTED,
                                 );
-                                let clear_reserve = if self.conv_search.is_empty() { 0.0 } else { 18.0 };
+                                // Chừa chỗ cho nút xóa (18px) + khoảng cách item để hàng tìm kiếm
+                                // không tràn ra ngoài sidebar khi đang có từ khóa.
+                                let clear_reserve = if self.conv_search.is_empty() {
+                                    0.0
+                                } else {
+                                    28.0 + ui.spacing().item_spacing.x
+                                };
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.conv_search)
                                         .frame(false)
@@ -1286,6 +1846,7 @@ impl ZaloLiteApp {
 
                 // Filter bar: Tất cả | Chưa đọc | Lưu trữ | Phân loại (Labels)
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if theme::pill_tab(
                         ui,
                         self.conv_filter == ConvFilter::All && self.selected_label_id.is_none(),
@@ -1312,7 +1873,7 @@ impl ZaloLiteApp {
                         let lbl_text = self
                             .selected_label_id
                             .and_then(|id| self.labels.iter().find(|l| l.id == id))
-                            .map(|l| truncate_chars(&l.text, 9))
+                            .map(|l| truncate_chars(&l.text, 8))
                             .unwrap_or_else(|| "Nhãn".to_string());
                         ui.menu_button(
                             egui::RichText::new(lbl_text)
@@ -1371,241 +1932,377 @@ impl ZaloLiteApp {
                         .find(|l| l.id == lid)
                         .map(|l| l.conversations.iter().map(|s| s.as_str()).collect())
                 });
-                let list_height = (ui.available_height() - 40.0).max(120.0);
+                let footer_h = if self.sync_in_flight { 74.0 } else { 42.0 };
+                let total_h = ui.available_height();
+                let list_height = (total_h - footer_h).max(120.0);
                 let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-                egui::ScrollArea::vertical()
-                    .max_height(list_height)
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        let mut shown_any = false;
-                        for c in &self.conversations {
-                            match self.conv_filter {
-                                ConvFilter::All => {
-                                    if c.archived {
-                                        continue;
-                                    }
-                                }
-                                ConvFilter::Unread => {
-                                    if c.archived || c.unread_count <= 0 {
-                                        continue;
-                                    }
-                                }
-                                ConvFilter::Archived => {
-                                    if !c.archived {
-                                        continue;
-                                    }
-                                }
-                            }
-                            if let Some(ref allowed) = label_threads {
-                                if !allowed.contains(c.thread_id.as_str()) {
-                                    continue;
-                                }
-                            }
-                            if !q.is_empty()
-                                && !c.name.to_lowercase().contains(&q)
-                                && !c.thread_id.contains(&q)
-                            {
-                                continue;
-                            }
-                            shown_any = true;
-                            let is_active = self
-                                .active_thread
-                                .as_ref()
-                                .map(|(t, id, _)| *t == c.thread_type && *id == c.thread_id)
-                                .unwrap_or(false);
 
-                            let row_w = ui.available_width();
-                            let (row_rect, row_resp) = ui.allocate_exact_size(
-                                egui::vec2(row_w, 58.0),
-                                egui::Sense::click(),
-                            );
-                            let hovered =
-                                pointer_pos.map_or(false, |p| row_rect.contains(p)) && ui.is_enabled();
-                            let bg = if is_active {
-                                C_PRIMARY_SOFT
-                            } else if hovered {
-                                C_ELEVATED
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            };
-                            if bg != egui::Color32::TRANSPARENT {
-                                ui.painter().rect_filled(row_rect, 10.0, bg);
-                            }
-                            if is_active {
-                                let bar = egui::Rect::from_min_size(
-                                    egui::pos2(row_rect.left(), row_rect.center().y - 13.0),
-                                    egui::vec2(3.0, 26.0),
-                                );
-                                ui.painter().rect_filled(bar, 2.0, C_NAV_BLUE);
-                            }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(sidebar_inner_w, list_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(sidebar_inner_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt("conv_list_scroll")
+                            .max_width(sidebar_inner_w)
+                            .auto_shrink([false; 2])
+                            .show(ui, |ui| {
+                                let mut shown_any = false;
+                                let row_w = ui.available_width().min(sidebar_inner_w - 4.0);
+                                for c in &self.conversations {
+                                    match self.conv_filter {
+                                        ConvFilter::All => {
+                                            if c.archived {
+                                                continue;
+                                            }
+                                        }
+                                        ConvFilter::Unread => {
+                                            if c.archived || c.unread_count <= 0 {
+                                                continue;
+                                            }
+                                        }
+                                        ConvFilter::Archived => {
+                                            if !c.archived {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref allowed) = label_threads {
+                                        if !allowed.contains(c.thread_id.as_str()) {
+                                            continue;
+                                        }
+                                    }
+                                    if !q.is_empty()
+                                        && !c.name.to_lowercase().contains(&q)
+                                        && !c.thread_id.contains(&q)
+                                    {
+                                        continue;
+                                    }
+                                    shown_any = true;
+                                    let is_active = self
+                                        .active_thread
+                                        .as_ref()
+                                        .map(|(t, id, _)| *t == c.thread_type && *id == c.thread_id)
+                                        .unwrap_or(false);
 
-                            let inner = row_rect.shrink2(egui::vec2(8.0, 8.0));
-                            ui.allocate_new_ui(
-                                egui::UiBuilder::new().max_rect(inner),
-                                |ui| {
-                                    ui.horizontal(|ui| {
-                                        theme::draw_avatar(
-                                            ui,
-                                            &c.name,
-                                            40.0,
-                                            c.thread_type == 1,
-                                            None,
+                                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                                        egui::vec2(row_w, 60.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let hovered = pointer_pos.map_or(false, |p| row_rect.contains(p))
+                                        && ui.is_enabled();
+                                    let bg = if is_active {
+                                        C_PRIMARY_SOFT
+                                    } else if hovered {
+                                        C_ELEVATED
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+                                    if bg != egui::Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(row_rect, 10.0, bg);
+                                    }
+                                    if is_active {
+                                        let bar = egui::Rect::from_min_size(
+                                            egui::pos2(row_rect.left(), row_rect.center().y - 13.0),
+                                            egui::vec2(3.0, 26.0),
                                         );
-                                        ui.add_space(4.0);
-                                        ui.vertical(|ui| {
-                                            ui.set_width(ui.available_width());
-                                            // Top line: right-aligned timestamp first so long Vietnamese names truncate cleanly
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.colored_label(
-                                                        if c.unread_count > 0 {
-                                                            C_PRIMARY
-                                                        } else {
-                                                            C_MUTED
-                                                        },
-                                                        egui::RichText::new(format_ts(
-                                                            c.last_message_ts,
-                                                        ))
-                                                        .size(11.0),
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::left_to_right(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            if c.pinned {
-                                                                let (pr, _) = ui.allocate_exact_size(
-                                                                    egui::vec2(12.0, 12.0),
-                                                                    egui::Sense::hover(),
-                                                                );
-                                                                icons::paint_icon(
-                                                                    ui.painter(),
-                                                                    pr.center(),
-                                                                    11.0,
-                                                                    Icon::Pin,
-                                                                    C_PRIMARY,
-                                                                );
-                                                            }
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&c.name)
-                                                                        .strong()
-                                                                        .size(13.6)
-                                                                        .color(if is_active {
-                                                                            C_TEXT
-                                                                        } else {
-                                                                            C_TEXT
-                                                                        }),
-                                                                )
-                                                                .truncate(),
-                                                            );
-                                                        },
-                                                    );
-                                                },
-                                            );
+                                        ui.painter().rect_filled(bar, 2.0, C_NAV_BLUE);
+                                    }
 
-                                            // Bottom line: unread badge & mute icon on right, truncated preview on left
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if c.unread_count > 0 {
-                                                        let badge = if c.unread_count > 99 {
-                                                            "99+".to_string()
-                                                        } else {
-                                                            c.unread_count.to_string()
-                                                        };
-                                                        theme::badge_pill(
-                                                            ui,
-                                                            &badge,
-                                                            if c.muted { C_MUTED } else { C_BADGE },
+                                    let inner = row_rect.shrink2(egui::vec2(8.0, 8.0));
+                                    ui.allocate_new_ui(
+                                        egui::UiBuilder::new().max_rect(inner),
+                                        |ui| {
+                                            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+                                            ui.spacing_mut().interact_size.y = 18.0;
+                                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                                            ui.horizontal(|ui| {
+                                                theme::draw_avatar(
+                                                    ui,
+                                                    &c.name,
+                                                    40.0,
+                                                    c.thread_type == 1,
+                                                    None,
+                                                );
+                                                let text_col_w = ui.available_width().max(60.0);
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(text_col_w, inner.height()),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.set_max_width(text_col_w);
+                                                        let ts_txt = format_ts(c.last_message_ts);
+                                                        ui.allocate_ui_with_layout(
+                                                            egui::vec2(text_col_w, 20.0),
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.colored_label(
+                                                                    if c.unread_count > 0 {
+                                                                        C_PRIMARY
+                                                                    } else {
+                                                                        C_MUTED
+                                                                    },
+                                                                    egui::RichText::new(ts_txt)
+                                                                        .size(11.0),
+                                                                );
+                                                                ui.with_layout(
+                                                                    egui::Layout::left_to_right(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        ui.set_max_width(
+                                                                            ui.available_width(),
+                                                                        );
+                                                                        if c.pinned {
+                                                                            let (pr, _) = ui
+                                                                                .allocate_exact_size(
+                                                                                    egui::vec2(
+                                                                                        12.0, 12.0,
+                                                                                    ),
+                                                                                    egui::Sense::hover(),
+                                                                                );
+                                                                            icons::paint_icon(
+                                                                                ui.painter(),
+                                                                                pr.center(),
+                                                                                11.0,
+                                                                                Icon::Pin,
+                                                                                C_PRIMARY,
+                                                                            );
+                                                                        }
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    &c.name,
+                                                                                )
+                                                                                .strong()
+                                                                                .size(13.6)
+                                                                                .color(C_TEXT),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                    },
+                                                                );
+                                                            },
                                                         );
-                                                    }
-                                                    if c.muted {
-                                                        let (mr, _) = ui.allocate_exact_size(
-                                                            egui::vec2(13.0, 13.0),
-                                                            egui::Sense::hover(),
-                                                        );
-                                                        icons::paint_icon(
-                                                            ui.painter(),
-                                                            mr.center(),
-                                                            11.0,
-                                                            Icon::Mute,
-                                                            C_MUTED,
-                                                        );
-                                                    }
-                                                    ui.with_layout(
-                                                        egui::Layout::left_to_right(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            let preview_txt = if c.last_message_preview.is_empty() {
-                                                                "Chưa có tin nhắn"
-                                                            } else {
-                                                                c.last_message_preview.as_str()
-                                                            };
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(preview_txt)
-                                                                        .size(12.2)
-                                                                        .color(if c.unread_count > 0 {
-                                                                            C_TEXT
+
+                                                        ui.allocate_ui_with_layout(
+                                                            egui::vec2(text_col_w, 18.0),
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if c.unread_count > 0 {
+                                                                    let badge =
+                                                                        if c.unread_count > 99 {
+                                                                            "99+".to_string()
                                                                         } else {
-                                                                            C_SUBTEXT
-                                                                        }),
-                                                                )
-                                                                .truncate(),
-                                                            );
-                                                        },
-                                                    );
-                                                },
-                                            );
-                                        });
+                                                                            c.unread_count
+                                                                                .to_string()
+                                                                        };
+                                                                    theme::badge_pill(
+                                                                        ui,
+                                                                        &badge,
+                                                                        if c.muted {
+                                                                            C_MUTED
+                                                                        } else {
+                                                                            C_BADGE
+                                                                        },
+                                                                    );
+                                                                }
+                                                                if c.muted {
+                                                                    let (mr, _) = ui
+                                                                        .allocate_exact_size(
+                                                                            egui::vec2(13.0, 13.0),
+                                                                            egui::Sense::hover(),
+                                                                        );
+                                                                    icons::paint_icon(
+                                                                        ui.painter(),
+                                                                        mr.center(),
+                                                                        11.0,
+                                                                        Icon::Mute,
+                                                                        C_MUTED,
+                                                                    );
+                                                                }
+                                                                ui.with_layout(
+                                                                    egui::Layout::left_to_right(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        ui.set_max_width(
+                                                                            ui.available_width(),
+                                                                        );
+                                                                        let preview_txt = if c
+                                                                            .last_message_preview
+                                                                            .is_empty()
+                                                                        {
+                                                                            "Chưa có tin nhắn"
+                                                                        } else {
+                                                                            c.last_message_preview
+                                                                                .as_str()
+                                                                        };
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    preview_txt,
+                                                                                )
+                                                                                .size(12.2)
+                                                                                .color(
+                                                                                    if c.unread_count
+                                                                                        > 0
+                                                                                    {
+                                                                                        C_TEXT
+                                                                                    } else {
+                                                                                        C_SUBTEXT
+                                                                                    },
+                                                                                ),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                    },
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        },
+                                    );
+
+                                    if hovered {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if row_resp.clicked() {
+                                        clicked_conv = Some((
+                                            c.thread_type,
+                                            c.thread_id.clone(),
+                                            c.name.clone(),
+                                        ));
+                                    }
+                                    row_resp.context_menu(|ui| {
+                                        let pin_lbl = if c.pinned { "Bỏ ghim hội thoại" } else { "Ghim hội thoại" };
+                                        if ui.button(pin_lbl).clicked() {
+                                            sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "pin", !c.pinned));
+                                            ui.close_menu();
+                                        }
+                                        let mute_lbl = if c.muted { "Bật thông báo" } else { "Tắt thông báo" };
+                                        if ui.button(mute_lbl).clicked() {
+                                            sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "mute", !c.muted));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Đánh dấu chưa đọc").clicked() {
+                                            sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "unread", true));
+                                            ui.close_menu();
+                                        }
+                                        let arch_lbl = if c.archived { "Bỏ lưu trữ" } else { "Lưu trữ hội thoại" };
+                                        if ui.button(arch_lbl).clicked() {
+                                            sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "archive", !c.archived));
+                                            ui.close_menu();
+                                        }
                                     });
-                                },
-                            );
+                                    ui.add_space(2.0);
+                                }
 
-                            if row_resp.clicked() {
-                                clicked_conv =
-                                    Some((c.thread_type, c.thread_id.clone(), c.name.clone()));
-                            }
-                            ui.add_space(2.0);
-                        }
+                                if !shown_any {
+                                    ui.add_space(28.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.colored_label(
+                                            C_MUTED,
+                                            egui::RichText::new("Không có hội thoại phù hợp.")
+                                                .small(),
+                                        );
+                                    });
+                                }
+                            });
+                    },
+                );
 
-                        if !shown_any {
-                            ui.add_space(28.0);
-                            ui.vertical_centered(|ui| {
-                                ui.colored_label(
-                                    C_MUTED,
-                                    egui::RichText::new("Không có hội thoại phù hợp.").small(),
+                // Dedicated bottom sync footer (shows persistent sync progress + Cancel when active)
+                ui.allocate_ui_with_layout(
+                    egui::vec2(sidebar_inner_w, (total_h - list_height).max(36.0)),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        ui.separator();
+                        if let Some(status_msg) = self.sync_status_text.clone() {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(status_msg).size(11.0).color(C_PRIMARY),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if theme::ghost_button(ui, "Hủy").clicked() {
+                                            self.api.cancel_sync();
+                                            self.sync_status_text =
+                                                Some("Đang hủy đồng bộ...".to_string());
+                                        }
+                                    },
                                 );
                             });
                         }
-                    });
-
-                // Compact bottom sync footer
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    ui.horizontal(|ui| {
-                        if theme::secondary_button(ui, "Đồng bộ 14 ngày").clicked() {
-                            self.start_sync_recent_messages(ctx, 14);
-                        }
-                        if ghost_button(ui, "Cập nhật danh bạ").clicked() {
-                            self.toast("Đang đồng bộ danh bạ & nhóm...");
-                            self.spawn_task(ctx, |api, tx| match api.sync_contacts() {
-                                Ok((f, g)) => {
-                                    let _ = tx.send(UiEvent::Toast(format!(
-                                        "Đã đồng bộ {f} bạn bè, {g} nhóm."
-                                    )));
-                                    let _ = tx.send(UiEvent::ContactsSynced);
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(UiEvent::Toast(format!("Lỗi đồng bộ: {e}")));
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(!self.sync_in_flight, |ui| {
+                                let sync_lbl = if self.sync_in_flight {
+                                    "Đang đồng bộ..."
+                                } else {
+                                    "Đồng bộ 14 ngày"
+                                };
+                                if theme::secondary_button(ui, sync_lbl).clicked() {
+                                    self.start_sync_recent_messages(ctx, 14);
                                 }
                             });
-                        }
-                    });
-                });
+                            if ghost_button(ui, "Cập nhật danh bạ").clicked() {
+                                self.toast("Đang đồng bộ danh bạ & nhóm...");
+                                self.spawn_task(ctx, |api, tx| match api.sync_contacts() {
+                                    Ok((f, g)) => {
+                                        let _ = tx.send(UiEvent::Toast(format!(
+                                            "Đã đồng bộ {f} bạn bè, {g} nhóm."
+                                        )));
+                                        let _ = tx.send(UiEvent::ContactsSynced);
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(UiEvent::Toast(format!(
+                                            "Lỗi đồng bộ: {e}"
+                                        )));
+                                    }
+                                });
+                            }
+                        });
+                    },
+                );
             });
+
+        if let Some((tt, tid, op, val)) = sidebar_ctx_action {
+            self.spawn_task(ctx, move |api, tx| {
+                let res = match op {
+                    "pin" => api.toggle_pin(tt, &tid, val).map(|p| {
+                        if p { "Đã ghim hội thoại." } else { "Đã bỏ ghim." }
+                    }),
+                    "mute" => api.toggle_mute(tt, &tid, val).map(|m| {
+                        if m { "Đã tắt thông báo." } else { "Đã bật thông báo." }
+                    }),
+                    "unread" => api.mark_unread(tt, &tid).map(|()| "Đã đánh dấu chưa đọc."),
+                    "archive" => api.toggle_archive(tt, &tid, val).map(|()| {
+                        if val { "Đã lưu trữ." } else { "Đã bỏ lưu trữ." }
+                    }),
+                    _ => Ok(""),
+                };
+                match res {
+                    Ok(msg) => {
+                        let _ = tx.send(UiEvent::ContactsSynced);
+                        if !msg.is_empty() {
+                            let _ = tx.send(UiEvent::Toast(msg.to_string()));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::Toast(e));
+                    }
+                }
+            });
+        }
 
         if let Some((tt, tid, name)) = clicked_conv {
             self.select_conversation(ctx, tt, tid, name);
@@ -1613,8 +2310,15 @@ impl ZaloLiteApp {
     }
 
     fn render_chat_panel(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F)) {
+        if self.active_thread.is_some()
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F))
+        {
             self.show_msg_search = !self.show_msg_search;
+            if self.show_msg_search {
+                self.focus_search_next_frame = true;
+            } else {
+                self.msg_search_submitted = false;
+            }
         }
 
         if self.active_thread.is_none() {
@@ -1840,15 +2544,47 @@ impl ZaloLiteApp {
                         .clicked()
                         {
                             self.drawer.open = !self.drawer.open;
-                            if self.drawer.open && self.drawer.tab == DrawerTab::Media {
-                                let tid = active_tid.clone();
-                                let kind = self.drawer.media_kind.clone();
-                                self.spawn_task(ctx, move |api, tx| {
-                                    if let Ok(items) = api.get_shared_media(active_tt, &tid, &kind)
-                                    {
-                                        let _ = tx.send(UiEvent::SharedMedia { kind, items });
-                                    }
-                                });
+                            if self.drawer.open {
+                                if self.drawer.rename_input.is_empty() {
+                                    self.drawer.rename_input = active_name.clone();
+                                }
+                                if self.drawer.alias_input.is_empty() {
+                                    self.drawer.alias_input = active_name.clone();
+                                }
+                                if active_tt == 1 && !self.group_members.contains_key(&active_tid) {
+                                    let gid = active_tid.clone();
+                                    self.spawn_task(ctx, move |api, tx| {
+                                        if let Ok(members) = api.get_group_members(&gid) {
+                                            let _ = tx.send(UiEvent::GroupMembers {
+                                                group_id: gid,
+                                                members,
+                                            });
+                                        }
+                                    });
+                                }
+                                if self.drawer.tab == DrawerTab::Media {
+                                    let tid = active_tid.clone();
+                                    let kind = self.drawer.media_kind.clone();
+                                    self.spawn_task(ctx, move |api, tx| {
+                                        if let Ok(items) =
+                                            api.get_shared_media(active_tt, &tid, &kind)
+                                        {
+                                            let _ = tx.send(UiEvent::SharedMedia { kind, items });
+                                        }
+                                    });
+                                } else if self.drawer.tab == DrawerTab::Board {
+                                    let tid = active_tid.clone();
+                                    self.spawn_task(ctx, move |api, tx| {
+                                        if active_tt == 1 {
+                                            if let Ok(items) = api.get_group_board(&tid) {
+                                                let _ = tx.send(UiEvent::GroupBoard(items));
+                                            }
+                                        }
+                                        if let Ok(rems) = api.get_reminders(active_tt, &tid) {
+                                            let _ = tx.send(UiEvent::Reminders(rems));
+                                        }
+                                    });
+                                }
                             }
                         }
 
@@ -1881,6 +2617,11 @@ impl ZaloLiteApp {
                         .clicked()
                         {
                             self.show_msg_search = !self.show_msg_search;
+                            if self.show_msg_search {
+                                self.focus_search_next_frame = true;
+                            } else {
+                                self.msg_search_submitted = false;
+                            }
                         }
                     });
                 });
@@ -1902,7 +2643,13 @@ impl ZaloLiteApp {
                                         .hint_text("Nhập từ khóa tìm tin nhắn...")
                                         .desired_width(250.0),
                                 );
-                                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                if self.focus_search_next_frame {
+                                    r.request_focus();
+                                    self.focus_search_next_frame = false;
+                                }
+                                if (r.has_focus() || r.lost_focus())
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
                                     trigger = true;
                                 }
                                 ui.checkbox(&mut self.msg_search_global, "Tất cả hội thoại");
@@ -1921,33 +2668,44 @@ impl ZaloLiteApp {
                                 .clicked()
                                 {
                                     self.show_msg_search = false;
+                                    self.msg_search_submitted = false;
                                 }
                             });
                         });
 
-                    if trigger && !self.msg_search_query.trim().is_empty() {
+                    if trigger {
                         let q = self.msg_search_query.trim().to_string();
-                        let scope = if self.msg_search_global {
-                            None
+                        if q.is_empty() {
+                            self.toast("Vui lòng nhập từ khóa tìm kiếm.");
                         } else {
-                            Some((active_tt, active_tid.clone()))
-                        };
-                        self.spawn_task(ctx, move |api, tx| {
-                            let sref = scope.as_ref().map(|(t, id)| (*t, id.as_str()));
-                            match api.search_messages(&q, sref) {
-                                Ok(res) => {
-                                    let _ = tx.send(UiEvent::SearchResults(res));
+                            self.msg_search_loading = true;
+                            self.msg_search_submitted = true;
+                            let scope = if self.msg_search_global {
+                                None
+                            } else {
+                                Some((active_tt, active_tid.clone()))
+                            };
+                            self.spawn_task(ctx, move |api, tx| {
+                                let sref = scope.as_ref().map(|(t, id)| (*t, id.as_str()));
+                                match api.search_messages(&q, sref) {
+                                    Ok(res) => {
+                                        let _ = tx.send(UiEvent::SearchResults(res));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(UiEvent::SearchResults(Vec::new()));
+                                        let _ = tx.send(UiEvent::Toast(e));
+                                    }
                                 }
-                                Err(e) => {
-                                    let _ = tx.send(UiEvent::Toast(e));
-                                }
-                            }
-                        });
+                            });
+                        }
                     }
 
-                    if !self.msg_search_results.is_empty() {
+                    if self.msg_search_loading {
+                        ui.add_space(4.0);
+                        ui.colored_label(C_SUBTEXT, egui::RichText::new("Đang tìm tin nhắn...").small());
+                    } else if !self.msg_search_results.is_empty() {
                         ui.add_space(6.0);
-                        let mut jump: Option<(i32, String, String)> = None;
+                        let mut jump: Option<(i32, String, String, String, i64)> = None;
                         egui::Frame::NONE
                             .fill(C_BG_CANVAS)
                             .stroke(egui::Stroke::new(1.0_f32, C_BORDER_SOFT))
@@ -1956,27 +2714,65 @@ impl ZaloLiteApp {
                             .show(ui, |ui| {
                                 egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
                                     for r in &self.msg_search_results {
+                                        let snippet = if !r.text.is_empty() {
+                                            &r.text
+                                        } else {
+                                            &r.file_name
+                                        };
                                         let line = format!(
                                             "[{}] {} ({}): {}",
                                             r.conv_name,
                                             r.sender_name,
                                             format_ts(r.ts),
-                                            truncate_chars(&r.text, 70)
+                                            truncate_chars(snippet, 70)
                                         );
                                         if ui.selectable_label(false, line).clicked() {
                                             jump = Some((
                                                 r.thread_type,
                                                 r.thread_id.clone(),
                                                 r.conv_name.clone(),
+                                                r.msg_id.clone(),
+                                                r.ts,
                                             ));
                                         }
                                     }
                                 });
                             });
-                        if let Some((tt, tid, name)) = jump {
-                            self.select_conversation(ctx, tt, tid, name);
+                        if let Some((tt, tid, name, msg_id, ts)) = jump {
+                            let same_thread = self
+                                .active_thread
+                                .as_ref()
+                                .map(|(at, aid, _)| *at == tt && aid == &tid)
+                                .unwrap_or(false);
+                            if !same_thread {
+                                self.select_conversation(ctx, tt, tid.clone(), name);
+                            }
+                            self.spawn_task(ctx, move |api, tx| {
+                                match api.get_messages_around(tt, &tid, ts, MAX_UI_MESSAGES as i32) {
+                                    Ok((messages, has_more)) => {
+                                        let _ = tx.send(UiEvent::Messages {
+                                            thread_type: tt,
+                                            thread_id: tid,
+                                            messages,
+                                            prepend: false,
+                                            has_more,
+                                            jump_msg_id: Some(msg_id),
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(UiEvent::Toast(e));
+                                    }
+                                }
+                            });
                             self.show_msg_search = false;
                         }
+                    } else if self.msg_search_submitted {
+                        ui.add_space(4.0);
+                        ui.colored_label(
+                            C_MUTED,
+                            egui::RichText::new("Không tìm thấy tin nhắn phù hợp trong lịch sử cục bộ.")
+                                .small(),
+                        );
                     }
                 }
             });
@@ -1990,8 +2786,11 @@ impl ZaloLiteApp {
                     .inner_margin(egui::Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
-                // Pending Ctrl+V pasted image preview bar (supports optional caption + Enter/Esc)
+                // Pending Ctrl+V pasted image preview bar (only cancel on Esc when no overlay/modal is open)
                 if self.pending_paste_image.is_some()
+                    && !self.is_any_modal_open()
+                    && !self.show_msg_search
+                    && !self.show_emoji_popover
                     && ctx.input(|i| i.key_pressed(egui::Key::Escape))
                 {
                     self.pending_paste_image = None;
@@ -2162,10 +2961,15 @@ impl ZaloLiteApp {
                             ui.add_space(4.0);
                             if let Some((uid, name)) = picked {
                                 let label = format!("@{name}");
-                                self.composer_text.truncate(at_byte);
-                                self.composer_text.push_str(&label);
-                                self.composer_text.push(' ');
+                                // Replace only `@<query>` up to next whitespace/newline instead of truncating trailing text.
+                                let token_end = self.composer_text[at_byte..]
+                                    .find(char::is_whitespace)
+                                    .map(|rel| at_byte + rel)
+                                    .unwrap_or(self.composer_text.len());
+                                let replacement = format!("{label} ");
+                                self.composer_text.replace_range(at_byte..token_end, &replacement);
                                 self.pending_mentions.push((uid, label));
+                                self.focus_composer_next_frame = true;
                             }
                         }
                     }
@@ -2216,7 +3020,63 @@ impl ZaloLiteApp {
                         ui.add_space(4.0);
                         if let Some(full) = chosen {
                             self.composer_text = full;
+                            self.focus_composer_next_frame = true;
                         }
+                    }
+                }
+
+                // Quick Emoji Picker popover right above composer toolbar
+                if self.show_emoji_popover {
+                    const QUICK_EMOJIS: &[&str] = &[
+                        "👍", "❤", "😂", "😊", "😍", "😢", "😭", "😡", "😮", "🙏",
+                        "🔥", "🎉", "👌", "🤝", "✨", "💯", "😅", "🤔", "👏", "😎",
+                    ];
+                    let mut picked_emoji: Option<&str> = None;
+                    let mut close_emoji = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    egui::Frame::NONE
+                        .fill(C_ELEVATED)
+                        .stroke(egui::Stroke::new(1.0_f32, C_BORDER))
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                for &em in QUICK_EMOJIS {
+                                    if ui
+                                        .add_sized(
+                                            [28.0, 26.0],
+                                            egui::Button::new(egui::RichText::new(em).size(15.0))
+                                                .fill(egui::Color32::TRANSPARENT)
+                                                .stroke(egui::Stroke::NONE)
+                                                .corner_radius(6.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked_emoji = Some(em);
+                                    }
+                                }
+                                if icons::icon_button(
+                                    ui,
+                                    Icon::Close,
+                                    11.0,
+                                    egui::vec2(24.0, 24.0),
+                                    C_MUTED,
+                                    false,
+                                    "Đóng bảng Emoji",
+                                )
+                                .clicked()
+                                {
+                                    close_emoji = true;
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                    if let Some(em) = picked_emoji {
+                        self.composer_text.push_str(em);
+                        self.focus_composer_next_frame = true;
+                    }
+                    if close_emoji {
+                        self.show_emoji_popover = false;
                     }
                 }
 
@@ -2228,6 +3088,22 @@ impl ZaloLiteApp {
                     ui.horizontal(|ui| {
                         if icons::icon_button(
                             ui,
+                            Icon::Emoji,
+                            16.0,
+                            egui::vec2(28.0, 26.0),
+                            C_SUBTEXT,
+                            self.show_emoji_popover,
+                            "Chèn Emoji nhanh",
+                        )
+                        .clicked()
+                        {
+                            self.show_emoji_popover = !self.show_emoji_popover;
+                            if self.show_emoji_popover {
+                                self.focus_composer_next_frame = true;
+                            }
+                        }
+                        if icons::icon_button(
+                            ui,
                             Icon::Attach,
                             16.0,
                             egui::vec2(28.0, 26.0),
@@ -2236,38 +3112,34 @@ impl ZaloLiteApp {
                             "Gửi Ảnh, Video hoặc Tệp (tối đa 5 tệp, ≤25MB)",
                         )
                         .clicked()
+                            && !self.file_picker_open
                         {
-                            if let Some(paths) = rfd::FileDialog::new()
-                                .add_filter(
-                                    "Ảnh, Video & Tệp",
-                                    &[
-                                        "png", "jpg", "jpeg", "gif", "webp", "mp4", "mov", "webm",
-                                        "mkv", "pdf", "doc", "docx", "xls", "xlsx", "zip", "txt",
-                                    ],
-                                )
-                                .add_filter("Tất cả tệp", &["*"])
-                                .pick_files()
-                            {
-                                let limited: Vec<_> = paths.into_iter().take(5).collect();
-                                self.toast(format!("Đang gửi {} tệp...", limited.len()));
-                                let tid = active_tid.clone();
-                                self.spawn_task(ctx, move |api, tx| {
-                                    for p in limited {
-                                        match api.send_attachment(active_tt, &tid, &p) {
-                                            Ok(name) => {
-                                                let _ = tx.send(UiEvent::Toast(format!(
-                                                    "Đã gửi {name}"
-                                                )));
-                                            }
-                                            Err(e) => {
-                                                let _ = tx.send(UiEvent::Toast(format!(
-                                                    "Gửi tệp lỗi: {e}"
-                                                )));
-                                            }
-                                        }
-                                    }
+                            self.file_picker_open = true;
+                            let gen = self.thread_gen.load(Ordering::Relaxed);
+                            let tid = active_tid.clone();
+                            let tx = self.tx.clone();
+                            let ctx_bg = ctx.clone();
+                            thread::spawn(move || {
+                                let paths = rfd::FileDialog::new()
+                                    .add_filter(
+                                        "Ảnh, Video & Tệp",
+                                        &[
+                                            "png", "jpg", "jpeg", "gif", "webp", "mp4", "mov",
+                                            "webm", "mkv", "pdf", "doc", "docx", "xls", "xlsx",
+                                            "zip", "txt",
+                                        ],
+                                    )
+                                    .add_filter("Tất cả tệp", &["*"])
+                                    .pick_files()
+                                    .unwrap_or_default();
+                                let _ = tx.send(UiEvent::FilePickerReady {
+                                    gen,
+                                    thread_type: active_tt,
+                                    thread_id: tid,
+                                    paths,
                                 });
-                            }
+                                ctx_bg.request_repaint();
+                            });
                         }
                         if icons::icon_button(
                             ui,
@@ -2334,42 +3206,94 @@ impl ZaloLiteApp {
                     ui.add_space(4.0);
 
                     // Unified rounded input card with integrated Send pill
-                    let enter_no_shift = ui.input(|i| {
-                        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                    let composer_id = egui::Id::new("chat_composer");
+                    // Read non-repeat plain Enter + IME Commit BEFORE TextEdit runs; return_key(Shift+Enter)
+                    // prevents egui TextEdit from inserting a stray newline in the middle of the sentence.
+                    // `is_ime_busy` takes the egui context write lock, so it MUST be read before
+                    // `ctx.input` (which holds the read lock) or the UI thread self-deadlocks.
+                    let ime_busy_flag = sw_host::is_ime_busy(ctx);
+                    let (plain_enter, ime_commit) = ctx.input(|i| {
+                        let ime = ime_busy_flag
+                            || i.events.iter().any(|e| {
+                                matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(_)))
+                            });
+                        let enter = i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::Key {
+                                    key: egui::Key::Enter,
+                                    pressed: true,
+                                    repeat: false,
+                                    modifiers,
+                                    ..
+                                } if !modifiers.shift && !modifiers.ctrl && !modifiers.alt
+                            )
+                        });
+                        (enter, ime)
                     });
-                    // Detect Ctrl+V BEFORE TextEdit so focused TextEdit does not swallow image paste.
-                    let ctrl_v = ctx.input(|i| {
-                        ((i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::V))
-                            || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-                    });
-                    if ctrl_v {
-                        match win_clip::read_clipboard_image() {
-                            Ok(Some(img)) => {
-                                let texture = if img.preview_width > 0 && img.preview_height > 0 {
-                                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                                        [img.preview_width as usize, img.preview_height as usize],
-                                        &img.preview_rgba,
-                                    );
-                                    Some(ctx.load_texture(
-                                        "pending_paste_preview",
-                                        color_img,
-                                        egui::TextureOptions::LINEAR,
-                                    ))
-                                } else {
-                                    None
-                                };
-                                self.pending_paste_image = Some(PendingPasteImage {
-                                    file_name: img.file_name,
-                                    bytes: img.bytes,
-                                    width: img.width,
-                                    height: img.height,
-                                    texture,
-                                });
-                                ctx.request_repaint();
+                    // Detect Ctrl+V (including egui-winit ActionRequested::Paste on image-only clipboards)
+                    // only when no modal/search is active and read clipboard off the UI thread.
+                    let paste_signal = sw_host::take_platform_paste_signal(ctx);
+                    let any_modal = self.is_any_modal_open();
+                    let composer_focused = ctx.memory(|m| m.has_focus(composer_id));
+                    let ctrl_v = !any_modal
+                        && !self.show_msg_search
+                        && (composer_focused || !ctx.wants_keyboard_input())
+                        && (paste_signal
+                            || ctx.input(|i| {
+                                ((i.modifiers.ctrl || i.modifiers.command)
+                                    && i.key_pressed(egui::Key::V))
+                                    || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                            }));
+                    if ctrl_v && !self.clipboard_reading {
+                        self.clipboard_reading = true;
+                        let gen = self.thread_gen.load(Ordering::Relaxed);
+                        let tid = active_tid.clone();
+                        let tx = self.tx.clone();
+                        let ctx_bg = ctx.clone();
+                        thread::spawn(move || {
+                            match win_clip::read_clipboard_image() {
+                                Ok(Some(img)) => {
+                                    let _ = tx.send(UiEvent::ClipboardImageReady {
+                                        gen,
+                                        thread_type: active_tt,
+                                        thread_id: tid,
+                                        file_name: img.file_name,
+                                        mime: img.mime,
+                                        width: img.width,
+                                        height: img.height,
+                                        bytes: img.bytes,
+                                    });
+                                }
+                                Ok(None) => {
+                                    // Reset clipboard_reading cleanly when clipboard holds plain text.
+                                    let _ = tx.send(UiEvent::ClipboardImageReady {
+                                        gen,
+                                        thread_type: active_tt,
+                                        thread_id: tid,
+                                        file_name: String::new(),
+                                        mime: String::new(),
+                                        width: 0,
+                                        height: 0,
+                                        bytes: Vec::new(),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(UiEvent::ClipboardImageReady {
+                                        gen,
+                                        thread_type: active_tt,
+                                        thread_id: tid,
+                                        file_name: String::new(),
+                                        mime: String::new(),
+                                        width: 0,
+                                        height: 0,
+                                        bytes: Vec::new(),
+                                    });
+                                    let _ = tx.send(UiEvent::Toast(e));
+                                }
                             }
-                            Ok(None) => {}
-                            Err(e) => self.toast(e),
-                        }
+                            ctx_bg.request_repaint();
+                        });
                     }
 
                     egui::Frame::NONE
@@ -2381,15 +3305,24 @@ impl ZaloLiteApp {
                             ui.horizontal(|ui| {
                                 let te = ui.add(
                                     egui::TextEdit::multiline(&mut self.composer_text)
+                                        .id(composer_id)
                                         .frame(false)
                                         .desired_rows(1)
+                                        .return_key(Some(egui::KeyboardShortcut::new(
+                                            egui::Modifiers::SHIFT,
+                                            egui::Key::Enter,
+                                        )))
                                         .desired_width((ui.available_width() - 56.0).max(160.0))
                                         .hint_text(if self.pending_paste_image.is_some() {
                                             "Nhập chú thích cho ảnh (tùy chọn), Enter để gửi, Esc để hủy..."
                                         } else {
-                                            "Nhập tin nhắn... (@ tag, Ctrl+V dán ảnh, Enter gửi)"
+                                            "Nhập tin nhắn... (Enter gửi, Shift+Enter xuống dòng, @ tag)"
                                         }),
                                 );
+                                if self.focus_composer_next_frame {
+                                    te.request_focus();
+                                    self.focus_composer_next_frame = false;
+                                }
                                 if te.changed() && !self.composer_text.trim().is_empty() {
                                     let should_ping = self
                                         .last_typing_sent
@@ -2403,12 +3336,14 @@ impl ZaloLiteApp {
                                         });
                                     }
                                 }
-                                if (te.has_focus() || self.pending_paste_image.is_some())
-                                    && enter_no_shift
+                                let paste_enter_allowed = self.pending_paste_image.is_some()
+                                    && !any_modal
+                                    && !self.show_msg_search
+                                    && (te.has_focus() || !ctx.wants_keyboard_input());
+                                if (te.has_focus() || paste_enter_allowed)
+                                    && plain_enter
+                                    && !ime_commit
                                 {
-                                    if self.composer_text.ends_with('\n') {
-                                        self.composer_text.pop();
-                                    }
                                     send_now = true;
                                 }
                                 ui.with_layout(
@@ -2448,28 +3383,50 @@ impl ZaloLiteApp {
                         });
                 });
 
-                // Drag-and-drop files onto the chat window
+                // Drag-and-drop files onto the chat window (guarded by online state + visual cue)
+                let hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+                if hovered_files && can_send {
+                    ui.colored_label(
+                        C_PRIMARY,
+                        egui::RichText::new("Thả tệp vào đây để gửi (tối đa 5 tệp, ≤25 MB)")
+                            .small()
+                            .strong(),
+                    );
+                }
                 let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
                     i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
                 });
                 if !dropped.is_empty() {
-                    let tid = active_tid.clone();
-                    let count = dropped.len().min(5);
-                    self.toast(format!("Đang gửi {count} tệp kéo thả..."));
-                    self.spawn_task(ctx, move |api, tx| {
-                        for p in dropped.into_iter().take(5) {
-                            if let Err(e) = api.send_attachment(active_tt, &tid, &p) {
-                                let _ = tx.send(UiEvent::Toast(format!("Gửi tệp lỗi: {e}")));
-                            }
+                    if !can_send {
+                        self.toast("Không thể gửi tệp khi đang mất kết nối Zalo.");
+                    } else {
+                        let tid = active_tid.clone();
+                        let total = dropped.len();
+                        let count = total.min(5);
+                        if total > 5 {
+                            self.toast("Chỉ gửi tối đa 5 tệp mỗi lần (đã chọn 5 tệp đầu).");
+                        } else {
+                            self.toast(format!("Đang gửi {count} tệp kéo thả..."));
                         }
-                    });
+                        self.spawn_task(ctx, move |api, tx| {
+                            for p in dropped.into_iter().take(5) {
+                                if let Err(e) = api.send_attachment(active_tt, &tid, &p) {
+                                    let _ = tx.send(UiEvent::Toast(format!("Gửi tệp lỗi: {e}")));
+                                }
+                            }
+                        });
+                    }
                 }
 
-                if send_now {
+                if send_now && can_send {
+                    self.show_emoji_popover = false;
+                    self.focus_composer_next_frame = true;
                     if let Some(pasted) = self.pending_paste_image.take() {
                         let tid = active_tid.clone();
                         let caption = self.composer_text.trim().to_string();
+                        let saved_caption = self.composer_text.clone();
                         self.composer_text.clear();
+                        self.composer_drafts.remove(&(active_tt, tid.clone()));
                         self.pending_mentions.clear();
                         self.toast("Đang gửi ảnh dán từ clipboard...");
                         self.spawn_task(ctx, move |api, tx| {
@@ -2477,7 +3434,7 @@ impl ZaloLiteApp {
                                 active_tt,
                                 &tid,
                                 &pasted.file_name,
-                                "image/png",
+                                &pasted.mime,
                                 &pasted.bytes,
                                 pasted.width,
                                 pasted.height,
@@ -2487,6 +3444,22 @@ impl ZaloLiteApp {
                                     let _ = tx.send(UiEvent::Toast("Đã gửi ảnh clipboard.".into()));
                                 }
                                 Err(e) => {
+                                    if !saved_caption.trim().is_empty() {
+                                        let _ = tx.send(UiEvent::RestoreDraft {
+                                            thread_type: active_tt,
+                                            thread_id: tid.clone(),
+                                            text: saved_caption,
+                                        });
+                                    }
+                                    let _ = tx.send(UiEvent::RestorePasteImage {
+                                        thread_type: active_tt,
+                                        thread_id: tid,
+                                        file_name: pasted.file_name,
+                                        mime: pasted.mime,
+                                        width: pasted.width,
+                                        height: pasted.height,
+                                        bytes: pasted.bytes,
+                                    });
                                     let _ = tx.send(UiEvent::Toast(format!("Gửi ảnh dán lỗi: {e}")));
                                 }
                             }
@@ -2506,6 +3479,8 @@ impl ZaloLiteApp {
             )
             .show(ctx, |ui| {
                 let mut load_older = false;
+                let mut jump_to_latest = false;
+                let mut retry_image_url: Option<String> = None;
                 let mut copy_text: Option<String> = None;
                 let mut action_reply: Option<(String, String, String)> = None;
                 let mut action_react: Option<(String, String)> = None;
@@ -2514,21 +3489,33 @@ impl ZaloLiteApp {
                 let mut action_forward: Option<String> = None;
                 let mut action_lightbox: Option<String> = None;
                 let mut images_to_fetch: Vec<String> = Vec::new();
+                self.visible_image_urls.clear();
                 let mut close_menu_requested = ctx.input(|i| i.key_pressed(egui::Key::Escape));
                 let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
                 let any_pointer_pressed = ctx.input(|i| i.pointer.any_pressed());
                 let feed_clip = ui.clip_rect();
-                let max_bubble_w = (ui.available_width() * 0.68).clamp(240.0, 540.0);
+                let feed_w = ui.available_width().max(240.0);
+                let max_bubble_w = (feed_w * 0.68).clamp(240.0, 540.0);
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false; 2])
-                    .stick_to_bottom(true)
+                    .stick_to_bottom(!self.is_viewing_history_window)
                     .show(ui, |ui| {
+                        // Clamp inner row width to the visible viewport (minus floating scrollbar gap)
+                        // so a wider item elsewhere in the ScrollArea never shifts self-bubbles off-screen.
+                        let row_avail_w = ui.available_width().min((feed_w - 8.0).max(200.0));
                         if self.has_more_history {
                             ui.vertical_centered(|ui| {
-                                if theme::secondary_button(ui, "Tải thêm tin cũ").clicked() {
-                                    load_older = true;
-                                }
+                                ui.add_enabled_ui(!self.loading_older_history, |ui| {
+                                    let lbl = if self.loading_older_history {
+                                        "Đang tải tin cũ..."
+                                    } else {
+                                        "Tải thêm tin cũ"
+                                    };
+                                    if theme::secondary_button(ui, lbl).clicked() {
+                                        load_older = true;
+                                    }
+                                });
                             });
                             ui.add_space(10.0);
                         }
@@ -2537,7 +3524,7 @@ impl ZaloLiteApp {
                         let msg_count = self.messages.len();
 
                         for idx in 0..msg_count {
-                            let m = &self.messages[idx];
+                            let m = self.messages[idx].clone();
                             let day_label = format_day(m.ts);
                             let day_changed = !day_label.is_empty() && day_label != last_day;
                             if day_changed {
@@ -2549,7 +3536,7 @@ impl ZaloLiteApp {
                                     C_SUBTEXT,
                                 );
                                 let day_pill_w = day_galley.size().x + 26.0;
-                                let day_spacer = ((ui.available_width() - day_pill_w) * 0.5).max(0.0);
+                                let day_spacer = ((row_avail_w - day_pill_w) * 0.5).max(0.0);
                                 ui.horizontal(|ui| {
                                     ui.add_space(day_spacer);
                                     egui::Frame::NONE
@@ -2672,7 +3659,7 @@ impl ZaloLiteApp {
                             ui.horizontal_top(|ui| {
                                 if m.is_self {
                                     let total_w = (self_content_w + 26.0).min(max_bubble_w);
-                                    let spacer = (ui.available_width() - total_w - 4.0).max(0.0);
+                                    let spacer = (row_avail_w - total_w - 4.0).max(0.0);
                                     ui.add_space(spacer);
                                 } else if active_tt == 1 {
                                     if is_group_start {
@@ -2687,7 +3674,11 @@ impl ZaloLiteApp {
                                     }
                                 }
 
-                                let (bubble_bg, bubble_border) = if m.deleted {
+                                let is_highlighted = self.highlight_msg_id.as_deref()
+                                    == Some(m.msg_id.as_str());
+                                let (bubble_bg, bubble_border) = if is_highlighted {
+                                    (C_PRIMARY_SOFT, C_PRIMARY)
+                                } else if m.deleted {
                                     (C_SURFACE, C_BORDER_SOFT)
                                 } else if m.is_self {
                                     (C_SELF_BUBBLE, C_SELF_BORDER)
@@ -2782,13 +3773,10 @@ impl ZaloLiteApp {
                                                     }
 
                                                     if !m.text.is_empty() && m.kind != "sticker" {
-                                                        ui.label(
-                                                            egui::RichText::new(&m.text)
-                                                                .color(C_TEXT),
-                                                        );
+                                                        render_message_text_with_links(ui, &m.text);
                                                     }
 
-                                                    // Inline image / sticker thumbnail via bounded LRU cache
+                                                    // Inline image / sticker thumbnail via pinned visible + LRU cache
                                                     let img_url = if !m.thumb.is_empty() {
                                                         m.thumb.as_str()
                                                     } else if m.kind == "image"
@@ -2802,6 +3790,8 @@ impl ZaloLiteApp {
                                                     if (m.kind == "image" || m.kind == "sticker")
                                                         && img_url.starts_with("https://")
                                                     {
+                                                        self.visible_image_urls
+                                                            .insert(img_url.to_string());
                                                         if let Some(tex) =
                                                             self.image_cache.get(img_url)
                                                         {
@@ -2840,6 +3830,25 @@ impl ZaloLiteApp {
                                                                 action_lightbox =
                                                                     Some(full.to_string());
                                                             }
+                                                        } else if self.is_image_failed_cooling(img_url)
+                                                        {
+                                                            ui.horizontal(|ui| {
+                                                                ui.colored_label(
+                                                                    C_MUTED,
+                                                                    egui::RichText::new(
+                                                                        "Không tải được ảnh",
+                                                                    )
+                                                                    .small(),
+                                                                );
+                                                                if theme::ghost_button(
+                                                                    ui, "Thử lại",
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    retry_image_url =
+                                                                        Some(img_url.to_string());
+                                                                }
+                                                            });
                                                         } else {
                                                             images_to_fetch
                                                                 .push(img_url.to_string());
@@ -2910,6 +3919,24 @@ impl ZaloLiteApp {
                                                             egui::RichText::new(&m.file_name)
                                                                 .small(),
                                                         );
+                                                    } else if m.text.is_empty()
+                                                        && !img_url.starts_with("https://")
+                                                        && !m.url.starts_with("https://")
+                                                    {
+                                                        let fallback_lbl = match m.kind.as_str() {
+                                                            "sticker" => "[Sticker]",
+                                                            "video" => "[Video]",
+                                                            "voice" => "[Tin nhắn thoại]",
+                                                            "card" => "[Danh thiếp]",
+                                                            "image" => "[Hình ảnh]",
+                                                            _ => "[Tin nhắn]",
+                                                        };
+                                                        ui.colored_label(
+                                                            C_MUTED,
+                                                            egui::RichText::new(fallback_lbl)
+                                                                .small()
+                                                                .italics(),
+                                                        );
                                                     }
 
                                                     if !m.reactions.is_empty() {
@@ -2953,12 +3980,16 @@ impl ZaloLiteApp {
                                     .response;
 
                                 bubble_rect_opt = Some(bubble_resp.rect);
+                                if self.scroll_to_msg_id.as_deref() == Some(m.msg_id.as_str()) {
+                                    bubble_resp.scroll_to_me(Some(egui::Align::Center));
+                                    self.scroll_to_msg_id = None;
+                                }
                             });
 
-                            // Zero-jitter Overlay Hover Action Pill + Floating ••• Menu
+                            // Zero-jitter Overlay Hover Action Pill + 6-Reaction Picker + Floating ••• Menu
                             if let Some(b_rect) = bubble_rect_opt {
                                 if !m.deleted && b_rect.intersects(feed_clip) {
-                                    let pill_size = egui::vec2(116.0, 28.0);
+                                    let pill_size = egui::vec2(142.0, 28.0);
                                     let pill_x = if m.is_self {
                                         (b_rect.left() - pill_size.x + 8.0)
                                             .max(feed_clip.left() + 6.0)
@@ -2974,7 +4005,11 @@ impl ZaloLiteApp {
                                         b_rect.expand(6.0).union(pill_rect.expand(6.0));
                                     let menu_open =
                                         self.active_msg_menu.as_deref() == Some(m.msg_id.as_str());
+                                    let react_picker_open =
+                                        self.active_reaction_picker.as_deref()
+                                            == Some(m.msg_id.as_str());
                                     let hovered = menu_open
+                                        || react_picker_open
                                         || pointer_pos
                                             .map_or(false, |p| hover_zone.contains(p));
 
@@ -3060,6 +4095,25 @@ impl ZaloLiteApp {
                                                         }
                                                         if icons::icon_button(
                                                             ui,
+                                                            Icon::Emoji,
+                                                            13.5,
+                                                            egui::vec2(24.0, 22.0),
+                                                            C_SUBTEXT,
+                                                            react_picker_open,
+                                                            "Chọn thêm biểu cảm (6 loại)",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.active_msg_menu = None;
+                                                            if react_picker_open {
+                                                                self.active_reaction_picker = None;
+                                                            } else {
+                                                                self.active_reaction_picker =
+                                                                    Some(m.msg_id.clone());
+                                                            }
+                                                        }
+                                                        if icons::icon_button(
+                                                            ui,
                                                             Icon::More,
                                                             13.5,
                                                             egui::vec2(24.0, 22.0),
@@ -3069,6 +4123,7 @@ impl ZaloLiteApp {
                                                         )
                                                         .clicked()
                                                         {
+                                                            self.active_reaction_picker = None;
                                                             if menu_open {
                                                                 self.active_msg_menu = None;
                                                             } else {
@@ -3080,6 +4135,57 @@ impl ZaloLiteApp {
                                                 });
                                         })
                                         .response;
+
+                                        if react_picker_open {
+                                            let screen = ctx.content_rect();
+                                            let picker_w = 290.0_f32;
+                                            let picker_pos = egui::pos2(
+                                                (pill_resp.rect.center().x - picker_w * 0.5)
+                                                    .clamp(8.0, screen.right() - picker_w - 8.0),
+                                                (pill_resp.rect.top() - 38.0)
+                                                    .max(feed_clip.top() + 4.0),
+                                            );
+                                            let react_resp = egui::Area::new(egui::Id::new((
+                                                "msg_react_picker",
+                                                &m.msg_id,
+                                            )))
+                                            .order(egui::Order::Tooltip)
+                                            .fixed_pos(picker_pos)
+                                            .show(ctx, |ui| {
+                                                egui::Frame::NONE
+                                                    .fill(C_ELEVATED)
+                                                    .stroke(egui::Stroke::new(1.0_f32, C_BORDER))
+                                                    .corner_radius(14.0)
+                                                    .inner_margin(egui::Margin::symmetric(8, 4))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                                            for (code, label) in REACTIONS {
+                                                                if theme::pill_tab(ui, false, label)
+                                                                    .clicked()
+                                                                {
+                                                                    action_react = Some((
+                                                                        m.msg_id.clone(),
+                                                                        (*code).to_string(),
+                                                                    ));
+                                                                    close_menu_requested = true;
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                            })
+                                            .response;
+
+                                            if any_pointer_pressed {
+                                                if let Some(p) = pointer_pos {
+                                                    if !react_resp.rect.contains(p)
+                                                        && !pill_resp.rect.contains(p)
+                                                    {
+                                                        close_menu_requested = true;
+                                                    }
+                                                }
+                                            }
+                                        }
 
                                         if menu_open {
                                             let screen = ctx.content_rect();
@@ -3192,6 +4298,15 @@ impl ZaloLiteApp {
                             ui.add_space(if is_group_end { 10.0 } else { 3.0 });
                         }
 
+                        if self.is_viewing_history_window {
+                            ui.add_space(6.0);
+                            ui.vertical_centered(|ui| {
+                                if theme::primary_button(ui, "↓ Về tin nhắn mới nhất").clicked() {
+                                    jump_to_latest = true;
+                                }
+                            });
+                        }
+
                         if self.scroll_to_bottom {
                             ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                             self.scroll_to_bottom = false;
@@ -3200,8 +4315,13 @@ impl ZaloLiteApp {
 
                 if close_menu_requested {
                     self.active_msg_menu = None;
+                    self.active_reaction_picker = None;
                 }
 
+                if let Some(u) = retry_image_url {
+                    self.failed_image_urls.remove(&u);
+                    self.request_inline_image(ctx, &u);
+                }
                 for url in images_to_fetch {
                     self.request_inline_image(ctx, &url);
                 }
@@ -3210,11 +4330,12 @@ impl ZaloLiteApp {
                 }
                 if let Some(r) = action_reply {
                     self.reply_target = Some(r);
+                    self.focus_composer_next_frame = true;
                     ctx.request_repaint();
                 }
                 if let Some(txt) = copy_text {
                     ctx.copy_text(txt);
-                    self.toast("Đã sao chép tin nhắn.");
+                    self.toast("Đã sao chép nội dung.");
                 }
                 if let Some(mid) = action_forward {
                     self.forward_msg_id = Some(mid);
@@ -3238,46 +4359,69 @@ impl ZaloLiteApp {
                     });
                 }
                 if let Some(mid) = action_delete {
-                    let tid = active_tid.clone();
-                    self.spawn_task(ctx, move |api, tx| {
-                        match api.delete_message(active_tt, &tid, &mid) {
-                            Ok(()) => {
-                                let _ = tx.send(UiEvent::DeletedLocal { msg_id: mid });
-                                let _ = tx.send(UiEvent::Toast("Đã xóa tin nhắn ở phía bạn.".into()));
-                            }
-                            Err(e) => {
-                                let _ = tx.send(UiEvent::Toast(format!("Xóa lỗi: {e}")));
-                            }
-                        }
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Xóa tin nhắn?".to_string(),
+                        body: "Tin nhắn này sẽ bị xóa khỏi thiết bị của bạn (người khác vẫn thấy).".to_string(),
+                        confirm_label: "Xóa ở phía tôi".to_string(),
+                        is_danger: true,
+                        action: PendingConfirmAction::DeleteMessage(mid),
                     });
                 }
                 if let Some(mid) = action_undo {
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Thu hồi tin nhắn?".to_string(),
+                        body: "Thu hồi tin nhắn này cho mọi người trong cuộc trò chuyện?".to_string(),
+                        confirm_label: "Thu hồi".to_string(),
+                        is_danger: true,
+                        action: PendingConfirmAction::UndoMessage(mid),
+                    });
+                }
+                if jump_to_latest {
                     let tid = active_tid.clone();
+                    self.highlight_msg_id = None;
                     self.spawn_task(ctx, move |api, tx| {
-                        match api.undo_message(active_tt, &tid, &mid) {
-                            Ok(()) => {
-                                let _ = tx.send(UiEvent::Undo { global_msg_id: mid });
+                        match api.get_messages(active_tt, &tid, None, MAX_UI_MESSAGES as i32) {
+                            Ok((messages, has_more)) => {
+                                let _ = tx.send(UiEvent::Messages {
+                                    thread_type: active_tt,
+                                    thread_id: tid,
+                                    messages,
+                                    prepend: false,
+                                    has_more,
+                                    jump_msg_id: None,
+                                });
                             }
                             Err(e) => {
-                                let _ = tx.send(UiEvent::Toast(format!("Thu hồi lỗi: {e}")));
+                                let _ = tx.send(UiEvent::Toast(format!("Lỗi tải tin nhắn: {e}")));
                             }
                         }
                     });
                 }
-                if load_older {
+                if load_older && !self.loading_older_history {
                     if let Some(first) = self.messages.first() {
+                        self.loading_older_history = true;
                         let before_ts = first.ts;
                         let tid = active_tid.clone();
                         self.spawn_task(ctx, move |api, tx| {
-                            if let Ok(older) =
-                                api.get_messages(active_tt, &tid, Some(before_ts), MAX_UI_MESSAGES as i32)
-                            {
-                                let _ = tx.send(UiEvent::Messages {
-                                    thread_type: active_tt,
-                                    thread_id: tid,
-                                    messages: older,
-                                    prepend: true,
-                                });
+                            match api.get_messages(
+                                active_tt,
+                                &tid,
+                                Some(before_ts),
+                                MAX_UI_MESSAGES as i32,
+                            ) {
+                                Ok((older, has_more)) => {
+                                    let _ = tx.send(UiEvent::Messages {
+                                        thread_type: active_tt,
+                                        thread_id: tid,
+                                        messages: older,
+                                        prepend: true,
+                                        has_more,
+                                        jump_msg_id: None,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(UiEvent::Toast(format!("Tải tin cũ lỗi: {e}")));
+                                }
                             }
                         });
                     }
@@ -3307,7 +4451,9 @@ impl ZaloLiteApp {
                             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if primary_button(ui, "Tìm").clicked() || enter {
                             let phone = self.phone_input.trim().to_string();
-                            if !phone.is_empty() {
+                            if phone.is_empty() {
+                                self.toast("Vui lòng nhập số điện thoại cần tìm.");
+                            } else {
                                 self.phone_found = None;
                                 self.spawn_task(ctx, move |api, tx| {
                                     match api.find_user_by_phone(&phone) {
@@ -3496,25 +4642,41 @@ impl ZaloLiteApp {
                     });
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for s in &self.stickers {
-                                if let Some(tex) = self.image_cache.get(&s.url) {
-                                    if ui
-                                        .add(egui::ImageButton::new((tex.id(), egui::vec2(72.0, 72.0))))
-                                        .clicked()
-                                    {
-                                        send_stk = Some(s.clone());
-                                    }
-                                } else {
+                        if self.stickers.is_empty() {
+                            ui.colored_label(
+                                C_MUTED,
+                                egui::RichText::new("Nhập từ khóa (vd: hello, love, haha) để tìm Sticker.")
+                                    .small(),
+                            );
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                for s in &self.stickers {
                                     if s.url.starts_with("https://") {
-                                        fetch_urls.push(s.url.clone());
+                                        self.visible_image_urls.insert(s.url.clone());
                                     }
-                                    if ui.button(format!("#{}", s.id)).clicked() {
-                                        send_stk = Some(s.clone());
+                                    if let Some(tex) = self.image_cache.get(&s.url) {
+                                        if ui
+                                            .add(egui::ImageButton::new((
+                                                tex.id(),
+                                                egui::vec2(72.0, 72.0),
+                                            )))
+                                            .clicked()
+                                        {
+                                            send_stk = Some(s.clone());
+                                        }
+                                    } else {
+                                        if s.url.starts_with("https://")
+                                            && !self.is_image_failed_cooling(&s.url)
+                                        {
+                                            fetch_urls.push(s.url.clone());
+                                        }
+                                        if ui.button(format!("#{}", s.id)).clicked() {
+                                            send_stk = Some(s.clone());
+                                        }
                                     }
                                 }
-                            }
-                        });
+                            });
+                        }
                     });
                 });
             for u in fetch_urls {
@@ -3571,15 +4733,19 @@ impl ZaloLiteApp {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    self.spawn_task(ctx, move |api, tx| match api.create_poll(&gid, &q, &opts) {
-                        Ok(()) => {
-                            let _ = tx.send(UiEvent::Toast("Đã tạo bình chọn nhóm.".into()));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiEvent::Toast(e));
-                        }
-                    });
-                    self.show_poll_modal = false;
+                    if q.is_empty() || opts.len() < 2 {
+                        self.toast("Cần nhập câu hỏi và tối thiểu 2 lựa chọn.");
+                    } else {
+                        self.spawn_task(ctx, move |api, tx| match api.create_poll(&gid, &q, &opts) {
+                            Ok(()) => {
+                                let _ = tx.send(UiEvent::Toast("Đã tạo bình chọn nhóm.".into()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(e));
+                            }
+                        });
+                        self.show_poll_modal = false;
+                    }
                 }
             } else {
                 self.show_poll_modal = open;
@@ -3664,15 +4830,19 @@ impl ZaloLiteApp {
                 if let Some((tt, tid, _)) = self.active_thread.clone() {
                     let link = self.link_url.trim().to_string();
                     let msg = self.link_msg.trim().to_string();
-                    self.spawn_task(ctx, move |api, tx| match api.send_link(tt, &tid, &link, &msg) {
-                        Ok(()) => {
-                            let _ = tx.send(UiEvent::Toast("Đã gửi liên kết.".into()));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiEvent::Toast(e));
-                        }
-                    });
-                    self.show_link_modal = false;
+                    if !link.starts_with("http://") && !link.starts_with("https://") {
+                        self.toast("Đường dẫn phải bắt đầu bằng http:// hoặc https://");
+                    } else {
+                        self.spawn_task(ctx, move |api, tx| match api.send_link(tt, &tid, &link, &msg) {
+                            Ok(()) => {
+                                let _ = tx.send(UiEvent::Toast("Đã gửi liên kết.".into()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(e));
+                            }
+                        });
+                        self.show_link_modal = false;
+                    }
                 }
             } else {
                 self.show_link_modal = open;
@@ -3680,7 +4850,7 @@ impl ZaloLiteApp {
         }
     }
 
-    /// Downloads a full-resolution image via `/api/media/proxy` into the in-app Lightbox.
+    /// Downloads a full-resolution image via Zalo CDN into the in-app Lightbox.
     fn open_lightbox(&mut self, ctx: &egui::Context, url: String) {
         self.lightbox.open_url(url.clone());
         self.spawn_task(ctx, move |api, tx| {
@@ -3698,11 +4868,21 @@ impl ZaloLiteApp {
                         });
                     }
                     Err(e) => {
-                        let _ = tx.send(UiEvent::Toast(format!("Giải mã ảnh lỗi: {e}")));
+                        let msg = format!("Giải mã ảnh lỗi: {e}");
+                        let _ = tx.send(UiEvent::LightboxImageFailed {
+                            url,
+                            error: msg.clone(),
+                        });
+                        let _ = tx.send(UiEvent::Toast(msg));
                     }
                 },
                 Err(e) => {
-                    let _ = tx.send(UiEvent::Toast(format!("Tải ảnh lỗi: {e}")));
+                    let msg = format!("Tải ảnh lỗi: {e}");
+                    let _ = tx.send(UiEvent::LightboxImageFailed {
+                        url,
+                        error: msg.clone(),
+                    });
+                    let _ = tx.send(UiEvent::Toast(msg));
                 }
             }
         });
@@ -3729,8 +4909,21 @@ impl ZaloLiteApp {
             .get(&active_tid)
             .cloned()
             .unwrap_or_default();
+        let own_id = self
+            .state
+            .account
+            .as_ref()
+            .map(|a| a.user_id.as_str())
+            .unwrap_or("");
 
-        let actions = render_info_drawer(ctx, &mut self.drawer, &conv, &members, &self.conversations);
+        let actions = render_info_drawer(
+            ctx,
+            &mut self.drawer,
+            &conv,
+            &members,
+            &self.conversations,
+            own_id,
+        );
         for action in actions {
             match action {
                 DrawerAction::LoadSharedMedia(kind) => {
@@ -3820,13 +5013,23 @@ impl ZaloLiteApp {
                     });
                 }
                 DrawerAction::RemoveGroupMember(uid) => {
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Xóa thành viên khỏi nhóm?".to_string(),
+                        body: "Thành viên này sẽ bị mời khỏi nhóm ngay lập tức.".to_string(),
+                        confirm_label: "Mời khỏi nhóm".to_string(),
+                        is_danger: true,
+                        action: PendingConfirmAction::RemoveGroupMember(uid),
+                    });
+                }
+                DrawerAction::RefreshGroupMembers => {
                     let gid = active_tid.clone();
-                    self.spawn_task(ctx, move |api, tx| match api.remove_group_members(&gid, &[uid]) {
-                        Ok(()) => {
-                            if let Ok(members) = api.get_group_members(&gid) {
-                                let _ = tx.send(UiEvent::GroupMembers { group_id: gid, members });
-                            }
-                            let _ = tx.send(UiEvent::Toast("Đã mời thành viên khỏi nhóm.".into()));
+                    self.spawn_task(ctx, move |api, tx| match api.refresh_group_members(&gid) {
+                        Ok(members) => {
+                            let _ = tx.send(UiEvent::GroupMembers {
+                                group_id: gid,
+                                members,
+                            });
+                            let _ = tx.send(UiEvent::Toast("Đã làm mới danh sách thành viên.".into()));
                         }
                         Err(e) => {
                             let _ = tx.send(UiEvent::Toast(e));
@@ -3966,17 +5169,12 @@ impl ZaloLiteApp {
                     });
                 }
                 DrawerAction::LockPoll(poll_id) => {
-                    let gid = active_tid.clone();
-                    self.spawn_task(ctx, move |api, tx| match api.lock_poll(poll_id) {
-                        Ok(()) => {
-                            if let Ok(items) = api.get_group_board(&gid) {
-                                let _ = tx.send(UiEvent::GroupBoard(items));
-                            }
-                            let _ = tx.send(UiEvent::Toast("Đã khóa bình chọn.".into()));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiEvent::Toast(e));
-                        }
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Khóa bình chọn?".to_string(),
+                        body: "Sau khi khóa, thành viên sẽ không thể bỏ phiếu nữa.".to_string(),
+                        confirm_label: "Khóa bình chọn".to_string(),
+                        is_danger: true,
+                        action: PendingConfirmAction::LockPoll(poll_id),
                     });
                 }
                 DrawerAction::LoadReminders => {
@@ -4005,17 +5203,12 @@ impl ZaloLiteApp {
                     });
                 }
                 DrawerAction::RemoveReminder(rid) => {
-                    let tid = active_tid.clone();
-                    self.spawn_task(ctx, move |api, tx| match api.remove_reminder(active_tt, &tid, &rid) {
-                        Ok(()) => {
-                            if let Ok(items) = api.get_reminders(active_tt, &tid) {
-                                let _ = tx.send(UiEvent::Reminders(items));
-                            }
-                            let _ = tx.send(UiEvent::Toast("Đã xóa nhắc hẹn.".into()));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiEvent::Toast(e));
-                        }
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Xóa nhắc hẹn?".to_string(),
+                        body: "Nhắc hẹn này sẽ bị xóa khỏi cuộc trò chuyện.".to_string(),
+                        confirm_label: "Xóa nhắc hẹn".to_string(),
+                        is_danger: true,
+                        action: PendingConfirmAction::RemoveReminder(rid),
                     });
                 }
                 DrawerAction::ChangeFriendAlias(alias) => {
@@ -4035,27 +5228,31 @@ impl ZaloLiteApp {
                     }
                 }
                 DrawerAction::RemoveFriend(uid) => {
-                    self.spawn_task(ctx, move |api, tx| match api.remove_friend(&uid) {
-                        Ok(()) => {
-                            let _ = tx.send(UiEvent::Toast("Đã hủy kết bạn.".into()));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiEvent::Toast(e));
-                        }
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Hủy kết bạn?".to_string(),
+                        body: "Bạn sẽ không còn là bạn bè với người dùng này.".to_string(),
+                        confirm_label: "Hủy kết bạn".to_string(),
+                        is_danger: true,
+                        action: PendingConfirmAction::RemoveFriend(uid),
                     });
                 }
                 DrawerAction::SetBlockUser(uid, blocked) => {
-                    self.spawn_task(ctx, move |api, tx| match api.set_block_user(&uid, blocked) {
-                        Ok(()) => {
-                            let _ = tx.send(UiEvent::Toast(if blocked {
-                                "Đã chặn người dùng.".into()
-                            } else {
-                                "Đã bỏ chặn người dùng.".into()
-                            }));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiEvent::Toast(e));
-                        }
+                    let title = if blocked {
+                        "Chặn người dùng này?"
+                    } else {
+                        "Bỏ chặn người dùng này?"
+                    };
+                    let body = if blocked {
+                        "Người này sẽ không thể gửi tin nhắn hoặc gọi cho bạn."
+                    } else {
+                        "Cho phép người dùng này liên lạc lại với bạn."
+                    };
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        confirm_label: if blocked { "Chặn" } else { "Bỏ chặn" }.to_string(),
+                        is_danger: blocked,
+                        action: PendingConfirmAction::SetBlockUser(uid, blocked),
                     });
                 }
                 DrawerAction::OpenLightbox(url) => {
@@ -4151,7 +5348,17 @@ impl ZaloLiteApp {
             .unwrap_or("Zalo");
         let is_online = self.state.status == "online";
 
-        if let Some(action) = render_nav_rail(ctx, self.active_nav, total_unread, account_name, is_online) {
+        let pending_contacts_badge =
+            self.contacts.incoming_requests.len() + self.contacts.group_invites.len();
+        if let Some(action) = render_nav_rail(
+            ctx,
+            self.active_nav,
+            total_unread,
+            pending_contacts_badge,
+            self.settings_modal.open,
+            account_name,
+            is_online,
+        ) {
             match action {
                 NavRailAction::SwitchNav(nav) => {
                     self.active_nav = nav;
@@ -4203,24 +5410,40 @@ impl ZaloLiteApp {
         }
     }
 
-    /// Loads own profile info and My QR code image asynchronously.
+    /// Loads own profile info and My QR code image asynchronously, reporting errors cleanly.
     fn load_profile_and_qr(&self, ctx: &egui::Context) {
         self.spawn_task(ctx, |api, tx| {
-            if let Ok(profile) = api.get_own_profile() {
+            if let Err(e) = api.get_own_profile().map(|profile| {
                 let _ = tx.send(UiEvent::OwnProfileLoaded(profile));
+            }) {
+                let _ = tx.send(UiEvent::Toast(format!("Không tải được hồ sơ: {e}")));
             }
-            if let Ok(qr_url) = api.get_own_qr_url() {
-                if qr_url.starts_with("https://") {
-                    if let Ok(bytes) = api.fetch_image_bytes(&qr_url) {
-                        if let Ok(img) = image::load_from_memory(&bytes) {
-                            let rgba = img.thumbnail(300, 300).to_rgba8();
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            let _ = tx.send(UiEvent::OwnQrLoaded {
-                                size,
-                                rgba: rgba.into_raw(),
-                            });
+            match api.get_own_qr_url() {
+                Ok(qr_url) if qr_url.starts_with("https://") => {
+                    match api.fetch_image_bytes(&qr_url) {
+                        Ok(bytes) => match image::load_from_memory(&bytes) {
+                            Ok(img) => {
+                                let rgba = img.thumbnail(300, 300).to_rgba8();
+                                let size = [rgba.width() as usize, rgba.height() as usize];
+                                let _ = tx.send(UiEvent::OwnQrLoaded {
+                                    size,
+                                    rgba: rgba.into_raw(),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::OwnQrFailed(format!("Giải mã QR lỗi: {e}")));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::OwnQrFailed(format!("Tải ảnh QR lỗi: {e}")));
                         }
                     }
+                }
+                Ok(_) => {
+                    let _ = tx.send(UiEvent::OwnQrFailed("URL mã QR không hợp lệ.".to_string()));
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::OwnQrFailed(e));
                 }
             }
         });
@@ -4362,7 +5585,12 @@ impl ZaloLiteApp {
 
     /// Renders the tabbed Profile / Privacy / Quick Messages / System modal.
     fn render_settings_modal_panel(&mut self, ctx: &egui::Context) {
-        let actions = render_settings_modal(ctx, &mut self.settings_modal, &self.quick_messages);
+        let actions = render_settings_modal(
+            ctx,
+            &mut self.settings_modal,
+            &self.quick_messages,
+            self.mute_notif_sound,
+        );
         for action in actions {
             match action {
                 SettingsAction::LoadProfileAndQr => {
@@ -4394,6 +5622,10 @@ impl ZaloLiteApp {
                             let _ = tx.send(UiEvent::Toast("Đã lưu cài đặt quyền riêng tư.".into()));
                         }
                         Err(e) => {
+                            // Reload server state so UI checkboxes revert cleanly on failure.
+                            if let Ok(cfg) = api.get_account_settings() {
+                                let _ = tx.send(UiEvent::PrivacySettingsLoaded(cfg));
+                            }
                             let _ = tx.send(UiEvent::Toast(e));
                         }
                     });
@@ -4422,16 +5654,12 @@ impl ZaloLiteApp {
                     });
                 }
                 SettingsAction::RemoveQuickMessage(id) => {
-                    self.spawn_task(ctx, move |api, tx| match api.remove_quick_message(id) {
-                        Ok(()) => {
-                            if let Ok(items) = api.get_quick_messages() {
-                                let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
-                            }
-                            let _ = tx.send(UiEvent::Toast("Đã xóa tin nhắn nhanh.".into()));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiEvent::Toast(e));
-                        }
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Xóa tin nhắn nhanh?".to_string(),
+                        body: "Mẫu tin nhắn nhanh này sẽ bị xóa khỏi tài khoản Zalo.".to_string(),
+                        confirm_label: "Xóa".to_string(),
+                        is_danger: true,
+                        action: PendingConfirmAction::RemoveQuickMessage(id),
                     });
                 }
                 SettingsAction::SyncContacts => {
@@ -4462,19 +5690,223 @@ impl ZaloLiteApp {
                     });
                 }
                 SettingsAction::CreateDesktopShortcut => {
-                    match resolve_project_root().and_then(|root| win_mem::create_desktop_shortcut(&root)) {
-                        Ok(path) => self.toast(format!("Đã tạo shortcut trên Desktop: {path}")),
-                        Err(e) => self.toast(e),
-                    }
+                    self.toast("Đang tạo shortcut trên Desktop...");
+                    self.spawn_task(ctx, |_api, tx| {
+                        let res = resolve_project_root()
+                            .and_then(|root| win_mem::create_desktop_shortcut(&root));
+                        match res {
+                            Ok(path) => {
+                                let _ = tx.send(UiEvent::Toast(format!(
+                                    "Đã tạo shortcut trên Desktop: {path}"
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(e));
+                            }
+                        }
+                    });
+                }
+                SettingsAction::ToggleNotifSound(muted) => {
+                    self.mute_notif_sound = muted;
+                    self.sync_notify_state(ctx);
+                    self.toast(if muted {
+                        "Đã tắt âm báo tin nhắn mới."
+                    } else {
+                        "Đã bật âm báo tin nhắn mới."
+                    });
                 }
                 SettingsAction::Logout => {
-                    self.spawn_task(ctx, |api, _| {
-                        let _ = api.logout();
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Đăng xuất tài khoản Zalo?".to_string(),
+                        body: "Phiên đăng nhập hiện tại trên máy sẽ bị xóa và bạn sẽ cần quét mã QR lại.".to_string(),
+                        confirm_label: "Đăng xuất".to_string(),
+                        is_danger: true,
+                        action: PendingConfirmAction::Logout,
                     });
                 }
                 SettingsAction::QuitApp => {
-                    self.exit_app_cleanly(ctx);
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Thoát hẳn Zalo Lite?".to_string(),
+                        body: "Ứng dụng sẽ dừng chạy ngầm dưới khay hệ thống và không nhận thông báo mới.".to_string(),
+                        confirm_label: "Thoát hẳn".to_string(),
+                        is_danger: false,
+                        action: PendingConfirmAction::QuitApp,
+                    });
                 }
+            }
+        }
+    }
+
+    /// Renders the shared confirmation modal for destructive or high-impact actions.
+    fn render_pending_confirm(&mut self, ctx: &egui::Context) {
+        let Some(cfg) = self.pending_confirm.as_ref() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        egui::Window::new(&cfg.title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(320.0);
+                ui.label(egui::RichText::new(&cfg.body).color(C_SUBTEXT));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if cfg.is_danger {
+                        if theme::danger_button(ui, &cfg.confirm_label).clicked() {
+                            confirmed = true;
+                        }
+                    } else if primary_button(ui, &cfg.confirm_label).clicked() {
+                        confirmed = true;
+                    }
+                    if theme::secondary_button(ui, "Hủy").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if confirmed {
+            if let Some(item) = self.pending_confirm.take() {
+                self.execute_confirmed_action(ctx, item.action);
+            }
+        } else if !open || cancelled {
+            self.pending_confirm = None;
+        }
+    }
+
+    fn execute_confirmed_action(&mut self, ctx: &egui::Context, action: PendingConfirmAction) {
+        match action {
+            PendingConfirmAction::Logout => {
+                self.settings_modal.open = false;
+                self.spawn_task(ctx, |api, tx| {
+                    if let Err(e) = api.logout() {
+                        let _ = tx.send(UiEvent::Toast(format!("Đăng xuất lỗi: {e}")));
+                    }
+                });
+            }
+            PendingConfirmAction::QuitApp => {
+                self.settings_modal.open = false;
+                self.exit_app_cleanly(ctx);
+            }
+            PendingConfirmAction::DeleteMessage(mid) => {
+                if let Some((active_tt, active_tid, _)) = self.active_thread.clone() {
+                    self.spawn_task(ctx, move |api, tx| {
+                        match api.delete_message(active_tt, &active_tid, &mid) {
+                            Ok(()) => {
+                                let _ = tx.send(UiEvent::DeletedLocal { msg_id: mid });
+                                let _ = tx.send(UiEvent::Toast("Đã xóa tin nhắn ở phía bạn.".into()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(format!("Xóa lỗi: {e}")));
+                            }
+                        }
+                    });
+                }
+            }
+            PendingConfirmAction::UndoMessage(mid) => {
+                if let Some((active_tt, active_tid, _)) = self.active_thread.clone() {
+                    self.spawn_task(ctx, move |api, tx| {
+                        match api.undo_message(active_tt, &active_tid, &mid) {
+                            Ok(()) => {
+                                let _ = tx.send(UiEvent::Undo { global_msg_id: mid });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(format!("Thu hồi lỗi: {e}")));
+                            }
+                        }
+                    });
+                }
+            }
+            PendingConfirmAction::RemoveGroupMember(uid) => {
+                if let Some((_, active_tid, _)) = self.active_thread.clone() {
+                    self.spawn_task(ctx, move |api, tx| match api.remove_group_members(&active_tid, &[uid]) {
+                        Ok(()) => {
+                            if let Ok(members) = api.refresh_group_members(&active_tid) {
+                                let _ = tx.send(UiEvent::GroupMembers {
+                                    group_id: active_tid,
+                                    members,
+                                });
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã mời thành viên khỏi nhóm.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+            }
+            PendingConfirmAction::RemoveFriend(uid) => {
+                self.spawn_task(ctx, move |api, tx| match api.remove_friend(&uid) {
+                    Ok(()) => {
+                        let _ = tx.send(UiEvent::ContactsSynced);
+                        let _ = tx.send(UiEvent::Toast("Đã hủy kết bạn.".into()));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::Toast(e));
+                    }
+                });
+            }
+            PendingConfirmAction::SetBlockUser(uid, blocked) => {
+                self.spawn_task(ctx, move |api, tx| match api.set_block_user(&uid, blocked) {
+                    Ok(()) => {
+                        let _ = tx.send(UiEvent::ContactsSynced);
+                        let _ = tx.send(UiEvent::Toast(if blocked {
+                            "Đã chặn người dùng.".into()
+                        } else {
+                            "Đã bỏ chặn người dùng.".into()
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::Toast(e));
+                    }
+                });
+            }
+            PendingConfirmAction::LockPoll(poll_id) => {
+                if let Some((_, gid, _)) = self.active_thread.clone() {
+                    self.spawn_task(ctx, move |api, tx| match api.lock_poll(poll_id) {
+                        Ok(()) => {
+                            if let Ok(items) = api.get_group_board(&gid) {
+                                let _ = tx.send(UiEvent::GroupBoard(items));
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã khóa bình chọn.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+            }
+            PendingConfirmAction::RemoveReminder(rid) => {
+                if let Some((active_tt, tid, _)) = self.active_thread.clone() {
+                    self.spawn_task(ctx, move |api, tx| match api.remove_reminder(active_tt, &tid, &rid) {
+                        Ok(()) => {
+                            if let Ok(items) = api.get_reminders(active_tt, &tid) {
+                                let _ = tx.send(UiEvent::Reminders(items));
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã xóa nhắc hẹn.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+            }
+            PendingConfirmAction::RemoveQuickMessage(id) => {
+                self.spawn_task(ctx, move |api, tx| match api.remove_quick_message(id) {
+                    Ok(()) => {
+                        if let Ok(items) = api.get_quick_messages() {
+                            let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
+                        }
+                        let _ = tx.send(UiEvent::Toast("Đã xóa tin nhắn nhanh.".into()));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::Toast(e));
+                    }
+                });
             }
         }
     }
@@ -4483,6 +5915,10 @@ impl ZaloLiteApp {
 impl SwApp for ZaloLiteApp {
     fn is_hidden_to_tray(&self) -> bool {
         self.hidden_to_tray
+    }
+
+    fn ensure_visible_from_os(&mut self) {
+        self.hidden_to_tray = false;
     }
 
     /// Evicts transient UI textures, message slices, drawer/modal buffers, and SQLite cache
@@ -4495,6 +5931,8 @@ impl SwApp for ZaloLiteApp {
         self.image_lru.shrink_to_fit();
         self.image_loading.clear();
         self.image_loading.shrink_to_fit();
+        self.visible_image_urls.clear();
+        self.failed_image_urls.clear();
         self.messages.clear();
         self.messages.shrink_to_fit();
         self.group_members.clear();
@@ -4520,12 +5958,16 @@ impl SwApp for ZaloLiteApp {
         if self.messages.is_empty() {
             if let Some((tt, tid, _)) = self.active_thread.clone() {
                 self.spawn_task(ctx, move |api, tx| {
-                    if let Ok(messages) = api.get_messages(tt, &tid, None, MAX_UI_MESSAGES as i32) {
+                    if let Ok((messages, has_more)) =
+                        api.get_messages(tt, &tid, None, MAX_UI_MESSAGES as i32)
+                    {
                         let _ = tx.send(UiEvent::Messages {
                             thread_type: tt,
                             thread_id: tid,
                             messages,
                             prepend: false,
+                            has_more,
+                            jump_msg_id: None,
                         });
                     }
                 });
@@ -4536,16 +5978,15 @@ impl SwApp for ZaloLiteApp {
     fn update_frame(&mut self, ctx: &egui::Context) {
         self.drain_events(ctx);
 
-        // Process System Tray menu/click commands
+        // Process System Tray menu/click commands (`on_restored_from_tray` handles SQLite reload
+        // when returning from hidden state, avoiding duplicate reloads).
         let mut quit_from_tray = false;
         if let Some(ref rx_cmd) = self.tray_rx {
-            let mut restored = false;
             let mut open_target: Option<(i32, String, String)> = None;
             while let Ok(cmd) = rx_cmd.try_recv() {
                 match cmd {
                     win_tray::TrayCommand::ShowWindow => {
                         self.hidden_to_tray = false;
-                        restored = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -4566,44 +6007,36 @@ impl SwApp for ZaloLiteApp {
             if let Some((tt, tid, name)) = open_target {
                 self.reload_conversations(ctx);
                 self.select_conversation(ctx, tt, tid, name);
-            } else if restored {
-                self.reload_conversations(ctx);
-                if let Some((tt, tid, _)) = self.active_thread.clone() {
-                    self.spawn_task(ctx, move |api, tx| {
-                        if let Ok(messages) = api.get_messages(tt, &tid, None, MAX_UI_MESSAGES as i32) {
-                            let _ = tx.send(UiEvent::Messages {
-                                thread_type: tt,
-                                thread_id: tid,
-                                messages,
-                                prepend: false,
-                            });
-                        }
-                    });
-                }
             }
         }
         if quit_from_tray {
+            append_error_log("exit", "quit_from_tray=true");
             self.exit_app_cleanly(ctx);
             return;
         }
 
-        // Intercept window Close (X) -> silently hide to System Tray unless force-quit was requested.
+        // Intercept window Close (X) -> silently hide to System Tray unless force-quit or no tray.
         let force_exit = self.force_quit || win_tray::is_force_quit_requested();
         if ctx.input(|i| i.viewport().close_requested()) {
-            if force_exit {
+            if force_exit || self.tray.is_none() {
+                append_error_log(
+                    "exit",
+                    &format!(
+                        "close_requested caused exit (force_exit={}, tray_none={})",
+                        force_exit,
+                        self.tray.is_none()
+                    ),
+                );
                 self.exit_app_cleanly(ctx);
                 return;
             }
-            if self.tray.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.hidden_to_tray = true;
-                self.sync_notify_state(ctx);
-                self.last_ram_trim = Instant::now();
-                win_mem::trim_current_process();
-                win_mem::trim_process_by_pid(self._backend_proc.child_pid());
-                return;
-            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
+            self.sync_notify_state(ctx);
+            self.last_ram_trim = Instant::now();
+            win_mem::trim_current_process();
+            return;
         }
 
         // Skip expensive UI layout while hidden in System Tray (tray commands above still wake us).
@@ -4643,10 +6076,22 @@ impl SwApp for ZaloLiteApp {
             self.render_modals(ctx);
             self.render_phase1_modals(ctx);
             self.render_settings_modal_panel(ctx);
+            self.render_pending_confirm(ctx);
+        }
+
+        if let Some(until) = self.typing_until {
+            let now = Instant::now();
+            if now < until {
+                ctx.request_repaint_after(until - now);
+            } else {
+                self.typing_until = None;
+            }
         }
 
         if let Some(until) = self.toast_until {
-            if Instant::now() < until {
+            let now = Instant::now();
+            if now < until {
+                ctx.request_repaint_after(until - now);
                 egui::Area::new(egui::Id::new("toast_overlay"))
                     .order(egui::Order::Tooltip)
                     .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -18.0])
@@ -4664,6 +6109,57 @@ impl SwApp for ZaloLiteApp {
                 self.toast_until = None;
             }
         }
+    }
+}
+
+/// Renders chat message text while turning inline `http://` / `https://` URLs into clickable links.
+fn render_message_text_with_links(ui: &mut egui::Ui, text: &str) {
+    if !text.contains("http://") && !text.contains("https://") {
+        ui.add(egui::Label::new(egui::RichText::new(text).color(C_TEXT)).selectable(true));
+        return;
+    }
+    for line in text.split('\n') {
+        if !line.contains("http://") && !line.contains("https://") {
+            ui.add(egui::Label::new(egui::RichText::new(line).color(C_TEXT)).selectable(true));
+            continue;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let mut rest = line;
+            while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+                if pos > 0 {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&rest[..pos]).color(C_TEXT))
+                            .selectable(true),
+                    );
+                }
+                let after = &rest[pos..];
+                let end = after
+                    .find(|c: char| c.is_whitespace())
+                    .unwrap_or(after.len());
+                let raw_url = &after[..end];
+                let clean_url = raw_url.trim_end_matches(|c: char| {
+                    matches!(c, '.' | ',' | ';' | ')' | ']' | '!' | '?')
+                });
+                let trailing = &raw_url[clean_url.len()..];
+                ui.hyperlink_to(
+                    egui::RichText::new(clean_url).color(C_PRIMARY),
+                    clean_url,
+                );
+                if !trailing.is_empty() {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(trailing).color(C_TEXT))
+                            .selectable(true),
+                    );
+                }
+                rest = &after[end..];
+            }
+            if !rest.is_empty() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(rest).color(C_TEXT)).selectable(true),
+                );
+            }
+        });
     }
 }
 
@@ -4847,12 +6343,90 @@ fn run_self_check() {
                         && rt_unclean_detected
                         && rt_other_clean
                         && rt_clean_ok;
+                    let base_media = zalo::store::IncomingMessage {
+                        thread_type: 1,
+                        thread_id: "__selfcheck_gid__".to_string(),
+                        msg_id: String::new(),
+                        cli_msg_id: "1".to_string(),
+                        sender_id: "12345".to_string(),
+                        sender_name: "Tester".to_string(),
+                        ts: 1_765_550_010_000,
+                        is_self: false,
+                        kind: "text".to_string(),
+                        text: String::new(),
+                        url: String::new(),
+                        thumb: String::new(),
+                        file_name: String::new(),
+                        deleted: false,
+                        quote: None,
+                        msg_type: "1".to_string(),
+                        ttl: 0,
+                        raw_json: "{}".to_string(),
+                    };
+                    let mut m_img = base_media.clone();
+                    m_img.msg_id = "__sc_img__".into();
+                    m_img.kind = "image".into();
+                    m_img.url = "https://f1.zdn.vn/pic.jpg".into();
+                    let mut m_vid = base_media.clone();
+                    m_vid.msg_id = "__sc_vid__".into();
+                    m_vid.ts = 1_765_550_020_000;
+                    m_vid.kind = "video".into();
+                    m_vid.url = "https://f1.zdn.vn/clip.mp4".into();
+                    let mut m_voice = base_media.clone();
+                    m_voice.msg_id = "__sc_voice__".into();
+                    m_voice.ts = 1_765_550_030_000;
+                    m_voice.kind = "voice".into();
+                    m_voice.url = "https://f1.zdn.vn/voice.aac".into();
+                    let mut m_link = base_media;
+                    m_link.msg_id = "__sc_link__".into();
+                    m_link.ts = 1_765_550_040_000;
+                    m_link.kind = "link".into();
+                    m_link.url = "https://zalo.me".into();
+                    let _ = store.save_synced_batch(
+                        "__selfcheck_acc__",
+                        &touches,
+                        &[m_img, m_vid, m_voice, m_link],
+                    );
+                    let media_plural_ok = store
+                        .get_shared_media("__selfcheck_acc__", 1, "__selfcheck_gid__", "images", 50)
+                        .map(|v| v.len() == 1 && v[0].msg_id == "__sc_img__")
+                        .unwrap_or(false)
+                        && store
+                            .get_shared_media("__selfcheck_acc__", 1, "__selfcheck_gid__", "files", 50)
+                            .map(|v| v.len() == 2)
+                            .unwrap_or(false)
+                        && store
+                            .get_shared_media("__selfcheck_acc__", 1, "__selfcheck_gid__", "links", 50)
+                            .map(|v| v.len() == 1 && v[0].msg_id == "__sc_link__")
+                            .unwrap_or(false)
+                        && store
+                            .get_shared_media("__selfcheck_acc__", 1, "__selfcheck_gid__", "image", 50)
+                            .map(|v| v.len() == 1)
+                            .unwrap_or(false)
+                        && store
+                            .get_shared_media("__selfcheck_acc__", 1, "__selfcheck_gid__", "invalid_kind", 50)
+                            .is_err();
+                    let around_ok = store
+                        .get_messages_around("__selfcheck_acc__", 1, "__selfcheck_gid__", 1_765_550_020_000, 10)
+                        .map(|(msgs, has_more)| !has_more && msgs.len() == 5 && msgs.iter().any(|m| m.msg_id == "__sc_vid__"))
+                        .unwrap_or(false)
+                        && store
+                            .get_messages_around("__selfcheck_acc__", 1, "__missing_gid__", 0, 5)
+                            .map(|(msgs, has_more)| !has_more && msgs.is_empty())
+                            .unwrap_or(false);
                     store.checkpoint_truncate();
                     let _ = std::fs::remove_file(&tmp_db);
-                    if first_ins == 1 && dup_ins == 0 && unread_zero && latest_ts_ok && resume_marker_ok {
+                    if first_ins == 1
+                        && dup_ins == 0
+                        && unread_zero
+                        && latest_ts_ok
+                        && resume_marker_ok
+                        && media_plural_ok
+                        && around_ok
+                    {
                         "OPEN_AND_SYNC_BATCH_OK".to_string()
                     } else {
-                        format!("BATCH_ASSERT_ERR({first_ins},{dup_ins},{unread_zero},{latest_ts_ok},{resume_marker_ok})")
+                        format!("BATCH_ASSERT_ERR({first_ins},{dup_ins},{unread_zero},{latest_ts_ok},{resume_marker_ok},{media_plural_ok},{around_ok})")
                     }
                 }
                 Err(e) => format!("ERR({e})"),
@@ -4949,6 +6523,7 @@ fn run_self_check() {
     let offline_rpc_rejected = zalo::ws::WsCommandHub::new()
         .send_request(590, 0, serde_json::json!({}), Duration::from_millis(50))
         .is_err();
+    let clip_probe_ok = win_clip::read_clipboard_image().is_ok();
 
     let report = serde_json::json!({
         "zcid": enc.zcid,
@@ -4971,6 +6546,7 @@ fn run_self_check() {
         "protoOk": proto_ok,
         "protoTruncRejected": proto_trunc_rejected,
         "offlineRpcRejected": offline_rpc_rejected,
+        "clipboardProbeOk": clip_probe_ok,
     });
     let out_path = std::env::temp_dir().join("zalo-lite-selfcheck.json");
     let _ = std::fs::write(&out_path, report.to_string());

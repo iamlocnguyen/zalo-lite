@@ -7,7 +7,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use tungstenite::http::Request;
 use tungstenite::{Connector, Message};
 use url::Url;
 
-use crate::models::{BackendState, ChatMessage, QuoteInfo, SharedNotifyState, UiEvent};
+use crate::models::{AccountInfo, BackendState, ChatMessage, QuoteInfo, SharedNotifyState, UiEvent};
 use crate::zalo::auth::{value_to_string, ZaloSession};
 use crate::zalo::crypto::decode_ws_event_data;
 use crate::zalo::dpapi::data_dir;
@@ -324,11 +324,13 @@ impl WsCommandHub {
 
 /// Spawns the direct Zalo WebSocket listener thread for an authenticated `ZaloSession`.
 /// Stops cleanly when `stop_flag` is set to `true` or when Zalo kicks the session (close 3000/3003).
-/// Pulls recent messages (`cmd 510`/`511`) only when `startup_backfill` (cold start / fresh login)
-/// or `force_resync` (manual sync) is raised; never polls periodically or on WS reconnects.
+/// Pulls recent messages (`cmd 510`/`511`) on initial handshake AND on socket reconnects once
+/// `cipher_key` is ready (never launching `cmd 590`, which stays reserved for `DEC-012`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_zalo_ws_listener(
     session: ZaloSession,
+    account_lock: Arc<RwLock<Option<AccountInfo>>>,
+    sync_in_flight: Arc<AtomicBool>,
     store: Arc<Mutex<ChatStore>>,
     ui_tx: Sender<UiEvent>,
     ctx: egui::Context,
@@ -418,6 +420,11 @@ pub fn spawn_zalo_ws_listener(
                     let mut hub_attached = false;
                     let mut pending_rpcs: VecDeque<PendingWsRequest> = VecDeque::new();
                     let mut cipher_key: Option<String> = None;
+                    let mut online_emitted = false;
+                    // Every new socket runs one `cmd 510/511` queue catch-up after `cipher_key` arrives
+                    // so messages missed during transient network drops appear automatically.
+                    let mut backfill_due = true;
+                    let mut backfill_deferred = false;
                     let mut last_resync: Option<Instant> = None;
                     let mut resync_seq: u64 = 0;
                     let mut user_pages: u32 = 0;
@@ -435,6 +442,17 @@ pub fn spawn_zalo_ws_listener(
                         if cipher_key.is_some() && !hub_attached {
                             ws_hub.attach_sender(out_tx.clone());
                             hub_attached = true;
+                        }
+                        if cipher_key.is_some() && !online_emitted {
+                            online_emitted = true;
+                            let acc = account_lock.read().ok().and_then(|g| g.clone());
+                            let _ = ui_tx.send(UiEvent::State(BackendState {
+                                status: "online".to_string(),
+                                status_message: "Đã kết nối Zalo (100% Rust)".to_string(),
+                                account: acc,
+                                qr_image: None,
+                            }));
+                            ctx.request_repaint();
                         }
                         pending_rpcs.retain(|p| p.created_at.elapsed() < Duration::from_secs(60));
 
@@ -480,19 +498,27 @@ pub fn spawn_zalo_ws_listener(
                             group_in_flight = false;
                         }
 
-                        // Consume startup/manual backfill flags only after cipher_key is ready so an early
-                        // pre-handshake tick never drops the one-shot startup backfill request.
-                        let should_backfill =
-                            if cipher_key.is_some() && !user_in_flight && !group_in_flight {
-                                let due_startup = startup_backfill.swap(false, Ordering::AcqRel);
-                                let due_manual = force_resync.swap(false, Ordering::AcqRel);
-                                due_startup || due_manual
-                            } else {
-                                false
-                            };
+                        // Consume per-socket/startup/manual backfill flags only after `cipher_key` is ready
+                        // and while `cmd 590` `syncMessages` is not actively running.
+                        if cipher_key.is_some() {
+                            if backfill_due {
+                                backfill_due = false;
+                                backfill_deferred = true;
+                            }
+                            if startup_backfill.swap(false, Ordering::AcqRel)
+                                || force_resync.swap(false, Ordering::AcqRel)
+                            {
+                                backfill_deferred = true;
+                            }
+                        }
+                        let should_backfill = cipher_key.is_some()
+                            && backfill_deferred
+                            && !user_in_flight
+                            && !group_in_flight
+                            && !sync_in_flight.load(Ordering::Acquire);
                         if should_backfill {
-                            // Backfill missed 1-on-1 (cmd 510) and group (cmd 511) messages
-                            // once on cold startup / fresh login or when triggered manually.
+                            backfill_deferred = false;
+                            // Backfill recent 1-on-1 (cmd 510) and group (cmd 511) queue messages.
                             user_pages = 1;
                             group_pages = 1;
                             user_in_flight = true;
@@ -586,10 +612,13 @@ pub fn spawn_zalo_ws_listener(
                                 ws_log_error(&format!("ws closed code={code}"));
                                 if code == 3000 || code == 3003 {
                                     kicked = true;
+                                    // Preserve cached `AccountInfo` so the user stays in the workspace
+                                    // and can browse history or click Reconnect / QR Login without losing context.
+                                    let acc = account_lock.read().ok().and_then(|g| g.clone());
                                     let _ = ui_tx.send(UiEvent::State(BackendState {
                                         status: "kicked".to_string(),
                                         status_message: "Phiên Zalo đã bị đăng nhập từ thiết bị khác. Bấm Kết nối lại.".to_string(),
-                                        account: None,
+                                        account: acc,
                                         qr_image: None,
                                     }));
                                     ctx.request_repaint();
@@ -632,10 +661,11 @@ pub fn spawn_zalo_ws_listener(
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
+            let acc = account_lock.read().ok().and_then(|g| g.clone());
             let _ = ui_tx.send(UiEvent::State(BackendState {
                 status: "reconnecting".to_string(),
                 status_message: format!("Mất kết nối Zalo, thử nối lại sau {backoff_secs}s..."),
-                account: None,
+                account: acc,
                 qr_image: None,
             }));
             ctx.request_repaint();
@@ -1299,9 +1329,9 @@ fn maybe_toast_notification(msg: &ChatMessage, shared_notify: &Arc<Mutex<SharedN
                 .cloned()
                 .unwrap_or_else(|| "Zalo Lite".to_string())
         };
-        Some(title)
+        Some((title, !st.mute_sound))
     });
-    if let Some(title) = notify_info {
+    if let Some((title, play_sound)) = notify_info {
         let preview = if !msg.text.trim().is_empty() {
             msg.text.clone()
         } else {
@@ -1311,6 +1341,7 @@ fn maybe_toast_notification(msg: &ChatMessage, shared_notify: &Arc<Mutex<SharedN
             &title,
             &preview,
             Some((msg.thread_type, msg.thread_id.clone(), title.clone())),
+            play_sound,
         );
     }
 }

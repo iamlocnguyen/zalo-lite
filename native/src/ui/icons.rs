@@ -17,6 +17,7 @@ pub enum Icon {
     More,
     Send,
     Attach,
+    Emoji,
     Sticker,
     Card,
     Link,
@@ -129,12 +130,20 @@ pub fn paint_icon(
             painter.line_segment([p(-1.5, 5.0), p(-4.5, 2.0)], stroke);
             painter.line_segment([p(-4.5, 2.0), p(1.8, -4.5)], stroke);
         }
-        Icon::Sticker => {
+        Icon::Emoji => {
             painter.circle_stroke(center, 6.0 * s, stroke);
             painter.circle_filled(p(-2.1, -1.4), 0.9 * s, color);
             painter.circle_filled(p(2.1, -1.4), 0.9 * s, color);
             painter.line_segment([p(-2.6, 1.5), p(0.0, 3.0)], stroke);
             painter.line_segment([p(0.0, 3.0), p(2.6, 1.5)], stroke);
+        }
+        Icon::Sticker => {
+            // Rounded square sticker with folded bottom-right corner
+            let r = egui::Rect::from_center_size(center, egui::vec2(11.6 * s, 11.6 * s));
+            painter.rect_stroke(r, 2.5 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(1.5, 5.6), p(5.6, 1.5)], stroke);
+            painter.line_segment([p(1.5, 5.6), p(1.5, 1.5)], stroke);
+            painter.line_segment([p(1.5, 1.5), p(5.6, 1.5)], stroke);
         }
         Icon::Card => {
             let r = egui::Rect::from_center_size(center, egui::vec2(12.5 * s, 9.0 * s));

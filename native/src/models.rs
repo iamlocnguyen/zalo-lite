@@ -389,6 +389,7 @@ pub struct SharedNotifyState {
     pub active_thread: Option<(i32, String)>,
     pub muted_threads: std::collections::HashSet<(i32, String)>,
     pub conv_names: std::collections::HashMap<(i32, String), String>,
+    pub mute_sound: bool,
 }
 
 /// Asynchronous events pushed from background HTTP/WS threads into the egui main loop.
@@ -401,6 +402,8 @@ pub enum UiEvent {
         thread_id: String,
         messages: Vec<ChatMessage>,
         prepend: bool,
+        has_more: bool,
+        jump_msg_id: Option<String>,
     },
     IncomingMessage {
         message: ChatMessage,
@@ -441,6 +444,41 @@ pub enum UiEvent {
         rgba: Vec<u8>,
         raw_bytes: Vec<u8>,
     },
+    LightboxImageFailed {
+        url: String,
+        error: String,
+    },
+    ClipboardImageReady {
+        gen: u64,
+        thread_type: i32,
+        thread_id: String,
+        file_name: String,
+        mime: String,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+    },
+    FilePickerReady {
+        gen: u64,
+        thread_type: i32,
+        thread_id: String,
+        paths: Vec<std::path::PathBuf>,
+    },
+    RestoreDraft {
+        thread_type: i32,
+        thread_id: String,
+        text: String,
+    },
+    RestorePasteImage {
+        thread_type: i32,
+        thread_id: String,
+        file_name: String,
+        mime: String,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+    },
+    SyncProgress(Option<String>),
     SharedMedia {
         kind: String,
         items: Vec<SharedMediaItem>,
@@ -461,6 +499,7 @@ pub enum UiEvent {
         size: [usize; 2],
         rgba: Vec<u8>,
     },
+    OwnQrFailed(String),
     PrivacySettingsLoaded(PrivacySettings),
     LabelsLoaded(Vec<LabelItem>),
     QuickMessagesLoaded(Vec<QuickMessageItem>),

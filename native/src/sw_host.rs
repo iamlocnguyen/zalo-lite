@@ -16,6 +16,29 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
+/// Returns `true` while Windows IME/TSF has an active preedit composition or committed
+/// text in the current frame so `Enter` does not accidentally submit chat messages.
+pub fn is_ime_busy(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::new("sw_host_ime_busy"))
+            .unwrap_or(false)
+    })
+}
+
+/// Consumes a platform `ActionRequested::Paste` signal emitted by `egui-winit`
+/// (which fires on `Ctrl+V` even when clipboard holds an image instead of text).
+pub fn take_platform_paste_signal(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| {
+        let had = d
+            .get_temp::<bool>(egui::Id::new("sw_host_paste_action"))
+            .unwrap_or(false);
+        if had {
+            d.insert_temp(egui::Id::new("sw_host_paste_action"), false);
+        }
+        had
+    })
+}
+
 /// Application trait implemented by `ZaloLiteApp` to run inside [`run_software_app`].
 pub trait SwApp {
     /// Runs one immediate-mode UI/event frame with `ctx`.
@@ -29,6 +52,9 @@ pub trait SwApp {
 
     /// Reloads visible state from SQLite when restored from the System Tray.
     fn on_restored_from_tray(&mut self, ctx: &egui::Context);
+
+    /// Synchronizes app visibility state if the OS window was shown externally (e.g. Win32 fallback).
+    fn ensure_visible_from_os(&mut self) {}
 }
 
 #[derive(Debug)]
@@ -77,8 +103,12 @@ where
         first_frame: true,
         pending_close_requested: false,
         was_hidden: false,
+        in_render: false,
+        render_requested: false,
         next_repaint_at: None,
         queued_egui_events: VecDeque::new(),
+        ime_composing: false,
+        ime_commit_this_frame: false,
         init_error: None,
     };
 
@@ -118,8 +148,12 @@ struct SoftwareHost<A: SwApp> {
     first_frame: bool,
     pending_close_requested: bool,
     was_hidden: bool,
+    in_render: bool,
+    render_requested: bool,
     next_repaint_at: Option<Instant>,
     queued_egui_events: VecDeque<egui::Event>,
+    ime_composing: bool,
+    ime_commit_this_frame: bool,
     init_error: Option<String>,
 }
 
@@ -158,13 +192,58 @@ impl<A: SwApp> SoftwareHost<A> {
         }
     }
 
+    /// Requests a Win32 redraw when visible, or runs one immediate host frame when hidden
+    /// (`SW_HIDE`) because Windows suppresses `WM_PAINT` for invisible windows.
+    fn wake_or_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(win) = self.window.as_ref() else {
+            return;
+        };
+        let visible = win.is_visible().unwrap_or(!self.was_hidden);
+        if self.was_hidden || !visible {
+            self.render_egui_frame(event_loop);
+        } else {
+            win.request_redraw();
+        }
+    }
+
+    /// Runs one `egui` frame with re-entrancy protection so nested repaint requests never
+    /// invoke `egui_ctx.run()` recursively.
     fn render_egui_frame(&mut self, event_loop: &ActiveEventLoop) {
+        if self.in_render {
+            self.render_requested = true;
+            return;
+        }
+        self.in_render = true;
+        self.render_egui_frame_inner(event_loop);
+        self.in_render = false;
+
+        if self.render_requested {
+            self.render_requested = false;
+            // Re-schedule automatically only while visible; hidden tray mode wakes strictly on events.
+            if !self.was_hidden {
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn render_egui_frame_inner(&mut self, event_loop: &ActiveEventLoop) {
         let Some(win) = self.window.as_ref().map(Arc::clone) else {
             return;
         };
         let Some(state) = self.egui_state.as_mut() else {
             return;
         };
+
+        // If an external process showed the HWND via Win32 fallback without TrayCommand, sync app state.
+        if self.was_hidden
+            && !self.pending_close_requested
+            && win.is_visible().unwrap_or(false)
+            && self.app.is_hidden_to_tray()
+        {
+            self.app.ensure_visible_from_os();
+        }
 
         let mut raw_input = state.take_egui_input(&win);
         while let Some(ev) = self.queued_egui_events.pop_front() {
@@ -176,23 +255,41 @@ impl<A: SwApp> SoftwareHost<A> {
             .viewports
             .insert(ViewportId::ROOT, self.vp_info.clone());
 
+        let ime_busy = self.ime_composing || self.ime_commit_this_frame;
+        self.egui_ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("sw_host_ime_busy"), ime_busy);
+        });
+
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             self.app.update_frame(ctx);
+        });
+        self.ime_commit_this_frame = false;
+        self.egui_ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("sw_host_paste_action"), false);
         });
 
         state.handle_platform_output(&win, full_output.platform_output);
 
         // Inspect close/cancel commands before forwarding viewport commands to winit.
-        let mut should_close = self.pending_close_requested;
+        let pending_close = self.pending_close_requested;
+        let mut should_close = pending_close;
         self.pending_close_requested = false;
         let mut repaint_delay = Duration::MAX;
+        let mut saw_close_cmd = false;
+        let mut saw_cancel_cmd = false;
 
         if let Some(vp_out) = full_output.viewport_output.get(&ViewportId::ROOT) {
             repaint_delay = vp_out.repaint_delay;
             for cmd in &vp_out.commands {
                 match cmd {
-                    ViewportCommand::Close => should_close = true,
-                    ViewportCommand::CancelClose => should_close = false,
+                    ViewportCommand::Close => {
+                        should_close = true;
+                        saw_close_cmd = true;
+                    }
+                    ViewportCommand::CancelClose => {
+                        should_close = false;
+                        saw_cancel_cmd = true;
+                    }
                     _ => {}
                 }
             }
@@ -209,12 +306,16 @@ impl<A: SwApp> SoftwareHost<A> {
                     ActionRequested::Cut => self.queued_egui_events.push_back(egui::Event::Cut),
                     ActionRequested::Copy => self.queued_egui_events.push_back(egui::Event::Copy),
                     ActionRequested::Paste => {
+                        self.egui_ctx.data_mut(|d| {
+                            d.insert_temp(egui::Id::new("sw_host_paste_action"), true);
+                        });
                         if let Some(txt) = state.clipboard_text() {
                             if !txt.is_empty() {
                                 self.queued_egui_events
                                     .push_back(egui::Event::Paste(txt.replace("\r\n", "\n")));
                             }
                         }
+                        win.request_redraw();
                     }
                     _ => {}
                 }
@@ -223,6 +324,13 @@ impl<A: SwApp> SoftwareHost<A> {
         self.vp_info.events.clear();
 
         if should_close {
+            crate::append_error_log(
+                "sw_host",
+                &format!(
+                    "exiting event_loop (pending_close={}, saw_close_cmd={}, saw_cancel_cmd={})",
+                    pending_close, saw_close_cmd, saw_cancel_cmd
+                ),
+            );
             win.set_visible(false);
             self.surface = None;
             event_loop.exit();
@@ -258,6 +366,8 @@ impl<A: SwApp> SoftwareHost<A> {
                 if let Ok(surface) = Self::ensure_surface(&mut self.surface, &self.window, &self.sb_ctx) {
                     if surface.resize(w, h).is_ok() {
                         if let Ok(mut buf) = surface.buffer_mut() {
+                            // Clear stale pixels from previous frames/views before alpha-blending tiles.
+                            buf.fill(0);
                             // Why: softbuffer exposes `&mut [u32]` BGRA pixels; `[u8; 4]` has matching
                             // size (4) and weaker alignment (1), so casting the slice in-place is safe
                             // and avoids allocating an intermediate frame copy.
@@ -342,7 +452,7 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
         self.egui_state = Some(state);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: HostEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostEvent) {
         match event {
             HostEvent::RequestRepaint {
                 when,
@@ -353,9 +463,7 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
                     let now = Instant::now();
                     if when <= now {
                         self.next_repaint_at = None;
-                        if let Some(win) = self.window.as_ref() {
-                            win.request_redraw();
-                        }
+                        self.wake_or_redraw(event_loop);
                     } else {
                         self.next_repaint_at = Some(match self.next_repaint_at {
                             Some(prev) => prev.min(when),
@@ -387,9 +495,30 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
             WindowEvent::CloseRequested => {
                 self.pending_close_requested = true;
                 self.vp_info.events.push(ViewportEvent::Close);
-                win.request_redraw();
+                self.wake_or_redraw(event_loop);
             }
             other => {
+                match &other {
+                    WindowEvent::Ime(ime) => match ime {
+                        winit::event::Ime::Preedit(txt, _) => {
+                            self.ime_composing = !txt.is_empty();
+                        }
+                        winit::event::Ime::Commit(_) => {
+                            self.ime_composing = false;
+                            self.ime_commit_this_frame = true;
+                        }
+                        winit::event::Ime::Disabled => {
+                            self.ime_composing = false;
+                            self.ime_commit_this_frame = false;
+                        }
+                        _ => {}
+                    },
+                    WindowEvent::Focused(false) => {
+                        self.ime_composing = false;
+                        self.ime_commit_this_frame = false;
+                    }
+                    _ => {}
+                }
                 if let Some(state) = self.egui_state.as_mut() {
                     let resp = state.on_window_event(&win, &other);
                     if resp.repaint {
@@ -408,9 +537,7 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
             let now = Instant::now();
             if now >= when {
                 self.next_repaint_at = None;
-                if let Some(win) = self.window.as_ref() {
-                    win.request_redraw();
-                }
+                self.wake_or_redraw(event_loop);
                 event_loop.set_control_flow(ControlFlow::Wait);
             } else {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(when));

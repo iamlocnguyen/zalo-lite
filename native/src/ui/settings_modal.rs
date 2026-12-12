@@ -18,9 +18,11 @@ pub struct SettingsModalState {
     pub profile: Option<OwnProfile>,
     pub bio_input: String,
     pub qr_texture: Option<egui::TextureHandle>,
+    pub qr_error: Option<String>,
     pub privacy: Option<PrivacySettings>,
     pub qm_keyword: String,
     pub qm_title: String,
+    pub auto_loaded_for_open: bool,
 }
 
 impl Default for SettingsModalState {
@@ -31,9 +33,11 @@ impl Default for SettingsModalState {
             profile: None,
             bio_input: String::new(),
             qr_texture: None,
+            qr_error: None,
             privacy: None,
             qm_keyword: String::new(),
             qm_title: String::new(),
+            auto_loaded_for_open: false,
         }
     }
 }
@@ -50,6 +54,7 @@ pub enum SettingsAction {
     SyncRecent14Days,
     RefreshLabels,
     CreateDesktopShortcut,
+    ToggleNotifSound(bool),
     Logout,
     QuitApp,
 }
@@ -59,22 +64,43 @@ pub fn render_settings_modal(
     ctx: &egui::Context,
     state: &mut SettingsModalState,
     quick_messages: &[QuickMessageItem],
+    mute_notif_sound: bool,
 ) -> Vec<SettingsAction> {
     let mut actions = Vec::new();
     if !state.open {
         // Ensure QR GPU texture is freed whenever closed
         state.qr_texture = None;
+        state.qr_error = None;
+        state.auto_loaded_for_open = false;
         return actions;
     }
 
+    if !state.auto_loaded_for_open {
+        state.auto_loaded_for_open = true;
+        match state.tab {
+            SettingsTab::Profile if state.profile.is_none() || state.qr_texture.is_none() => {
+                actions.push(SettingsAction::LoadProfileAndQr);
+            }
+            SettingsTab::Privacy if state.privacy.is_none() => {
+                actions.push(SettingsAction::LoadPrivacy);
+            }
+            SettingsTab::QuickMessages if quick_messages.is_empty() => {
+                actions.push(SettingsAction::LoadQuickMessages);
+            }
+            _ => {}
+        }
+    }
+
     let mut open = state.open;
-    let mut close_now = false;
+    let close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     egui::Window::new("Tài khoản & Cài đặt Zalo Lite")
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(500.0)
         .show(ctx, |ui| {
+            egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (tab, lbl) in [
                     (SettingsTab::Profile, "Hồ sơ & QR"),
@@ -113,29 +139,35 @@ pub fn render_settings_modal(
                                             .size(16.0)
                                             .color(theme::C_TEXT),
                                     );
-                                    ui.colored_label(
-                                        theme::C_SUBTEXT,
-                                        format!(
-                                            "ID: {}  •  SĐT: {}",
-                                            p.user_id,
-                                            if p.phone.is_empty() { "Ẩn" } else { &p.phone }
-                                        ),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "ID: {}  •  SĐT: {}",
+                                                p.user_id,
+                                                if p.phone.is_empty() { "Ẩn" } else { &p.phone }
+                                            ))
+                                            .color(theme::C_SUBTEXT),
+                                        )
+                                        .selectable(true),
                                     );
                                 });
                             });
                             ui.add_space(10.0);
                             ui.colored_label(
                                 theme::C_SUBTEXT,
-                                egui::RichText::new("Tiểu sử (Bio):").small(),
+                                egui::RichText::new("Tiểu sử (Bio, tối đa 200 ký tự):").small(),
                             );
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
-                                ui.add(
+                                let r = ui.add(
                                     egui::TextEdit::singleline(&mut state.bio_input)
+                                        .char_limit(200)
                                         .hint_text("Nhập tiểu sử...")
                                         .desired_width((ui.available_width() - 86.0).max(160.0)),
                                 );
-                                if theme::primary_button(ui, "Lưu Bio").clicked() {
+                                let enter =
+                                    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if theme::primary_button(ui, "Lưu Bio").clicked() || enter {
                                     actions.push(SettingsAction::UpdateBio(
                                         state.bio_input.trim().to_string(),
                                     ));
@@ -163,6 +195,12 @@ pub fn render_settings_modal(
                                     ui.image((tex.id(), egui::vec2(176.0, 176.0)));
                                 });
                         });
+                    } else if let Some(ref err) = state.qr_error {
+                        ui.add_space(8.0);
+                        ui.colored_label(theme::C_DANGER, err);
+                    } else if state.profile.is_some() {
+                        ui.add_space(8.0);
+                        ui.colored_label(theme::C_MUTED, "Đang tải mã QR cá nhân...");
                     }
                 }
                 SettingsTab::Privacy => {
@@ -256,31 +294,44 @@ pub fn render_settings_modal(
                         }
                     });
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut state.qm_keyword)
                                 .hint_text("Từ khóa (vd: stk)")
                                 .desired_width(110.0),
                         );
-                        ui.add(
+                        let title_r = ui.add(
                             egui::TextEdit::singleline(&mut state.qm_title)
                                 .hint_text("Nội dung mẫu...")
                                 .desired_width(245.0),
                         );
-                        if theme::primary_button(ui, "Thêm").clicked()
-                            && !state.qm_keyword.trim().is_empty()
-                            && !state.qm_title.trim().is_empty()
-                        {
-                            actions.push(SettingsAction::AddQuickMessage(
-                                state.qm_keyword.trim().to_string(),
-                                state.qm_title.trim().to_string(),
-                            ));
-                            state.qm_keyword.clear();
-                            state.qm_title.clear();
-                        }
+                        let enter =
+                            title_r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let clean_kw = state
+                            .qm_keyword
+                            .trim()
+                            .trim_start_matches('/')
+                            .replace(' ', "");
+                        let can_add = !clean_kw.is_empty() && !state.qm_title.trim().is_empty();
+                        ui.add_enabled_ui(can_add, |ui| {
+                            if theme::primary_button(ui, "Thêm").clicked() || (enter && can_add) {
+                                actions.push(SettingsAction::AddQuickMessage(
+                                    clean_kw,
+                                    state.qm_title.trim().to_string(),
+                                ));
+                                state.qm_keyword.clear();
+                                state.qm_title.clear();
+                            }
+                        });
                     });
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        if quick_messages.is_empty() {
+                            ui.colored_label(
+                                theme::C_MUTED,
+                                "Chưa có tin nhắn nhanh nào. Thêm từ khóa ở trên.",
+                            );
+                        }
                         for item in quick_messages {
                             theme::card_frame().show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -288,7 +339,8 @@ pub fn render_settings_modal(
                                         theme::C_PRIMARY,
                                         egui::RichText::new(format!("/{}", item.keyword)).strong(),
                                     );
-                                    ui.add(egui::Label::new(&item.title).truncate());
+                                    ui.add(egui::Label::new(&item.title).truncate())
+                                        .on_hover_text(&item.title);
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -306,6 +358,20 @@ pub fn render_settings_modal(
                     });
                 }
                 SettingsTab::System => {
+                    ui.label(
+                        egui::RichText::new("Thông báo & Âm thanh")
+                            .strong()
+                            .color(theme::C_TEXT),
+                    );
+                    ui.add_space(4.0);
+                    let mut muted = mute_notif_sound;
+                    if ui
+                        .checkbox(&mut muted, "Tắt âm báo tin nhắn mới (MessageBeep)")
+                        .changed()
+                    {
+                        actions.push(SettingsAction::ToggleNotifSound(muted));
+                    }
+                    ui.add_space(10.0);
                     ui.label(
                         egui::RichText::new("Đồng bộ & Dữ liệu")
                             .strong()
@@ -332,15 +398,14 @@ pub fn render_settings_modal(
                     ui.horizontal(|ui| {
                         if theme::danger_button(ui, "Đăng xuất tài khoản Zalo").clicked() {
                             actions.push(SettingsAction::Logout);
-                            close_now = true;
                         }
                         if theme::secondary_button(ui, "Thoát hẳn Zalo Lite").clicked() {
                             actions.push(SettingsAction::QuitApp);
-                            close_now = true;
                         }
                     });
                 }
             }
+            });
         });
 
     state.open = open && !close_now;

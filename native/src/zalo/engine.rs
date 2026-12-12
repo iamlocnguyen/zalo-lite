@@ -30,6 +30,13 @@ impl Drop for SyncFlightGuard<'_> {
     }
 }
 
+struct SyncUiProgressGuard<'a>(&'a ZaloEngine);
+impl Drop for SyncUiProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.emit_event(UiEvent::SyncProgress(None));
+    }
+}
+
 /// In-process pure Rust Zalo backend engine (0 Node.js, 0 localhost server).
 pub struct ZaloEngine {
     pub http: ureq::Agent,
@@ -149,6 +156,8 @@ impl ZaloEngine {
         if let Some((tx, ctx, shared_notify)) = bridge_opt {
             spawn_zalo_ws_listener(
                 session,
+                Arc::clone(&self.account),
+                Arc::clone(&self.sync_in_flight),
                 Arc::clone(&self.store),
                 tx,
                 ctx,
@@ -223,6 +232,12 @@ impl ZaloEngine {
                     });
                 }
                 Err(e) => {
+                    if let Ok(mut g) = self.session.write() {
+                        *g = None;
+                    }
+                    if let Ok(mut a) = self.account.write() {
+                        *a = None;
+                    }
                     self.emit_state(
                         "awaiting_qr",
                         &format!("Phiên cũ không dùng được ({e}). Vui lòng quét QR."),
@@ -230,12 +245,28 @@ impl ZaloEngine {
                     );
                 }
             },
-            Ok(None) => self.emit_state("awaiting_qr", "Bấm 'Tạo mã QR' để đăng nhập Zalo.", None),
-            Err(e) => self.emit_state(
-                "awaiting_qr",
-                &format!("Phiên lưu bị hỏng ({e}). Vui lòng quét QR mới."),
-                None,
-            ),
+            Ok(None) => {
+                if let Ok(mut g) = self.session.write() {
+                    *g = None;
+                }
+                if let Ok(mut a) = self.account.write() {
+                    *a = None;
+                }
+                self.emit_state("awaiting_qr", "Bấm 'Tạo mã QR' để đăng nhập Zalo.", None);
+            }
+            Err(e) => {
+                if let Ok(mut g) = self.session.write() {
+                    *g = None;
+                }
+                if let Ok(mut a) = self.account.write() {
+                    *a = None;
+                }
+                self.emit_state(
+                    "awaiting_qr",
+                    &format!("Phiên lưu bị hỏng ({e}). Vui lòng quét QR mới."),
+                    None,
+                );
+            }
         }
     }
 
@@ -385,6 +416,11 @@ impl ZaloEngine {
         Ok(())
     }
 
+    /// Cancels an active 14-day `syncMessages` session as soon as the current step checks `sync_cancel`.
+    pub fn cancel_sync(&self) {
+        self.sync_cancel.store(true, Ordering::Release);
+    }
+
     /// Runs Zalo's standard E2EE `syncMessages` (`cmd 590/591/592` + `libzproto` WASM + `ruzstd` +
     /// `/api/gid/decrypt`) for the last `days` calendar days, saving every batch into `chat.db`.
     /// Never returns fake success when WS is offline or phone confirmation fails.
@@ -453,6 +489,7 @@ impl ZaloEngine {
             return Err("Đang đồng bộ tin nhắn từ điện thoại, vui lòng chờ hoàn tất.".to_string());
         }
         let _flight_guard = SyncFlightGuard(&self.sync_in_flight);
+        let _ui_progress_guard = SyncUiProgressGuard(self);
         self.sync_cancel.store(false, Ordering::Release);
 
         let cache_dir = data_dir().join("zproto_cache");
@@ -492,7 +529,7 @@ impl ZaloEngine {
                     _ => None,
                 };
                 if let Some(msg) = msg_opt {
-                    self.emit_event(UiEvent::Toast(msg));
+                    self.emit_event(UiEvent::SyncProgress(Some(msg)));
                 }
             },
             |_saved_now| {
@@ -559,6 +596,19 @@ impl ZaloEngine {
         let uid = self.current_uid()?;
         let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
         db.get_messages(&uid, thread_type, thread_id, before_ts, Some(limit))
+    }
+
+    /// Loads a historical window of messages centered around `target_ts` for search jump-to-message.
+    pub fn get_messages_around(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        target_ts: i64,
+        limit: i64,
+    ) -> Result<(Vec<ChatMessage>, bool), String> {
+        let uid = self.current_uid()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_messages_around(&uid, thread_type, thread_id, target_ts, limit)
     }
 
     pub fn send_text(
@@ -827,6 +877,7 @@ impl ZaloEngine {
         Ok(())
     }
 
+    /// Returns cached group members when present, or fetches from Zalo when empty.
     pub fn get_group_members(&self, group_id: &str) -> Result<Vec<GroupMember>, String> {
         let sess = self.require_session()?;
         {
@@ -836,6 +887,12 @@ impl ZaloEngine {
                 return Ok(cached);
             }
         }
+        self.refresh_group_members(group_id)
+    }
+
+    /// Forces a fresh fetch of group members from Zalo and updates the SQLite cache.
+    pub fn refresh_group_members(&self, group_id: &str) -> Result<Vec<GroupMember>, String> {
+        let sess = self.require_session()?;
         let fetched = groups::fetch_group_members(&self.http, &sess, group_id)?;
         if !fetched.is_empty() {
             let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
@@ -978,7 +1035,61 @@ impl ZaloEngine {
             db.get_message_by_id(&sess.uid, msg_id)?
                 .ok_or_else(|| "Không tìm thấy tin nhắn để chuyển tiếp".to_string())?
         };
-        messaging::forward_message(&self.http, &sess, &meta.text, dst_type, dst_ids)
+        if meta.text.trim().is_empty() {
+            return Err(
+                "Hiện chỉ hỗ trợ chuyển tiếp tin nhắn văn bản (chưa hỗ trợ ảnh/tệp/sticker)."
+                    .to_string(),
+            );
+        }
+        let count = messaging::forward_message(&self.http, &sess, &meta.text, dst_type, dst_ids)?;
+        let ts = chrono::Utc::now().timestamp_millis();
+        for (idx, dst_id) in dst_ids.iter().enumerate() {
+            let fwd_id = format!("fwd-{ts}-{idx}");
+            let inc = IncomingMessage {
+                thread_type: dst_type,
+                thread_id: dst_id.clone(),
+                msg_id: fwd_id.clone(),
+                cli_msg_id: format!("{ts}{idx}"),
+                sender_id: sess.uid.clone(),
+                sender_name: "Bạn".to_string(),
+                ts,
+                is_self: true,
+                kind: "text".to_string(),
+                text: meta.text.clone(),
+                url: String::new(),
+                thumb: String::new(),
+                file_name: String::new(),
+                deleted: false,
+                quote: None,
+                msg_type: "webchat".to_string(),
+                ttl: 0,
+                raw_json: "{}".to_string(),
+            };
+            if let Ok(mut db) = self.store.lock() {
+                let _ = db.save_message(&sess.uid, &inc);
+            }
+            self.emit_event(UiEvent::IncomingMessage {
+                message: ChatMessage {
+                    thread_type: dst_type,
+                    thread_id: dst_id.clone(),
+                    msg_id: fwd_id,
+                    sender_id: sess.uid.clone(),
+                    sender_name: "Bạn".to_string(),
+                    ts,
+                    is_self: true,
+                    kind: "text".to_string(),
+                    text: meta.text.clone(),
+                    url: String::new(),
+                    thumb: String::new(),
+                    file_name: String::new(),
+                    deleted: false,
+                    quote: None,
+                    reactions: Vec::new(),
+                },
+                live: true,
+            });
+        }
+        Ok(count)
     }
 
     pub fn search_stickers(&self, keyword: &str) -> Result<Vec<StickerItem>, String> {
@@ -1040,7 +1151,55 @@ impl ZaloEngine {
 
     pub fn send_card(&self, thread_type: i32, thread_id: &str, target_user_id: &str) -> Result<(), String> {
         let sess = self.require_session()?;
-        messaging::send_card(&self.http, &sess, thread_type, thread_id, target_user_id)
+        messaging::send_card(&self.http, &sess, thread_type, thread_id, target_user_id)?;
+        let ts = chrono::Utc::now().timestamp_millis();
+        let msg_id = format!("crd-{ts}");
+        let card_label = format!("[Danh thiếp] ID: {target_user_id}");
+        let inc = IncomingMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id: msg_id.clone(),
+            cli_msg_id: ts.to_string(),
+            sender_id: sess.uid.clone(),
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "card".to_string(),
+            text: card_label.clone(),
+            url: String::new(),
+            thumb: String::new(),
+            file_name: String::new(),
+            deleted: false,
+            quote: None,
+            msg_type: "chat.recommended".to_string(),
+            ttl: 0,
+            raw_json: "{}".to_string(),
+        };
+        {
+            let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = db.save_message(&sess.uid, &inc)?;
+        }
+        self.emit_event(UiEvent::IncomingMessage {
+            message: ChatMessage {
+                thread_type,
+                thread_id: thread_id.to_string(),
+                msg_id,
+                sender_id: sess.uid,
+                sender_name: "Bạn".to_string(),
+                ts,
+                is_self: true,
+                kind: "card".to_string(),
+                text: card_label,
+                url: String::new(),
+                thumb: String::new(),
+                file_name: String::new(),
+                deleted: false,
+                quote: None,
+                reactions: Vec::new(),
+            },
+            live: true,
+        });
+        Ok(())
     }
 
     pub fn send_link(&self, thread_type: i32, thread_id: &str, link: &str, msg: &str) -> Result<(), String> {

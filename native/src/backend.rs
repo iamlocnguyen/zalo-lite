@@ -120,21 +120,37 @@ impl ApiClient {
         ))
     }
 
+    /// Cancels an active 14-day `syncMessages` session.
+    pub fn cancel_sync(&self) {
+        self.engine.cancel_sync();
+    }
+
     pub fn mark_read(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
         self.engine.mark_read(thread_type, thread_id)
     }
 
+    /// Returns `(messages, has_more_older)` from local SQLite.
     pub fn get_messages(
         &self,
         thread_type: i32,
         thread_id: &str,
         before_ts: Option<i64>,
         limit: i32,
-    ) -> Result<Vec<ChatMessage>, String> {
-        let (msgs, _has_more) = self
-            .engine
-            .get_messages(thread_type, thread_id, before_ts, limit as i64)?;
-        Ok(msgs)
+    ) -> Result<(Vec<ChatMessage>, bool), String> {
+        self.engine
+            .get_messages(thread_type, thread_id, before_ts, limit as i64)
+    }
+
+    /// Loads a historical slice centered around `target_ts` for message-search jumping.
+    pub fn get_messages_around(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        target_ts: i64,
+        limit: i32,
+    ) -> Result<(Vec<ChatMessage>, bool), String> {
+        self.engine
+            .get_messages_around(thread_type, thread_id, target_ts, limit as i64)
     }
 
     pub fn send_text(
@@ -180,6 +196,11 @@ impl ApiClient {
 
     pub fn get_group_members(&self, group_id: &str) -> Result<Vec<GroupMember>, String> {
         self.engine.get_group_members(group_id)
+    }
+
+    /// Forces a network refresh of group members from Zalo and updates the SQLite cache.
+    pub fn refresh_group_members(&self, group_id: &str) -> Result<Vec<GroupMember>, String> {
+        self.engine.refresh_group_members(group_id)
     }
 
     pub fn search_messages(

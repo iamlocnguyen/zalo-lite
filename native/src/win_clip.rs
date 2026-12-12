@@ -17,6 +17,7 @@ const PREVIEW_MAX_EDGE: u32 = 96;
 /// Image captured from the Windows clipboard, ready for UI preview and upload.
 pub struct ClipboardImage {
     pub file_name: String,
+    pub mime: String,
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -57,7 +58,17 @@ pub fn read_clipboard_image() -> Result<Option<ClipboardImage>, String> {
         if !has_dib && !has_hdrop {
             return Ok(None);
         }
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for attempt in 0..3 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        if !opened {
             return Ok(None);
         }
 
@@ -150,8 +161,16 @@ fn load_hdrop_image(path: &PathBuf) -> Result<Option<ClipboardImage>, String> {
         .unwrap_or("clipboard.png")
         .to_string();
 
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "image/png",
+    }
+    .to_string();
+
     Ok(Some(ClipboardImage {
         file_name,
+        mime,
         bytes,
         width,
         height,
@@ -234,6 +253,7 @@ fn decode_dib_to_clipboard_image(dib: &[u8]) -> Result<ClipboardImage, String> {
     let file_name = format!("clipboard_{}.png", chrono::Local::now().timestamp());
     Ok(ClipboardImage {
         file_name,
+        mime: "image/png".to_string(),
         bytes: png_bytes,
         width,
         height,

@@ -604,7 +604,13 @@ fn insert_message_in_tx(
         .as_ref()
         .and_then(|q| serde_json::to_string(q).ok())
         .unwrap_or_default();
-    let preview = build_preview(&msg.kind, &msg.text, &msg.file_name);
+    let raw_preview = build_preview(&msg.kind, &msg.text, &msg.file_name);
+    let preview = format_conversation_preview(
+        msg.thread_type,
+        msg.is_self,
+        &msg.sender_name,
+        &raw_preview,
+    );
 
     let inserted = tx
         .execute(
@@ -784,6 +790,87 @@ impl ChatStore {
             }
         }
         Ok((messages, has_more))
+    }
+
+    /// Fetches a chronological window of messages centered around `target_ts` so jumping from
+    /// message search opens the historical context directly instead of jumping to the bottom.
+    ///
+    /// Returns `(messages, has_more_older)`.
+    pub fn get_messages_around(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+        target_ts: i64,
+        limit: i64,
+    ) -> Result<(Vec<ChatMessage>, bool), String> {
+        let lim = limit.clamp(10, MAX_PAGE_LIMIT);
+        let half = (lim / 2).max(5);
+
+        let mut older: Vec<ChatMessage> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
+                            kind, text, url, thumb, file_name, deleted, quote_json
+                     FROM messages
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND ts <= ?4
+                     ORDER BY ts DESC, msg_id DESC
+                     LIMIT ?5",
+                )
+                .map_err(|e| format!("Prepare get_messages_around(older) failed: {e}"))?;
+            let rows = stmt
+                .query_map(
+                    params![account_id, thread_type, thread_id, target_ts, half + 1],
+                    map_message_row,
+                )
+                .map_err(|e| format!("Query get_messages_around(older) failed: {e}"))?;
+            for r in rows {
+                older.push(r.map_err(|e| format!("Read message row failed: {e}"))?);
+            }
+        }
+        let has_more_older = older.len() as i64 > half;
+        if has_more_older {
+            older.truncate(half as usize);
+        }
+        older.reverse();
+
+        let mut newer: Vec<ChatMessage> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
+                            kind, text, url, thumb, file_name, deleted, quote_json
+                     FROM messages
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND ts > ?4
+                     ORDER BY ts ASC, msg_id ASC
+                     LIMIT ?5",
+                )
+                .map_err(|e| format!("Prepare get_messages_around(newer) failed: {e}"))?;
+            let rows = stmt
+                .query_map(
+                    params![account_id, thread_type, thread_id, target_ts, half],
+                    map_message_row,
+                )
+                .map_err(|e| format!("Query get_messages_around(newer) failed: {e}"))?;
+            for r in rows {
+                newer.push(r.map_err(|e| format!("Read message row failed: {e}"))?);
+            }
+        }
+
+        older.extend(newer);
+        if !older.is_empty() {
+            let ids: Vec<String> = older.iter().map(|m| m.msg_id.clone()).collect();
+            let reactions_map = self.get_reactions_for_messages(account_id, &ids)?;
+            for msg in &mut older {
+                if let Some(reacts) = reactions_map.get(&msg.msg_id) {
+                    msg.reactions = reacts.clone();
+                }
+            }
+        }
+        Ok((older, has_more_older))
     }
 
     /// Batched reaction lookup for a slice of `msg_id`s (avoids N+1 queries).
@@ -1101,9 +1188,9 @@ impl ChatStore {
     ) -> Result<Vec<SharedMediaItem>, String> {
         let lim = limit.clamp(1, 100);
         let filter_sql = match kind {
-            "image" => "kind = 'image' AND (url != '' OR thumb != '')",
-            "file" => "kind = 'file' AND (url != '' OR file_name != '')",
-            "link" => "(kind = 'link' OR text LIKE '%http://%' OR text LIKE '%https://%')",
+            "image" | "images" => "kind = 'image' AND (url != '' OR thumb != '')",
+            "file" | "files" => "kind IN ('file', 'video', 'voice') AND (url != '' OR file_name != '')",
+            "link" | "links" => "(kind = 'link' OR text LIKE '%http://%' OR text LIKE '%https://%')",
             other => return Err(format!("Unsupported shared media kind: {other}")),
         };
         let sql = format!(
@@ -1219,6 +1306,28 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         quote,
         reactions: Vec::new(),
     })
+}
+
+/// Formats conversation sidebar preview with sender prefix for self (`"Bạn: ..."`)
+/// or group messages (`"{sender_name}: ..."`), returning `preview` unchanged for 1:1 peer texts.
+pub(crate) fn format_conversation_preview(
+    thread_type: i32,
+    is_self: bool,
+    sender_name: &str,
+    preview: &str,
+) -> String {
+    if is_self {
+        format!("Bạn: {preview}")
+    } else if thread_type == 1 {
+        let who = sender_name.trim();
+        if !who.is_empty() {
+            format!("{who}: {preview}")
+        } else {
+            preview.to_string()
+        }
+    } else {
+        preview.to_string()
+    }
 }
 
 fn build_preview(kind: &str, text: &str, file_name: &str) -> String {

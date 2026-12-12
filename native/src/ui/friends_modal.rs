@@ -10,6 +10,7 @@ pub struct FriendsModalState {
     pub incoming_uid: String,
     pub sent_requests: Vec<SentFriendRequest>,
     pub online_friends: Vec<OnlineFriend>,
+    pub auto_loaded_for_open: bool,
 }
 
 pub enum FriendAction {
@@ -27,14 +28,22 @@ pub fn render_friends_modal(
 ) -> Vec<FriendAction> {
     let mut actions = Vec::new();
     if !state.open {
+        state.auto_loaded_for_open = false;
         return actions;
+    }
+    if !state.auto_loaded_for_open {
+        state.auto_loaded_for_open = true;
+        actions.push(FriendAction::RefreshSent);
+        actions.push(FriendAction::RefreshOnline);
     }
 
     let mut open = state.open;
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     egui::Window::new("Bạn bè & Lời mời kết bạn")
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(430.0)
         .show(ctx, |ui| {
             ui.label(egui::RichText::new("Xử lý lời mời kết bạn đến (theo User ID):").strong());
@@ -111,6 +120,12 @@ pub fn render_friends_modal(
                 .id_salt("online_friends")
                 .max_height(150.0)
                 .show(ui, |ui| {
+                    if state.online_friends.is_empty() {
+                        ui.colored_label(
+                            theme::C_MUTED,
+                            "Không có bạn bè đang online hoặc chưa kiểm tra.",
+                        );
+                    }
                     for on in &state.online_friends {
                         let name = conversations
                             .iter()
@@ -119,13 +134,13 @@ pub fn render_friends_modal(
                             .unwrap_or(&on.user_id);
                         ui.horizontal(|ui| {
                             theme::draw_avatar(ui, name, 24.0, false, Some(true));
-                            ui.label(name);
+                            ui.add(egui::Label::new(name).truncate());
                         });
                         ui.add_space(2.0);
                     }
                 });
         });
 
-    state.open = open;
+    state.open = open && !esc;
     actions
 }

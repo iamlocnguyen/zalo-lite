@@ -43,16 +43,17 @@ pub fn trim_process_by_pid(pid: u32) {
 /// Opens a lightweight temporary MS Edge `--app` window to `https://chat.zalo.me` for voice/video calls.
 /// When the user closes that call window, Windows frees 100% of its WebRTC RAM immediately.
 pub fn open_on_demand_call_window() -> Result<(), String> {
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    let local_edge = format!(r"{local_app}\Microsoft\Edge\Application\msedge.exe");
     let edge_candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        local_edge.as_str(),
     ];
     let edge = edge_candidates
         .iter()
         .find(|p| Path::new(p).exists())
         .ok_or_else(|| "Không tìm thấy Microsoft Edge để mở cửa sổ gọi.".to_string())?;
-
-    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
     let call_profile = format!(r"{local_app}\ZaloLite\call-profile");
 
     Command::new(edge)

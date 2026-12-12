@@ -6,7 +6,7 @@ use egui;
 // Core Brand & Accent Colors
 pub const C_NAV_BLUE: egui::Color32 = egui::Color32::from_rgb(0, 104, 255);
 pub const C_NAV_BLUE_ACTIVE: egui::Color32 = egui::Color32::from_rgb(0, 78, 196);
-pub const C_PRIMARY: egui::Color32 = egui::Color32::from_rgb(37, 132, 255);
+pub const C_PRIMARY: egui::Color32 = egui::Color32::from_rgb(59, 146, 255);
 pub const C_PRIMARY_SOFT: egui::Color32 = egui::Color32::from_rgb(22, 42, 74);
 
 // Dark Slate Surfaces
@@ -21,7 +21,7 @@ pub const C_BORDER_SOFT: egui::Color32 = egui::Color32::from_rgb(37, 49, 67);
 // Typography Colors
 pub const C_TEXT: egui::Color32 = egui::Color32::from_rgb(241, 245, 249);
 pub const C_SUBTEXT: egui::Color32 = egui::Color32::from_rgb(156, 170, 190);
-pub const C_MUTED: egui::Color32 = egui::Color32::from_rgb(104, 118, 139);
+pub const C_MUTED: egui::Color32 = egui::Color32::from_rgb(138, 152, 173);
 
 // Chat Bubbles
 pub const C_SELF_BUBBLE: egui::Color32 = egui::Color32::from_rgb(20, 72, 146);
@@ -53,6 +53,9 @@ pub const AVATAR_PALETTE: &[egui::Color32] = &[
 /// Applies the unified Zalo PC Dark Mode `egui::Style` (typography, radii, strokes, spacing).
 pub fn configure_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
+    // Disable text-selection I-beam cursor on UI labels/names so clicking rows never highlights text.
+    // Message body bubbles opt back into `.selectable(true)` individually.
+    style.interaction.selectable_labels = false;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size.y = 28.0;

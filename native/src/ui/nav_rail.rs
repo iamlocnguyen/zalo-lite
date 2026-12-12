@@ -25,6 +25,8 @@ pub fn render_nav_rail(
     ctx: &egui::Context,
     active: ActiveNav,
     total_unread: i32,
+    pending_contacts: usize,
+    settings_open: bool,
     account_name: &str,
     is_online: bool,
 ) -> Option<NavRailAction> {
@@ -77,8 +79,13 @@ pub fn render_nav_rail(
                         theme::C_WARN
                     },
                 );
+                let status_label = if is_online {
+                    "Trực tuyến"
+                } else {
+                    "Đang ngoại tuyến / Nối lại"
+                };
                 if resp
-                    .on_hover_text(format!("{account_name} — Hồ sơ, Mã QR & Tài khoản"))
+                    .on_hover_text(format!("{account_name} ({status_label}) — Hồ sơ & Mã QR"))
                     .clicked()
                 {
                     action = Some(NavRailAction::OpenProfile);
@@ -106,13 +113,20 @@ pub fn render_nav_rail(
                     action = Some(NavRailAction::SwitchNav(ActiveNav::Messages));
                 }
 
+                let contact_badge = if pending_contacts > 99 {
+                    Some("99+".to_string())
+                } else if pending_contacts > 0 {
+                    Some(pending_contacts.to_string())
+                } else {
+                    None
+                };
                 ui.add_space(6.0);
                 if rail_icon_button(
                     ui,
                     Icon::Contacts,
                     "Danh bạ & Lời mời",
-                    active == ActiveNav::Contacts,
-                    None,
+                    active == ActiveNav::Contacts && !settings_open,
+                    contact_badge.as_deref(),
                 )
                 .clicked()
                 {
@@ -139,7 +153,7 @@ pub fn render_nav_rail(
                     ui,
                     Icon::Settings,
                     "Cài đặt, Quyền riêng tư & Đăng xuất",
-                    false,
+                    settings_open,
                     None,
                 )
                 .clicked()

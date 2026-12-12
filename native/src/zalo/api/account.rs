@@ -72,16 +72,21 @@ pub fn fetch_account_settings(agent: &ureq::Agent, session: &ZaloSession) -> Res
         Some(&json!({})),
     )?;
     let s = data.get("setting").unwrap_or(&data);
-    let get_i = |k: &str| s.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let get_i = |keys: &[&str], default: i32| {
+        keys.iter()
+            .find_map(|k| s.get(*k).and_then(|v| v.as_i64()))
+            .unwrap_or(i64::from(default)) as i32
+    };
     Ok(PrivacySettings {
-        show_online_status: get_i("show_online_status"),
-        display_seen_status: get_i("display_seen_status"),
-        receive_message: get_i("receive_message"),
-        accept_call: get_i("accept_call"),
-        add_friend_via_phone: get_i("add_friend_via_phone"),
-        add_friend_via_qr: get_i("add_friend_via_qr"),
-        archived_chat: get_i("archived_chat"),
-        quick_message: get_i("quick_message"),
+        show_online_status: get_i(&["show_online_status"], 1),
+        display_seen_status: get_i(&["display_seen_status"], 1),
+        receive_message: get_i(&["receive_message"], 1),
+        // Zalo API returns `accept_stranger_call` / `archivedChatStatus` / `quickMessageStatus`.
+        accept_call: get_i(&["accept_stranger_call", "accept_call"], 2),
+        add_friend_via_phone: get_i(&["add_friend_via_phone"], 1),
+        add_friend_via_qr: get_i(&["add_friend_via_qr"], 1),
+        archived_chat: get_i(&["archivedChatStatus", "archived_chat"], 1),
+        quick_message: get_i(&["quickMessageStatus", "quick_message"], 1),
     })
 }
 
@@ -92,22 +97,33 @@ pub fn update_account_setting(
     key: &str,
     value: i32,
 ) -> Result<(), String> {
-    let valid = match key {
+    // Normalize legacy/UI aliases onto Zalo's actual `UpdateSettingsType` wire keys.
+    let wire_key = match key {
+        "accept_call" => "accept_stranger_call",
+        "archived_chat" => "archivedChatStatus",
+        "quick_message" => "quickMessageStatus",
+        other => other,
+    };
+    let valid = match wire_key {
         "show_online_status"
         | "display_seen_status"
         | "add_friend_via_phone"
         | "add_friend_via_qr"
         | "add_friend_via_group"
-        | "archived_chat" => matches!(value, 0 | 1),
+        | "add_friend_via_contact"
+        | "display_on_recommend_friend"
+        | "archivedChatStatus"
+        | "quickMessageStatus" => matches!(value, 0 | 1),
+        "view_birthday" => matches!(value, 0 | 1 | 2),
         "receive_message" => matches!(value, 1 | 2),
-        "accept_call" => matches!(value, 1 | 2 | 3),
+        "accept_stranger_call" => matches!(value, 2 | 3 | 4),
         _ => return Err(format!("Khóa cài đặt không hợp lệ: '{key}'")),
     };
     if !valid {
         return Err(format!("Giá trị {value} ngoài miền hợp lệ cho '{key}'"));
     }
     let mut map = serde_json::Map::new();
-    map.insert(key.to_string(), json!(value));
+    map.insert(wire_key.to_string(), json!(value));
     let _ = call_zalo_api(
         agent,
         session,

@@ -115,11 +115,13 @@ pub fn render_contacts_workspace(
             });
             ui.add_space(12.0);
 
-            for (tab, title) in [
-                (ContactsTab::Friends, "Danh sách bạn bè"),
-                (ContactsTab::Groups, "Danh sách nhóm"),
-                (ContactsTab::FriendRequests, "Lời mời kết bạn"),
-                (ContactsTab::GroupInvites, "Lời mời vào nhóm"),
+            let req_badge = state.incoming_requests.len();
+            let inv_badge = state.group_invites.len();
+            for (tab, title, badge_cnt) in [
+                (ContactsTab::Friends, "Danh sách bạn bè", 0usize),
+                (ContactsTab::Groups, "Danh sách nhóm", 0usize),
+                (ContactsTab::FriendRequests, "Lời mời kết bạn", req_badge),
+                (ContactsTab::GroupInvites, "Lời mời vào nhóm", inv_badge),
             ] {
                 let selected = state.tab == tab;
                 let (rect, resp) = ui.allocate_exact_size(
@@ -143,10 +145,15 @@ pub fn render_contacts_workspace(
                     );
                     ui.painter().rect_filled(bar, 1.5, theme::C_NAV_BLUE);
                 }
+                let lbl = if badge_cnt > 0 {
+                    format!("{title} ({badge_cnt})")
+                } else {
+                    title.to_string()
+                };
                 ui.painter().text(
                     egui::pos2(rect.left() + 14.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
-                    title,
+                    lbl,
                     egui::FontId::proportional(13.5),
                     if selected {
                         theme::C_PRIMARY
@@ -203,19 +210,22 @@ fn render_friends_tab(
         .filter(|c| c.thread_type == 0)
         .collect();
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new(format!("Bạn bè ({})", friends.len()))
                 .strong()
                 .size(16.5)
                 .color(theme::C_TEXT),
         );
-        ui.add_space(12.0);
+        ui.add_space(8.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.search)
                 .hint_text("Tìm bạn bè...")
-                .desired_width(220.0),
+                .desired_width(210.0),
         );
+        if !state.search.is_empty() && theme::ghost_button(ui, "×").clicked() {
+            state.search.clear();
+        }
         if theme::secondary_button(ui, "Kiểm tra Online").clicked() {
             actions.push(ContactsAction::RefreshOnline);
         }
@@ -226,17 +236,24 @@ fn render_friends_tab(
 
     let q = state.search.trim().to_lowercase();
     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        let mut shown = 0usize;
         for f in friends {
             if !q.is_empty() && !f.name.to_lowercase().contains(&q) && !f.thread_id.contains(&q) {
                 continue;
             }
+            shown += 1;
             let is_on = online_set.contains(f.thread_id.as_str());
             theme::card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     theme::draw_avatar(ui, &f.name, 34.0, false, Some(is_on));
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&f.name).strong().color(theme::C_TEXT));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&f.name).strong().color(theme::C_TEXT),
+                            )
+                            .truncate(),
+                        );
                         ui.colored_label(
                             if is_on {
                                 theme::C_ONLINE
@@ -263,6 +280,9 @@ fn render_friends_tab(
                 });
             });
             ui.add_space(5.0);
+        }
+        if shown == 0 {
+            ui.colored_label(theme::C_MUTED, "Không có bạn bè phù hợp.");
         }
     });
 }
@@ -292,32 +312,45 @@ fn render_groups_tab(
     });
 
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.add(
+    ui.horizontal_wrapped(|ui| {
+        let lr = ui.add(
             egui::TextEdit::singleline(&mut state.join_link_input)
                 .hint_text("Dán link nhóm https://zalo.me/g/... để tham gia")
-                .desired_width(320.0),
+                .desired_width(280.0),
         );
-        if theme::secondary_button(ui, "Tham gia bằng link").clicked()
-            && !state.join_link_input.trim().is_empty()
-        {
-            actions.push(ContactsAction::JoinGroupByLink(
-                state.join_link_input.trim().to_string(),
-            ));
-            state.join_link_input.clear();
-        }
+        let enter = lr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let trimmed = state.join_link_input.trim().to_string();
+        let valid_link = trimmed.starts_with("https://zalo.me/");
+        ui.add_enabled_ui(valid_link, |ui| {
+            if theme::secondary_button(ui, "Tham gia bằng link")
+                .on_disabled_hover_text("Link nhóm phải bắt đầu bằng https://zalo.me/")
+                .clicked()
+                || (enter && valid_link)
+            {
+                actions.push(ContactsAction::JoinGroupByLink(trimmed.clone()));
+                state.join_link_input.clear();
+            }
+        });
     });
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(6.0);
 
     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        if groups.is_empty() {
+            ui.colored_label(theme::C_MUTED, "Chưa có nhóm trò chuyện nào.");
+        }
         for g in groups {
             theme::card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     theme::draw_avatar(ui, &g.name, 34.0, true, None);
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&g.name).strong().color(theme::C_TEXT));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&g.name).strong().color(theme::C_TEXT),
+                        )
+                        .truncate(),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::secondary_button(ui, "Mở nhóm").clicked() {
                             actions.push(ContactsAction::OpenConversation(
@@ -419,13 +452,20 @@ fn render_requests_tab(
             state.sent_requests.len()
         )).strong());
         ui.add_space(4.0);
+        if state.sent_requests.is_empty() {
+            ui.colored_label(theme::C_MUTED, "Không có lời mời đã gửi nào.");
+        }
         for s in &state.sent_requests {
             theme::card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&s.display_name).strong());
-                    ui.colored_label(
-                        theme::C_MUTED,
-                        egui::RichText::new(&s.message).small(),
+                    ui.add(egui::Label::new(egui::RichText::new(&s.display_name).strong()).truncate());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&s.message)
+                                .small()
+                                .color(theme::C_MUTED),
+                        )
+                        .truncate(),
                     );
                 });
             });

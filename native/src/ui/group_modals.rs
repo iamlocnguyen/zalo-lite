@@ -24,6 +24,7 @@ pub fn render_create_group_modal(
 
     let mut submit: Option<(String, Vec<String>)> = None;
     let mut open = state.open;
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     egui::Window::new("Tạo nhóm trò chuyện mới")
         .open(&mut open)
         .collapsible(false)
@@ -31,9 +32,18 @@ pub fn render_create_group_modal(
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(390.0)
         .show(ctx, |ui| {
-            ui.colored_label(theme::C_SUBTEXT, egui::RichText::new("Tên nhóm:").small());
+            ui.horizontal(|ui| {
+                ui.colored_label(theme::C_SUBTEXT, egui::RichText::new("Tên nhóm:").small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.colored_label(
+                        theme::C_MUTED,
+                        egui::RichText::new(format!("{}/100", state.name.chars().count())).small(),
+                    );
+                });
+            });
             ui.add(
                 egui::TextEdit::singleline(&mut state.name)
+                    .char_limit(100)
                     .hint_text("Nhập tên nhóm (tối đa 100 ký tự)...")
                     .desired_width(f32::INFINITY),
             );
@@ -55,10 +65,12 @@ pub fn render_create_group_modal(
 
             let q = state.search.trim().to_lowercase();
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                let mut any = false;
                 for c in conversations.iter().filter(|c| c.thread_type == 0) {
                     if !q.is_empty() && !c.name.to_lowercase().contains(&q) && !c.thread_id.contains(&q) {
                         continue;
                     }
+                    any = true;
                     let mut checked = state.selected_ids.contains(&c.thread_id);
                     ui.horizontal(|ui| {
                         theme::draw_avatar(ui, &c.name, 26.0, false, None);
@@ -72,13 +84,26 @@ pub fn render_create_group_modal(
                     });
                     ui.add_space(2.0);
                 }
+                if !any {
+                    ui.colored_label(theme::C_MUTED, "Không tìm thấy bạn bè phù hợp.");
+                }
             });
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let can_create = !state.name.trim().is_empty() && state.selected_ids.len() >= 2;
+                let tip = if state.name.trim().is_empty() {
+                    "Vui lòng nhập tên nhóm"
+                } else if state.selected_ids.len() < 2 {
+                    "Cần chọn ít nhất 2 thành viên"
+                } else {
+                    "Tạo nhóm mới"
+                };
                 ui.add_enabled_ui(can_create, |ui| {
-                    if theme::primary_button(ui, "Tạo nhóm").clicked() {
+                    if theme::primary_button(ui, "Tạo nhóm")
+                        .on_disabled_hover_text(tip)
+                        .clicked()
+                    {
                         submit = Some((
                             state.name.trim().to_string(),
                             state.selected_ids.iter().cloned().collect(),
@@ -91,13 +116,14 @@ pub fn render_create_group_modal(
             });
         });
 
-    if submit.is_some() {
+    if esc {
+        open = false;
+    }
+    if submit.is_some() || !open || !state.open {
         state.open = false;
         state.name.clear();
         state.search.clear();
         state.selected_ids.clear();
-    } else {
-        state.open = open;
     }
     submit
 }
