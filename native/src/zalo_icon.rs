@@ -1,8 +1,10 @@
 //! Crisp procedural Zalo Blue (`#0068FF`) rounded-square icon with white chat bubble & bold "Z"
 //! for Window Titlebar, Taskbar (`egui::IconData`), and Windows System Tray (`HICON`).
 //! Zero external image assets or crate dependencies.
+#[cfg(windows)]
 use std::ffi::c_void;
 
+#[cfg(windows)]
 #[repr(C)]
 struct IconInfo {
     f_icon: i32,
@@ -12,6 +14,7 @@ struct IconInfo {
     hbm_color: *mut c_void,
 }
 
+#[cfg(windows)]
 #[link(name = "gdi32")]
 extern "system" {
     fn CreateBitmap(
@@ -24,6 +27,7 @@ extern "system" {
     fn DeleteObject(ho: *mut c_void) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "user32")]
 extern "system" {
     fn CreateIconIndirect(piconinfo: *const IconInfo) -> *mut c_void;
@@ -93,6 +97,7 @@ pub fn generate_zalo_rgba(size: u32) -> Vec<u8> {
 
 /// Creates a Win32 `HICON` (32-bit BGRA with alpha) for the Windows System Tray.
 /// Caller should destroy the returned icon via `DestroyIcon` on shutdown.
+#[cfg(windows)]
 pub fn create_zalo_hicon(size: u32) -> *mut c_void {
     let rgba = generate_zalo_rgba(size);
     let mut bgra = Vec::with_capacity(rgba.len());

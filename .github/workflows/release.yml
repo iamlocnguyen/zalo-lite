@@ -1,0 +1,117 @@
+name: Build desktop downloads
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: i686-pc-windows-msvc
+            label: windows-x86
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            label: windows-arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            label: macos-intel
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            label: macos-apple-silicon
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Build Windows binary
+        if: runner.os == 'Windows'
+        run: cargo build --locked --manifest-path native/Cargo.toml --release --target ${{ matrix.target }}
+
+      - name: Package Windows download
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'zalo-lite-dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item "native/target/${{ matrix.target }}/release/zalo-lite-native.exe" (Join-Path $dist 'ZaloLite.exe')
+          Copy-Item 'README.md' (Join-Path $dist 'README.md')
+          Compress-Archive -Path (Join-Path $dist '*') -DestinationPath (Join-Path $env:RUNNER_TEMP 'ZaloLite-${{ matrix.label }}.zip') -Force
+
+      - name: Build and package macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path native/Cargo.toml --release --target "${{ matrix.target }}"
+
+          app="$RUNNER_TEMP/Zalo Lite.app"
+          contents="$app/Contents"
+          mkdir -p "$contents/MacOS" "$contents/Resources"
+          cp "native/target/${{ matrix.target }}/release/zalo-lite-native" "$contents/MacOS/ZaloLite"
+          cp packaging/macos/Info.plist "$contents/Info.plist"
+
+          version="${GITHUB_REF_NAME#v}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$contents/Info.plist"
+
+          icon_png="$RUNNER_TEMP/zalo-lite-icon.png"
+          "$contents/MacOS/ZaloLite" "--export-icon=$icon_png"
+          iconset="$RUNNER_TEMP/ZaloLite.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 128 256 512; do
+            double=$((size * 2))
+            sips -z "$size" "$size" "$icon_png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+            sips -z "$double" "$double" "$icon_png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$iconset" -o "$contents/Resources/AppIcon.icns"
+
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/ZaloLite-${{ matrix.label }}.zip"
+          hdiutil create -volname "Zalo Lite" -srcfolder "$app" -ov -format UDZO "$RUNNER_TEMP/ZaloLite-${{ matrix.label }}.dmg"
+
+      - name: Upload packaged download
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: ${{ runner.temp }}/ZaloLite-${{ matrix.label }}.*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            Windows downloads are portable ZIP files for x86, x64, and ARM64.
+            macOS downloads include Intel and Apple Silicon app bundles in ZIP and DMG formats.
+
+            macOS builds are unsigned. On first launch, use Finder's Open action to confirm the app.

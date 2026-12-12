@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Zalo Lite Native GUI (Rust pure CPU software-rendered `egui` + `softbuffer` + `winit`).
 //! Full A–Z personal Zalo messaging client engineered for ultra-low RAM (0 OpenGL/GPU drivers):
 //! - Zero embedded default fonts (uses Windows `segoeui.ttf`)
@@ -11,11 +11,26 @@ mod backend;
 mod models;
 mod sw_host;
 mod ui;
+#[cfg(windows)]
 mod win_clip;
+#[cfg(target_os = "macos")]
+#[path = "mac_clip.rs"]
+mod win_clip;
+#[cfg(windows)]
 mod win_mem;
+#[cfg(target_os = "macos")]
+#[path = "mac_platform.rs"]
+mod win_mem;
+#[cfg(windows)]
+mod win_tray;
+#[cfg(target_os = "macos")]
+#[path = "mac_tray.rs"]
 mod win_tray;
 mod zalo;
 mod zalo_icon;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+compile_error!("Zalo Lite desktop currently supports Windows and macOS only.");
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,6 +90,18 @@ const REACTIONS: &[(&str, &str)] = &[
 /// in-process `ZaloEngine` (0 Node.js), configures Vietnamese fonts + Dark Mode, and runs the
 /// CPU software-rendered `winit` + `softbuffer` host (0 OpenGL).
 fn main() -> Result<(), String> {
+    if let Some(icon_path) =
+        std::env::args().find_map(|arg| arg.strip_prefix("--export-icon=").map(str::to_owned))
+    {
+        let size = 1024;
+        let rgba = zalo_icon::generate_zalo_rgba(size);
+        let icon = image::RgbaImage::from_raw(size, size, rgba)
+            .ok_or_else(|| "Could not create app icon pixels".to_string())?;
+        icon.save(&icon_path)
+            .map_err(|e| format!("Could not write app icon: {e}"))?;
+        return Ok(());
+    }
+
     // Optional headless verification mode (`--self-check`) for Step 5 live checks (DPAPI, crypto, SQLite).
     if std::env::args().any(|a| a == "--self-check") {
         run_self_check();
@@ -134,10 +161,17 @@ fn main() -> Result<(), String> {
 
 /// Loads Windows Segoe UI (fallback Arial/Tahoma) without bundling unused egui default fonts.
 fn configure_vietnamese_fonts(ctx: &egui::Context) {
+    #[cfg(windows)]
     let candidates = [
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
         r"C:\Windows\Fonts\tahoma.ttf",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
     ];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {

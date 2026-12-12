@@ -1,50 +1,48 @@
 # Zalo Lite
 
-A lightweight Windows desktop messaging client for Zalo built with **Node.js v24**, **`zca-js`**, built-in **`node:sqlite`** (WAL mode), **Windows DPAPI** session encryption, and a zero-framework **Vanilla HTML/CSS/JS** interface launched in a stripped-down **Microsoft Edge `--app`** window.
-
-## Why?
-The official Zalo PC desktop client is built on Electron and often consumes **1.3 – 2.1+ GB RAM**. Zalo Lite replaces it with a minimal Node.js backend (~70–85 MB) + a stripped Edge app window, cutting private RAM usage by **75%+**.
+Zalo Lite is an unofficial desktop client built with Rust, `egui`, and SQLite. Native downloads are built for Windows and macOS, with the same messaging engine and a platform-specific shell.
 
 ## Features
-- **QR Login & DPAPI Session Storage:** Scan QR once; credentials (`cookie`, `imei`, `userAgent`) are encrypted with Windows DPAPI (`CurrentUser`) at `%LOCALAPPDATA%\ZaloLite\session.enc`.
-- **14-Day Phone History Sync:** One-click sync (`⬇`) to pull recent conversations & message timestamps sorted chronologically.
-- **Core Messaging:**
-  - Personal & group realtime chat (`selfListen` + deduplication)
-  - `@Tag` group members & `@All`
-  - Reply / Quote, Reactions, Recall (Undo), Forward (up to 5 chats), Copy
-  - Multi-file & image upload (up to 5 files / 25 MB each), `Ctrl+V` clipboard image paste, drag-and-drop, in-app Lightbox
-  - Message search (`Ctrl+F`) per conversation or globally across SQLite history
-  - Find user by phone number (`📞`)
-  - Typing indicator & desktop notifications
-- **Localhost Hardening:** Binds strictly to `127.0.0.1` on an ephemeral port with a per-launch 256-bit Bearer token, strict `Host`/`Origin` validation, CSP headers, and XSS-safe DOM rendering.
 
-## Requirements
-- Windows 10/11 with Microsoft Edge installed
-- Node.js `>= 22.13.0` (tested on `v24.14.0`)
+- QR login and saved sessions
+- Realtime personal and group chats
+- Replies, reactions, recall, forwarding, and member mentions
+- Image/file uploads, clipboard image paste, and drag-and-drop
+- Message search, contact lookup, typing indicators, and notifications
+- Local SQLite history and recent-message sync
 
-## Usage
+## Supported downloads
 
-### 1-Click Install (Recommended)
-Double-click **`Install-ZaloLite.bat`** in the project folder. It will automatically:
-1. Check/install **Node.js** and **Rust** (via `winget` if missing)
-2. Run `npm install` and build the Rust Native GUI (`cargo build --release`)
-3. Create a **`Zalo Lite`** shortcut with the Zalo icon directly on your **Desktop**
+- Windows 10/11: 32-bit x86, x64, and ARM64
+- macOS 11 or newer: Intel and Apple Silicon
 
-### Manual Run — Option 1: Rust Native GUI (Lightest — ~170–185 MB Private RAM, 4-Zone Dark Mode, System Tray)
-Requires Rust (`cargo`):
-```powershell
-npm install
-cd native
-cargo build --release
-.\target\release\zalo-lite-native.exe
+When a `v*` tag is pushed, GitHub Actions builds the platform downloads and attaches them to a GitHub Release. Visit [Releases](https://github.com/iamlocnguyen/zalo-lite/releases) to download them.
+
+Windows downloads are portable ZIPs. Extract the archive and run `ZaloLite.exe`.
+
+macOS downloads include a DMG and ZIP for each Mac processor. Open the DMG and drag `Zalo Lite.app` into Applications. These builds are unsigned; on first launch, use Finder's **Open** action to confirm.
+
+## Local data and session security
+
+- Windows stores app data under `%LOCALAPPDATA%\ZaloLite` and protects saved sessions with Windows DPAPI.
+- macOS stores app data under `~/Library/Application Support/ZaloLite`; the session file uses AES-256-GCM with its key in macOS Keychain.
+
+Windows supports hiding the app in the system tray. On macOS, closing the window quits the app; notifications use the system notification center, and voice/video calls open the default browser.
+
+## Build from source
+
+### Windows
+
+Run `Install-ZaloLite.bat`. The installer downloads portable Rust and MinGW-w64 tools into `.runtime`, builds the native app, and creates a Desktop shortcut. The first build needs WinGet and an internet connection.
+
+### macOS
+
+Install Rust, Xcode Command Line Tools, and then run:
+
+```sh
+cargo build --manifest-path native/Cargo.toml --release
 ```
-
-### Option 2: MS Edge `--app` GUI (~264 MB Private / 584 MB WS)
-```powershell
-npm install
-npm start
-```
-Or double-click **`ZaloLite.vbs`** to launch without a console window.
 
 ## Disclaimer
-This project uses the unofficial [`zca-js`](https://github.com/RFS-ADRENO/zca-js) library. Using unofficial clients violates Zalo's Terms of Service and carries a risk of account checkpoints or bans. Use responsibly and test on a secondary account first.
+
+This project communicates with Zalo using an unofficial API implementation. Unofficial Zalo clients may violate Zalo's Terms of Service and can lead to account checkpoints or bans. Use responsibly.

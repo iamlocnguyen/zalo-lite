@@ -27,8 +27,12 @@ fn auth_log_error(msg: &str) {
 
 pub const DEFAULT_API_TYPE: u32 = 30;
 pub const DEFAULT_API_VERSION: u32 = 695;
+#[cfg(windows)]
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0";
 
 /// Single cookie entry stored in our lightweight in-memory jar.
 #[derive(Debug, Clone)]
