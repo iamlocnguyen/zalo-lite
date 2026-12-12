@@ -31,6 +31,8 @@ jobs:
             target: aarch64-apple-darwin
             label: macos-apple-silicon
     runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_BUILD_WARNINGS: allow
     steps:
       - uses: actions/checkout@v6
 
