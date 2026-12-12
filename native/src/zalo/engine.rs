@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::models::{
     AccountInfo, BackendState, BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem,
@@ -19,19 +20,31 @@ use crate::zalo::dpapi::{
     data_dir, delete_encrypted_session, load_encrypted_session, save_encrypted_session,
 };
 use crate::zalo::store::{ChatStore, ConversationSeed, IncomingMessage};
-use crate::zalo::ws::{spawn_zalo_ws_listener, PendingFileDoneRegistry};
+use crate::zalo::sync::{self, SyncProgressEvent, SyncV2Summary};
+use crate::zalo::ws::{spawn_zalo_ws_listener, PendingFileDoneRegistry, WsCommandHub};
+
+struct SyncFlightGuard<'a>(&'a AtomicBool);
+impl Drop for SyncFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// In-process pure Rust Zalo backend engine (0 Node.js, 0 localhost server).
 pub struct ZaloEngine {
     pub http: ureq::Agent,
     pub store: Arc<Mutex<ChatStore>>,
     pub file_done_reg: PendingFileDoneRegistry,
+    ws_hub: WsCommandHub,
     session_path: PathBuf,
     session: Arc<RwLock<Option<ZaloSession>>>,
     account: Arc<RwLock<Option<AccountInfo>>>,
     state: Arc<RwLock<BackendState>>,
     qr_cancel: Arc<AtomicBool>,
     ws_stop: Arc<Mutex<Arc<AtomicBool>>>,
+    ws_force_resync: Arc<AtomicBool>,
+    sync_in_flight: Arc<AtomicBool>,
+    sync_cancel: Arc<AtomicBool>,
     ui_bridge: Arc<Mutex<Option<(Sender<UiEvent>, egui::Context, Arc<Mutex<SharedNotifyState>>)>>>,
 }
 
@@ -49,6 +62,7 @@ impl ZaloEngine {
             http,
             store: Arc::new(Mutex::new(store)),
             file_done_reg: PendingFileDoneRegistry::new(),
+            ws_hub: WsCommandHub::new(),
             session_path,
             session: Arc::new(RwLock::new(None)),
             account: Arc::new(RwLock::new(None)),
@@ -60,6 +74,9 @@ impl ZaloEngine {
             })),
             qr_cancel: Arc::new(AtomicBool::new(false)),
             ws_stop: Arc::new(Mutex::new(Arc::new(AtomicBool::new(true)))),
+            ws_force_resync: Arc::new(AtomicBool::new(false)),
+            sync_in_flight: Arc::new(AtomicBool::new(false)),
+            sync_cancel: Arc::new(AtomicBool::new(false)),
             ui_bridge: Arc::new(Mutex::new(None)),
         }))
     }
@@ -109,6 +126,7 @@ impl ZaloEngine {
     }
 
     fn stop_ws(&self) {
+        self.sync_cancel.store(true, Ordering::Release);
         if let Ok(mut guard) = self.ws_stop.lock() {
             guard.store(true, Ordering::Relaxed);
             *guard = Arc::new(AtomicBool::new(true));
@@ -117,6 +135,8 @@ impl ZaloEngine {
 
     fn start_ws(&self, session: ZaloSession) {
         self.stop_ws();
+        self.sync_cancel.store(false, Ordering::Release);
+        self.ws_force_resync.store(false, Ordering::Release);
         let stop_flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.ws_stop.lock() {
             *guard = Arc::clone(&stop_flag);
@@ -130,7 +150,9 @@ impl ZaloEngine {
                 ctx,
                 shared_notify,
                 self.file_done_reg.clone(),
+                self.ws_hub.clone(),
                 stop_flag,
+                Arc::clone(&self.ws_force_resync),
             );
         }
     }
@@ -150,17 +172,28 @@ impl ZaloEngine {
                     }
                     if let Ok(mut a) = self.account.write() {
                         *a = Some(AccountInfo {
-                            user_id: uid,
+                            user_id: uid.clone(),
                             name,
                             avatar: String::new(),
                         });
                     }
+                    // Only run cmd 590 delta catch-up if the previous run ended via "Thoát hẳn".
+                    // Normal X-to-tray hide/restore, Alt-Tab focus, or reconnect() will never trigger it.
+                    let should_delta_sync = self
+                        .store
+                        .lock()
+                        .ok()
+                        .and_then(|db| db.claim_resume_sync(&uid).ok())
+                        .unwrap_or(false);
                     self.start_ws(sess);
                     self.emit_state("online", "Đã kết nối Zalo (100% Rust)", None);
                     let eng = Arc::clone(self);
                     thread::spawn(move || {
                         let _ = eng.sync_contacts();
                         eng.emit_event(UiEvent::ContactsSynced);
+                        if should_delta_sync {
+                            eng.sync_delta_background();
+                        }
                     });
                 }
                 Err(e) => {
@@ -204,16 +237,21 @@ impl ZaloEngine {
             match res {
                 Ok((saved, sess, account_info)) => {
                     let _ = save_encrypted_session(&eng.session_path, &saved);
+                    let uid = sess.uid.clone();
                     if let Ok(mut g) = eng.session.write() {
                         *g = Some(sess.clone());
                     }
                     if let Ok(mut a) = eng.account.write() {
                         *a = Some(account_info);
                     }
+                    if let Ok(db) = eng.store.lock() {
+                        let _ = db.clear_resume_sync(&uid);
+                    }
                     eng.start_ws(sess);
                     eng.emit_state("online", "Đăng nhập thành công (100% Rust)", None);
                     let _ = eng.sync_contacts();
                     eng.emit_event(UiEvent::ContactsSynced);
+                    eng.sync_delta_background();
                 }
                 Err(e) => eng.emit_state("awaiting_qr", &e, None),
             }
@@ -233,9 +271,27 @@ impl ZaloEngine {
         Ok(())
     }
 
+    /// Signs out of the current session, clears any pending full-exit sync marker for that
+    /// account so another account cannot inherit it, and deletes `session.enc`.
     pub fn logout(&self) -> Result<(), String> {
         self.qr_cancel.store(true, Ordering::Relaxed);
         self.stop_ws();
+        let uid_opt = self
+            .account
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.user_id.clone()))
+            .or_else(|| {
+                self.session
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.uid.clone()))
+            });
+        if let Some(uid) = uid_opt {
+            if let Ok(db) = self.store.lock() {
+                let _ = db.clear_resume_sync(&uid);
+            }
+        }
         if let Ok(mut g) = self.session.write() {
             *g = None;
         }
@@ -247,12 +303,180 @@ impl ZaloEngine {
         Ok(())
     }
 
+    /// Persists a per-account marker in `chat.db` indicating the user explicitly clicked
+    /// "Thoát hẳn" so the next cold launch performs a delta catch-up sync (`cmd 590`).
+    ///
+    /// No-op when not signed in or if the DB lock is unavailable so shutdown never blocks.
+    pub fn mark_explicit_quit(&self) {
+        let uid_opt = self
+            .account
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.user_id.clone()))
+            .or_else(|| {
+                self.session
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.uid.clone()))
+            });
+        if let Some(uid) = uid_opt {
+            if !uid.trim().is_empty() {
+                if let Ok(db) = self.store.lock() {
+                    let _ = db.mark_resume_sync_pending(&uid, chrono::Utc::now().timestamp_millis());
+                }
+            }
+        }
+    }
+
+    /// Signals the active WebSocket listener to immediately pull recent 1-on-1 (`cmd 510`)
+    /// and group (`cmd 511`) messages from Zalo into SQLite.
+    ///
+    /// Never launches `cmd 590` phone-backed delta sync (which is reserved exclusively for
+    /// cold restarts after an explicit "Thoát hẳn" exit or fresh QR login).
+    ///
+    /// # Errors
+    /// Returns an error if the engine is not currently signed in.
+    pub fn trigger_resync(&self) -> Result<(), String> {
+        let _ = self.require_session()?;
+        self.ws_force_resync.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Runs Zalo's standard E2EE `syncMessages` (`cmd 590/591/592` + `libzproto` WASM + `ruzstd` +
+    /// `/api/gid/decrypt`) for the last `days` calendar days, saving every batch into `chat.db`.
+    /// Never returns fake success when WS is offline or phone confirmation fails.
+    pub fn sync_recent_messages(&self, days: i32) -> Result<SyncV2Summary, String> {
+        self.run_sync_since_ms(sync::default_from_ms(days), Duration::from_secs(120), false)
+    }
+
+    /// Automatically catches up any messages missed while the app was closed after an explicit
+    /// "Thoát hẳn" exit (or on fresh QR login), scanning from `(newest_db_ts - 24h)` clamped
+    /// within the last 14 days so Windows clock skew never skips server messages.
+    pub fn sync_delta_background(&self) {
+        let Ok(sess) = self.require_session() else {
+            return;
+        };
+        // Wait briefly for the WS cipher_key handshake right after startup/login.
+        let wait_until = Instant::now() + Duration::from_secs(12);
+        while !self.is_ws_ready() && Instant::now() < wait_until {
+            if self.sync_cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        if !self.is_ws_ready() {
+            return;
+        }
+        let floor_14d = sync::default_from_ms(14);
+        let latest_ts = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|db| db.get_global_latest_ts(&sess.uid).ok().flatten())
+            .unwrap_or(0);
+        let from_ms = if latest_ts > 0 {
+            (latest_ts - 24 * 3_600_000).max(floor_14d)
+        } else {
+            floor_14d
+        };
+
+        match self.run_sync_since_ms(from_ms, Duration::from_secs(40), true) {
+            Ok(s) => {
+                if s.saved_new_messages > 0 {
+                    self.emit_event(UiEvent::Toast(format!(
+                        "Đã tự đồng bộ +{} tin nhắn mới lúc bạn tắt app.",
+                        s.saved_new_messages
+                    )));
+                }
+            }
+            Err(e) => {
+                sync::session::ws_log_sync_err(&format!("auto_delta_sync skipped: {e}"));
+            }
+        }
+    }
+
+    fn run_sync_since_ms(
+        &self,
+        from_ms: i64,
+        confirm_timeout: Duration,
+        quiet: bool,
+    ) -> Result<SyncV2Summary, String> {
+        let sess = self.require_session()?;
+        if self
+            .sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("Đang đồng bộ tin nhắn từ điện thoại, vui lòng chờ hoàn tất.".to_string());
+        }
+        let _flight_guard = SyncFlightGuard(&self.sync_in_flight);
+        self.sync_cancel.store(false, Ordering::Release);
+
+        let cache_dir = data_dir().join("zproto_cache");
+        let summary = sync::sync_messages_since_ms(
+            &self.http,
+            &sess,
+            &self.ws_hub,
+            &self.store,
+            &cache_dir,
+            &self.sync_cancel,
+            from_ms,
+            confirm_timeout,
+            |ev| {
+                let msg_opt = match ev {
+                    SyncProgressEvent::WaitingPhoneConfirm => Some(
+                        "Hãy mở Zalo trên điện thoại và bấm Xác nhận đồng bộ...".to_string(),
+                    ),
+                    SyncProgressEvent::LoadingCrypto if !quiet => {
+                        Some("Đang nạp mô-đun giải mã đồng bộ Zalo (libzproto)...".to_string())
+                    }
+                    SyncProgressEvent::PhoneWakingUp if !quiet => {
+                        Some("Đang đánh thức Zalo trên điện thoại...".to_string())
+                    }
+                    SyncProgressEvent::PhoneConfirmed if !quiet => {
+                        Some("Điện thoại đã xác nhận! Đang chuẩn bị dữ liệu tin nhắn...".to_string())
+                    }
+                    SyncProgressEvent::ConversationsFound(total) if !quiet => {
+                        Some(format!("Tìm thấy {total} hội thoại gần đây. Đang kéo tin nhắn..."))
+                    }
+                    SyncProgressEvent::BatchProgress {
+                        done_convs,
+                        total_convs,
+                        saved_so_far,
+                    } if !quiet => Some(format!(
+                        "Đang lưu tin nhắn ({done_convs}/{total_convs} hội thoại, {saved_so_far} tin mới)..."
+                    )),
+                    _ => None,
+                };
+                if let Some(msg) = msg_opt {
+                    self.emit_event(UiEvent::Toast(msg));
+                }
+            },
+            |_saved_now| {
+                self.emit_event(UiEvent::ContactsSynced);
+            },
+        )?;
+
+        if !quiet || summary.saved_new_messages > 0 {
+            let _ = self.sync_contacts();
+        }
+        let _ = self.sync_cloud_messages();
+        self.ws_force_resync.store(true, Ordering::Release);
+        self.emit_event(UiEvent::ContactsSynced);
+        Ok(summary)
+    }
+
     pub fn require_session(&self) -> Result<ZaloSession, String> {
         self.session
             .read()
             .ok()
             .and_then(|g| g.clone())
             .ok_or_else(|| "Chưa đăng nhập hoặc đang ngoại tuyến.".to_string())
+    }
+
+    /// Returns `true` when the live WebSocket connection holds a valid cipher key.
+    pub fn is_ws_ready(&self) -> bool {
+        self.ws_hub.is_ready()
     }
 
     fn current_uid(&self) -> Result<String, String> {
@@ -1080,6 +1304,7 @@ impl ZaloEngine {
 
     /// Gracefully stops background threads and checkpoints SQLite WAL on exit.
     pub fn shutdown(&self) {
+        self.sync_cancel.store(true, Ordering::Release);
         self.qr_cancel.store(true, Ordering::Relaxed);
         self.stop_ws();
         if let Ok(db) = self.store.lock() {

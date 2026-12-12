@@ -4,7 +4,9 @@
 pub mod contacts_view;
 pub mod friends_modal;
 pub mod group_modals;
+pub mod icons;
 pub mod info_drawer;
 pub mod lightbox;
 pub mod nav_rail;
 pub mod settings_modal;
+pub mod theme;

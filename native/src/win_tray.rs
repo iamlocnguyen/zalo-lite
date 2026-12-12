@@ -11,7 +11,7 @@
 //! - Native Windows popup notifications (`NIF_INFO`) for new messages & missed calls
 //! - Clean `NIM_DELETE` removal on drop so no ghost tray icon remains after exit
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -283,6 +283,12 @@ struct SharedTrayBus {
 static TRAY_BUS: OnceLock<Arc<SharedTrayBus>> = OnceLock::new();
 static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 static TRAY_HICON: AtomicUsize = AtomicUsize::new(0);
+static FORCE_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if the user clicked "Thoát hẳn" in the System Tray menu.
+pub fn is_force_quit_requested() -> bool {
+    FORCE_QUIT_REQUESTED.load(Ordering::Acquire)
+}
 
 /// Thread-safe global notification trigger callable directly from the 24/7 WebSocket thread
 /// even while the `eframe` GUI window is hidden in the System Tray.
@@ -453,7 +459,12 @@ unsafe extern "system" fn tray_wnd_proc(
             if cmd_id == MENU_ID_OPEN {
                 dispatch_tray_cmd(TrayCommand::ShowWindow);
             } else if cmd_id == MENU_ID_QUIT {
+                FORCE_QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                let mut nid = make_base_nid(hwnd);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
                 dispatch_tray_cmd(TrayCommand::QuitApp);
+                close_current_process_main_window(hwnd);
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             0
         }
@@ -514,14 +525,15 @@ unsafe fn show_context_menu(hwnd: *mut c_void) {
 fn dispatch_tray_cmd(cmd: TrayCommand) {
     if let Some(bus) = TRAY_BUS.get() {
         let should_show = matches!(cmd, TrayCommand::ShowWindow | TrayCommand::OpenConversation(..));
+        let is_quit = matches!(cmd, TrayCommand::QuitApp);
         let _ = bus.cmd_tx.send(cmd);
         // Immediately wake the viewport even when hidden so eframe processes the command right away
         if should_show {
             bus.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             bus.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             bus.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        } else {
-            bus.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        } else if is_quit {
+            bus.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         bus.egui_ctx.request_repaint();
     }
@@ -585,6 +597,23 @@ unsafe fn focus_current_process_main_window(tray_hwnd: *mut c_void) {
     }
     let _ = BringWindowToTop(main_hwnd);
     let _ = SetForegroundWindow(main_hwnd);
+}
+
+/// Posts Win32 `WM_CLOSE` directly to this process's main `"Zalo Lite"` window so
+/// clicking "Thoát hẳn" exits cleanly even if `eframe` was hidden (`SW_HIDE`) in the tray.
+unsafe fn close_current_process_main_window(tray_hwnd: *mut c_void) {
+    let mut search = MainWindowSearch {
+        target_pid: GetCurrentProcessId(),
+        tray_hwnd,
+        found_hwnd: std::ptr::null_mut(),
+    };
+    let _ = EnumWindows(
+        enum_main_window_proc,
+        (&mut search as *mut MainWindowSearch) as isize,
+    );
+    if !search.found_hwnd.is_null() {
+        let _ = PostMessageW(search.found_hwnd, WM_CLOSE, 0, 0);
+    }
 }
 
 fn make_base_nid(hwnd: *mut c_void) -> NotifyIconDataW {

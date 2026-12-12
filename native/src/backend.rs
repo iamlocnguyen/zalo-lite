@@ -45,6 +45,16 @@ impl BackendProcess {
             engine: Arc::clone(&self.engine),
         }
     }
+
+    /// Records an explicit "Thoát hẳn" exit marker so the next launch runs delta catch-up sync.
+    pub fn mark_explicit_quit(&self) {
+        self.engine.mark_explicit_quit();
+    }
+
+    /// Gracefully stops WebSocket listeners and checkpoints SQLite WAL before process exit.
+    pub fn shutdown(&self) {
+        self.engine.shutdown();
+    }
 }
 
 impl Drop for BackendProcess {
@@ -84,10 +94,21 @@ impl ApiClient {
         self.engine.sync_contacts()
     }
 
-    pub fn sync_recent_messages(&self, _days: i32) -> Result<(i64, i64), String> {
-        let (f, g) = self.engine.sync_contacts()?;
-        let cloud_cnt = self.engine.sync_cloud_messages().map(|(_, c)| c as i64).unwrap_or(0);
-        Ok((f + g, cloud_cnt))
+    /// Requests an immediate WebSocket backfill (`cmd 510`/`511`) of recent messages.
+    pub fn trigger_resync(&self) -> Result<(), String> {
+        self.engine.trigger_resync()
+    }
+
+    /// Runs Zalo's full E2EE `syncMessages` protocol (default 14 days) and commits batches to SQLite.
+    /// Returns `(conversations, saved_new_messages, total_fetched_messages, batch_errors)`.
+    pub fn sync_recent_messages(&self, days: i32) -> Result<(usize, usize, usize, usize), String> {
+        let s = self.engine.sync_recent_messages(days)?;
+        Ok((
+            s.conversations,
+            s.saved_new_messages,
+            s.total_fetched_messages,
+            s.batch_errors,
+        ))
     }
 
     pub fn mark_read(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {

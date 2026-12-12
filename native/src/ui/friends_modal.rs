@@ -1,6 +1,7 @@
 //! Modal for Friends & Requests management: view sent requests, accept/reject
 //! incoming friend request by User ID, and check online friends on-demand.
 use crate::models::{Conversation, OnlineFriend, SentFriendRequest};
+use crate::ui::theme;
 use eframe::egui;
 
 #[derive(Default)]
@@ -34,64 +35,95 @@ pub fn render_friends_modal(
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_width(420.0)
+        .default_width(430.0)
         .show(ctx, |ui| {
             ui.label(egui::RichText::new("Xử lý lời mời kết bạn đến (theo User ID):").strong());
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.incoming_uid)
                         .hint_text("Nhập userId người gửi...")
                         .desired_width(210.0),
                 );
-                if ui.button("Chấp nhận").clicked() && !state.incoming_uid.trim().is_empty() {
+                if theme::primary_button(ui, "Chấp nhận").clicked()
+                    && !state.incoming_uid.trim().is_empty()
+                {
                     actions.push(FriendAction::Accept(state.incoming_uid.trim().to_string()));
                     state.incoming_uid.clear();
                 }
-                if ui.button("Từ chối").clicked() && !state.incoming_uid.trim().is_empty() {
+                if theme::secondary_button(ui, "Từ chối").clicked()
+                    && !state.incoming_uid.trim().is_empty()
+                {
                     actions.push(FriendAction::Reject(state.incoming_uid.trim().to_string()));
                     state.incoming_uid.clear();
                 }
             });
 
+            ui.add_space(6.0);
             ui.separator();
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("Lời mời đã gửi ({})", state.sent_requests.len())).strong());
-                if ui.small_button("Tải danh sách").clicked() {
+                ui.label(egui::RichText::new(format!(
+                    "Lời mời đã gửi ({})",
+                    state.sent_requests.len()
+                )).strong());
+                if theme::ghost_button(ui, "Tải danh sách").clicked() {
                     actions.push(FriendAction::RefreshSent);
                 }
             });
-            egui::ScrollArea::vertical().id_salt("sent_reqs").max_height(130.0).show(ui, |ui| {
-                if state.sent_requests.is_empty() {
-                    ui.colored_label(egui::Color32::from_rgb(100, 116, 139), "Chưa có dữ liệu (bấm Tải danh sách).");
-                }
-                for req in &state.sent_requests {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&req.display_name).strong());
-                        ui.colored_label(egui::Color32::from_rgb(100, 116, 139), egui::RichText::new(&req.message).small());
-                    });
-                }
-            });
+            egui::ScrollArea::vertical()
+                .id_salt("sent_reqs")
+                .max_height(130.0)
+                .show(ui, |ui| {
+                    if state.sent_requests.is_empty() {
+                        ui.colored_label(
+                            theme::C_MUTED,
+                            "Chưa có dữ liệu (bấm Tải danh sách).",
+                        );
+                    }
+                    for req in &state.sent_requests {
+                        theme::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&req.display_name).strong());
+                                ui.colored_label(
+                                    theme::C_SUBTEXT,
+                                    egui::RichText::new(&req.message).small(),
+                                );
+                            });
+                        });
+                        ui.add_space(3.0);
+                    }
+                });
 
+            ui.add_space(6.0);
             ui.separator();
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("Bạn bè đang online ({})", state.online_friends.len())).strong());
-                if ui.small_button("Kiểm tra").clicked() {
+                ui.label(egui::RichText::new(format!(
+                    "Bạn bè đang online ({})",
+                    state.online_friends.len()
+                )).strong());
+                if theme::ghost_button(ui, "Kiểm tra").clicked() {
                     actions.push(FriendAction::RefreshOnline);
                 }
             });
-            egui::ScrollArea::vertical().id_salt("online_friends").max_height(150.0).show(ui, |ui| {
-                for on in &state.online_friends {
-                    let name = conversations
-                        .iter()
-                        .find(|c| c.thread_type == 0 && c.thread_id == on.user_id)
-                        .map(|c| c.name.as_str())
-                        .unwrap_or(&on.user_id);
-                    ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(22, 163, 74), "●");
-                        ui.label(name);
-                    });
-                }
-            });
+            egui::ScrollArea::vertical()
+                .id_salt("online_friends")
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for on in &state.online_friends {
+                        let name = conversations
+                            .iter()
+                            .find(|c| c.thread_type == 0 && c.thread_id == on.user_id)
+                            .map(|c| c.name.as_str())
+                            .unwrap_or(&on.user_id);
+                        ui.horizontal(|ui| {
+                            theme::draw_avatar(ui, name, 24.0, false, Some(true));
+                            ui.label(name);
+                        });
+                        ui.add_space(2.0);
+                    }
+                });
         });
 
     state.open = open;

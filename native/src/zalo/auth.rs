@@ -2,6 +2,8 @@
 //! Uses `ureq` with explicit Windows Schannel (`native-tls`) and manual redirect handling so
 //! `Set-Cookie` headers are captured on every hop without losing `zpsid`/`zpw_sek`.
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,7 +13,17 @@ use url::Url;
 
 use crate::models::AccountInfo;
 use crate::zalo::crypto::{decrypt_login_resp, generate_zalo_uuid, get_sign_key, ParamsEncryptor};
-use crate::zalo::dpapi::SavedSession;
+use crate::zalo::dpapi::{data_dir, SavedSession};
+
+/// Appends metadata-only auth diagnostics to `%LOCALAPPDATA%\ZaloLite\error.log`.
+/// Never logs cookie values, tokens, secrets, or user credentials.
+fn auth_log_error(msg: &str) {
+    let path = data_dir().join("error.log");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(f, "[{ts}] [auth] {msg}");
+    }
+}
 
 pub const DEFAULT_API_TYPE: u32 = 30;
 pub const DEFAULT_API_VERSION: u32 = 695;
@@ -81,6 +93,7 @@ impl CookieJar {
     }
 
     /// Parses and inserts raw `Set-Cookie` header strings from an HTTP response.
+    /// Deletes matching cookies when `Max-Age <= 0`, `Expires` is in 1970, or the value is empty.
     pub fn ingest_set_cookies(&self, request_url: &str, headers: &[&str]) {
         let default_host = Url::parse(request_url)
             .ok()
@@ -98,6 +111,7 @@ impl CookieJar {
             let value = v.trim().to_string();
             let mut domain = default_host.clone();
             let mut path = "/".to_string();
+            let mut expired = value.is_empty();
             for attr in parts {
                 let attr = attr.trim();
                 if let Some((ak, av)) = attr.split_once('=') {
@@ -111,8 +125,18 @@ impl CookieJar {
                         if !p.is_empty() {
                             path = p.to_string();
                         }
+                    } else if ak.eq_ignore_ascii_case("max-age") {
+                        if av.trim().parse::<i64>().unwrap_or(1) <= 0 {
+                            expired = true;
+                        }
+                    } else if ak.eq_ignore_ascii_case("expires") && av.contains("1970") {
+                        expired = true;
                     }
                 }
+            }
+            if expired {
+                guard.retain(|c| !(c.key == key && c.domain == domain && c.path == path));
+                continue;
             }
             upsert_cookie_entry(
                 &mut guard,
@@ -126,16 +150,27 @@ impl CookieJar {
         }
     }
 
-    /// Builds the `Cookie` request header matching `target_url`'s host.
+    /// Returns a safe summary (`key@domain`) of stored cookies without exposing secret values.
+    pub fn debug_keys(&self) -> Vec<String> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .iter()
+            .map(|c| format!("{}@{}", c.key, c.domain))
+            .collect()
+    }
+
+    /// Builds the `Cookie` request header matching `target_url`'s host and path.
     pub fn cookie_header_for(&self, target_url: &str) -> String {
-        let host = Url::parse(target_url)
-            .ok()
+        let parsed = Url::parse(target_url).ok();
+        let host = parsed
+            .as_ref()
             .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
             .unwrap_or_else(|| "chat.zalo.me".to_string());
+        let req_path = parsed.as_ref().map(|u| u.path()).unwrap_or("/");
         let guard = self.inner.lock().unwrap();
         let mut pairs = Vec::new();
         for c in guard.iter() {
-            if domain_matches(&host, &c.domain) {
+            if domain_matches(&host, &c.domain) && path_matches(req_path, &c.path) {
                 pairs.push(format!("{}={}", c.key, c.value));
             }
         }
@@ -179,6 +214,18 @@ fn domain_matches(host: &str, cookie_domain: &str) -> bool {
     host.len() > cookie_domain.len()
         && host.ends_with(cookie_domain)
         && host.as_bytes()[host.len() - cookie_domain.len() - 1] == b'.'
+}
+
+fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if cookie_path.is_empty() || cookie_path == "/" {
+        return true;
+    }
+    if !req_path.starts_with(cookie_path) {
+        return false;
+    }
+    req_path.len() == cookie_path.len()
+        || cookie_path.ends_with('/')
+        || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
 }
 
 /// Active authenticated Zalo session in memory.
@@ -244,7 +291,7 @@ pub fn build_http_agent() -> Result<ureq::Agent, String> {
         .build())
 }
 
-/// Sends an HTTP request with Zalo default headers, capturing `Set-Cookie` and following redirects up to 5 hops.
+/// Sends an HTTP request with Zalo default headers, capturing `Set-Cookie` and following redirects up to 11 hops.
 pub fn zalo_http_request(
     agent: &ureq::Agent,
     cookies: &CookieJar,
@@ -259,7 +306,7 @@ pub fn zalo_http_request(
     let mut current_body = form_body.map(|s| s.to_string());
     let mut referer_override: Option<String> = None;
 
-    for _hop in 0..6 {
+    for hop in 0..12 {
         let mut req = agent
             .request(&current_method, &current_url)
             .set("Accept", "application/json, text/plain, */*")
@@ -275,7 +322,11 @@ pub fn zalo_http_request(
         if !cookie_hdr.is_empty() {
             req = req.set("Cookie", &cookie_hdr);
         }
+        // Apply caller extra headers on the initial request, but let redirect Referer override persist across hops.
         for (k, v) in extra_headers {
+            if hop > 0 && k.eq_ignore_ascii_case("Referer") {
+                continue;
+            }
             req = req.set(k, v);
         }
 
@@ -668,18 +719,29 @@ where
         }
 
         // Step 5: checksession (collects zpsid / zpw_sek across redirects)
-        let _ = zalo_http_request(
+        let check_headers = [
+            (
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            ),
+            (
+                "Referer",
+                "https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F",
+            ),
+            ("Upgrade-Insecure-Requests", "1"),
+        ];
+        let (cs_st, _cs_body) = zalo_http_request(
             agent,
             &cookies,
             &user_agent,
             "GET",
             "https://id.zalo.me/account/checksession?continue=https%3A%2F%2Fchat.zalo.me%2Findex.html",
-            &scan_headers,
+            &check_headers,
             None,
         )?;
 
         // Step 6: jr/userinfo to confirm logged=true and fetch avatar/name
-        let (_st, ui_body) = zalo_http_request(
+        let (ui_st, ui_body) = zalo_http_request(
             agent,
             &cookies,
             &user_agent,
@@ -694,7 +756,21 @@ where
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if !logged {
-            return Err("Không xác thực được phiên sau khi quét QR.".to_string());
+            let ui_err = ui_json.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let req_pwd = ui_json
+                .pointer("/data/require_confirm_pwd")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let cookie_keys = cookies.debug_keys();
+            auth_log_error(&format!(
+                "jr/userinfo logged=false cs_status={cs_st} ui_status={ui_st} ui_err={ui_err} req_pwd={req_pwd} cookies={cookie_keys:?}"
+            ));
+            let reason = if req_pwd {
+                "Zalo yêu cầu xác nhận mật khẩu trên trình duyệt/điện thoại (require_confirm_pwd)"
+            } else {
+                "Không xác thực được phiên sau khi quét QR"
+            };
+            return Err(format!("{reason} (cs={cs_st}, ui={ui_st}, err={ui_err})."));
         }
         let info_name = ui_json
             .pointer("/data/info/name")

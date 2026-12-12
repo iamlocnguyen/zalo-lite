@@ -1,13 +1,10 @@
 //! Official Zalo PC / Zalo Web far-left Navigation Rail (64px, Zalo Blue `#0068FF`).
-//! Provides clean top-level navigation: My Avatar (Profile/QR), Messages (with unread badge),
-//! Contacts workspace, My Cloud, Quick Messages, and Settings.
+//! Uses pure `Painter` vector icons (0 GPU textures, 0 extra RAM) for Chat, Contacts,
+//! My Cloud, Quick Messages, and Settings, plus user avatar with online status dot.
 use eframe::egui;
 
-const C_ZALO_BLUE: egui::Color32 = egui::Color32::from_rgb(0, 104, 255);
-const C_ZALO_BLUE_ACTIVE: egui::Color32 = egui::Color32::from_rgb(0, 78, 204);
-const C_BADGE_RED: egui::Color32 = egui::Color32::from_rgb(239, 68, 68);
-const C_ONLINE_DOT: egui::Color32 = egui::Color32::from_rgb(34, 197, 94);
-const C_OFFLINE_DOT: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
+use crate::ui::icons::{self, Icon};
+use crate::ui::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveNav {
@@ -38,8 +35,8 @@ pub fn render_nav_rail(
         .resizable(false)
         .frame(
             egui::Frame::NONE
-                .fill(C_ZALO_BLUE)
-                .inner_margin(egui::Margin::symmetric(6, 12)),
+                .fill(theme::C_NAV_BLUE)
+                .inner_margin(egui::Margin::symmetric(0, 14)),
         )
         .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
@@ -50,30 +47,46 @@ pub fn render_nav_rail(
                     .next()
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_else(|| "Z".to_string());
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::click());
-                ui.painter().circle_filled(rect.center(), 20.0, egui::Color32::WHITE);
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::click());
+                if resp.hovered() {
+                    ui.painter().circle_stroke(
+                        rect.center(),
+                        21.5,
+                        egui::Stroke::new(2.0_f32, egui::Color32::from_white_alpha(180)),
+                    );
+                }
+                ui.painter()
+                    .circle_filled(rect.center(), 19.5, egui::Color32::WHITE);
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     initial,
                     egui::FontId::proportional(16.0),
-                    C_ZALO_BLUE,
+                    theme::C_NAV_BLUE,
                 );
                 // Online status dot at bottom-right of avatar
                 let dot_pos = egui::pos2(rect.right() - 6.0, rect.bottom() - 6.0);
-                ui.painter().circle_filled(dot_pos, 5.5, C_ZALO_BLUE);
+                ui.painter().circle_filled(dot_pos, 5.5, theme::C_NAV_BLUE);
                 ui.painter().circle_filled(
                     dot_pos,
                     4.0,
-                    if is_online { C_ONLINE_DOT } else { C_OFFLINE_DOT },
+                    if is_online {
+                        theme::C_ONLINE
+                    } else {
+                        theme::C_WARN
+                    },
                 );
-                if resp.on_hover_text(format!("{account_name} — Hồ sơ & Mã QR")).clicked() {
+                if resp
+                    .on_hover_text(format!("{account_name} — Hồ sơ, Mã QR & Tài khoản"))
+                    .clicked()
+                {
                     action = Some(NavRailAction::OpenProfile);
                 }
 
-                ui.add_space(16.0);
+                ui.add_space(18.0);
 
-                // Messages nav button + unread badge
+                // Messages nav icon + unread badge
                 let msg_badge = if total_unread > 99 {
                     Some("99+".to_string())
                 } else if total_unread > 0 {
@@ -81,28 +94,68 @@ pub fn render_nav_rail(
                 } else {
                     None
                 };
-                if rail_button(ui, "Chat", "Tin nhắn", active == ActiveNav::Messages, msg_badge.as_deref()).clicked() {
+                if rail_icon_button(
+                    ui,
+                    Icon::Chat,
+                    "Tin nhắn",
+                    active == ActiveNav::Messages,
+                    msg_badge.as_deref(),
+                )
+                .clicked()
+                {
                     action = Some(NavRailAction::SwitchNav(ActiveNav::Messages));
                 }
 
                 ui.add_space(6.0);
-                if rail_button(ui, "Bạn", "Danh bạ & Lời mời", active == ActiveNav::Contacts, None).clicked() {
+                if rail_icon_button(
+                    ui,
+                    Icon::Contacts,
+                    "Danh bạ & Lời mời",
+                    active == ActiveNav::Contacts,
+                    None,
+                )
+                .clicked()
+                {
                     action = Some(NavRailAction::SwitchNav(ActiveNav::Contacts));
                 }
 
                 ui.add_space(6.0);
-                if rail_button(ui, "Cloud", "Cloud của tôi (lưu trữ cá nhân)", false, None).clicked() {
+                if rail_icon_button(
+                    ui,
+                    Icon::Cloud,
+                    "Cloud của tôi (lưu trữ cá nhân)",
+                    false,
+                    None,
+                )
+                .clicked()
+                {
                     action = Some(NavRailAction::OpenMyCloud);
                 }
             });
 
-            // Bottom utility rail items
+            // Bottom utility rail icons
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                if rail_button(ui, "Cài đặt", "Cài đặt, Quyền riêng tư & Đồng bộ", false, None).clicked() {
+                if rail_icon_button(
+                    ui,
+                    Icon::Settings,
+                    "Cài đặt, Quyền riêng tư & Đăng xuất",
+                    false,
+                    None,
+                )
+                .clicked()
+                {
                     action = Some(NavRailAction::OpenSettings);
                 }
                 ui.add_space(6.0);
-                if rail_button(ui, "Nhanh", "Quản lý Tin nhắn nhanh (/)", false, None).clicked() {
+                if rail_icon_button(
+                    ui,
+                    Icon::QuickMsg,
+                    "Tin nhắn nhanh (gõ / trong ô chat)",
+                    false,
+                    None,
+                )
+                .clicked()
+                {
                     action = Some(NavRailAction::OpenQuickMessages);
                 }
             });
@@ -111,40 +164,49 @@ pub fn render_nav_rail(
     action
 }
 
-fn rail_button(
+/// Renders a single 48x44 rail item with left active indicator bar, Painter icon, and unread pill.
+fn rail_icon_button(
     ui: &mut egui::Ui,
-    label: &str,
+    icon: Icon,
     tooltip: &str,
     selected: bool,
     badge: Option<&str>,
 ) -> egui::Response {
-    let fill = if selected {
-        C_ZALO_BLUE_ACTIVE
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(50.0, 44.0), egui::Sense::click());
+    let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 44.0), egui::Sense::click());
+    let btn_rect = egui::Rect::from_center_size(row_rect.center(), egui::vec2(46.0, 40.0));
     let bg = if selected {
-        fill
+        theme::C_NAV_BLUE_ACTIVE
     } else if resp.hovered() {
         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36)
     } else {
         egui::Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, 10.0, bg);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(12.5),
-        egui::Color32::WHITE,
-    );
-    if let Some(b) = badge {
-        let b_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.right() - 10.0, rect.top() + 9.0),
-            egui::vec2(22.0, 15.0),
+    if bg != egui::Color32::TRANSPARENT {
+        ui.painter().rect_filled(btn_rect, 10.0, bg);
+    }
+    if selected {
+        let indicator = egui::Rect::from_min_size(
+            egui::pos2(row_rect.left(), row_rect.center().y - 11.0),
+            egui::vec2(3.5, 22.0),
         );
-        ui.painter().rect_filled(b_rect, 7.5, C_BADGE_RED);
+        ui.painter()
+            .rect_filled(indicator, 2.0, egui::Color32::WHITE);
+    }
+
+    let icon_color = if selected || resp.hovered() {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220)
+    };
+    icons::paint_icon(ui.painter(), btn_rect.center(), 20.0, icon, icon_color);
+
+    if let Some(b) = badge {
+        let b_w = if b.len() >= 3 { 24.0 } else { 18.0 };
+        let b_rect = egui::Rect::from_center_size(
+            egui::pos2(btn_rect.right() - 8.0, btn_rect.top() + 8.0),
+            egui::vec2(b_w, 15.0),
+        );
+        ui.painter().rect_filled(b_rect, 7.5, theme::C_BADGE);
         ui.painter().text(
             b_rect.center(),
             egui::Align2::CENTER_CENTER,

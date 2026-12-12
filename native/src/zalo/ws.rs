@@ -1,11 +1,11 @@
 //! Direct Zalo WebSocket realtime listener (`wss://*.zalo.me`) using blocking `tungstenite`
 //! with Windows Schannel (`native-tls`). Handles binary 4-byte headers, cipher key handoff,
 //! periodic keep-alive pings, AES-GCM/zlib event decoding, and exponential-backoff reconnects.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -23,9 +23,11 @@ use crate::zalo::dpapi::data_dir;
 use crate::zalo::store::{ChatStore, IncomingMessage};
 
 /// Interval for periodic background backfill of recent 1-on-1 (`cmd 510`) and group (`cmd 511`) messages.
-const RESYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
-/// Safety cap on pages per `requestOldMessages` cycle to avoid unbounded loops.
-const MAX_OLD_MSG_PAGES: u32 = 20;
+const RESYNC_INTERVAL: Duration = Duration::from_secs(90);
+/// Maximum pages fetched per `requestOldMessages` cycle to cover busy multi-hour backlogs safely.
+const MAX_OLD_MSG_PAGES: u32 = 40;
+/// Timeout after which an unanswered `cmd 510/511` batch unlocks `in_flight` so future resyncs are not blocked.
+const RESYNC_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Appends metadata-only WebSocket errors to `%LOCALAPPDATA%\ZaloLite\error.log`.
 /// Never logs secrets, cookies, keys, or message content.
@@ -139,8 +141,193 @@ impl PendingFileDoneRegistry {
     }
 }
 
+/// Decoded WebSocket command RPC response matched by `reqId` or `cmd`.
+#[derive(Debug, Clone)]
+pub struct WsRpcResponse {
+    pub code: i64,
+    pub message: String,
+    pub data: Value,
+}
+
+/// Real-time `cmd=601 act_type="transfer_sync2"` control event pushed by the phone during `syncMessages`.
+#[derive(Debug, Clone)]
+pub struct SyncControlEvent {
+    pub act: String,
+    pub data: Value,
+}
+
+struct OutgoingWsRequest {
+    cmd: u16,
+    sub_cmd: u8,
+    req_id: String,
+    data: Value,
+    resp_tx: SyncSender<Result<WsRpcResponse, String>>,
+}
+
+struct PendingWsRequest {
+    cmd: u16,
+    req_id: String,
+    created_at: Instant,
+    resp_tx: SyncSender<Result<WsRpcResponse, String>>,
+}
+
+/// RAII guard unregistering the active `transfer_sync2` subscriber when a sync session finishes or unwinds.
+pub struct SyncEventGuard {
+    hub: WsCommandHub,
+}
+
+impl Drop for SyncEventGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.hub.sync_event_tx.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Shared bridge allowing background callers (such as `syncMessages`) to issue `cmd 590/591/592` RPCs
+/// over the single live WebSocket I/O thread without blocking heartbeats or realtime message delivery.
+#[derive(Clone)]
+pub struct WsCommandHub {
+    outgoing_tx: Arc<Mutex<Option<SyncSender<OutgoingWsRequest>>>>,
+    sync_event_tx: Arc<Mutex<Option<Sender<SyncControlEvent>>>>,
+    req_seq: Arc<AtomicU64>,
+}
+
+impl Default for WsCommandHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WsCommandHub {
+    /// Creates an unbound WS command bridge.
+    pub fn new() -> Self {
+        Self {
+            outgoing_tx: Arc::new(Mutex::new(None)),
+            sync_event_tx: Arc::new(Mutex::new(None)),
+            req_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Returns `true` when the WebSocket listener is connected and holds a live cipher key.
+    pub fn is_ready(&self) -> bool {
+        self.outgoing_tx
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Attaches the current WS loop's outgoing request channel once handshake/cipherKey completes.
+    fn attach_sender(&self, tx: SyncSender<OutgoingWsRequest>) {
+        if let Ok(mut guard) = self.outgoing_tx.lock() {
+            *guard = Some(tx);
+        }
+    }
+
+    /// Detaches the outgoing request channel when the socket disconnects.
+    fn detach_sender(&self) {
+        if let Ok(mut guard) = self.outgoing_tx.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Returns `true` while a `syncMessages` session is actively listening for `transfer_sync2` events.
+    pub fn has_sync_subscriber(&self) -> bool {
+        self.sync_event_tx
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Subscribes to `cmd=601 act_type="transfer_sync2"` events for the duration of the returned guard.
+    pub fn subscribe_sync_events(&self) -> (Receiver<SyncControlEvent>, SyncEventGuard) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Ok(mut guard) = self.sync_event_tx.lock() {
+            *guard = Some(tx);
+        }
+        (rx, SyncEventGuard { hub: self.clone() })
+    }
+
+    fn dispatch_sync_event(&self, event: SyncControlEvent) {
+        if let Ok(guard) = self.sync_event_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(event);
+            }
+        }
+    }
+
+    /// Sends a WebSocket command request (`cmd`, `sub_cmd`, `data`) wrapped with `{ data, reqId }`
+    /// and awaits the matching ACK frame up to `timeout`.
+    ///
+    /// # Errors
+    /// Returns an error if WebSocket is offline, send fails, socket disconnects, or timeout expires.
+    pub fn send_request(
+        &self,
+        cmd: u16,
+        sub_cmd: u8,
+        data: Value,
+        timeout: Duration,
+    ) -> Result<WsRpcResponse, String> {
+        let tx = {
+            let guard = self
+                .outgoing_tx
+                .lock()
+                .map_err(|_| "WsCommandHub lock poisoned".to_string())?;
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "WebSocket Zalo chưa kết nối hoặc đang kết nối lại".to_string())?
+        };
+
+        let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let req_id = format!("sync_{seq}");
+        let (resp_tx, resp_rx) = sync_channel(1);
+        tx.send(OutgoingWsRequest {
+            cmd,
+            sub_cmd,
+            req_id,
+            data,
+            resp_tx,
+        })
+        .map_err(|_| "WebSocket Zalo vừa đóng trước khi gửi yêu cầu".to_string())?;
+
+        match resp_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(RecvTimeoutError::Timeout) => {
+                Err(format!("Hết thời gian chờ phản hồi WebSocket (cmd {cmd})"))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("Kết nối WebSocket bị ngắt trong lúc chờ phản hồi".to_string())
+            }
+        }
+    }
+
+    /// Queues an outbound WS request without blocking on its ACK (useful for `CMD_DISPOSE_SESSION` on teardown).
+    pub fn send_fire_and_forget(&self, cmd: u16, sub_cmd: u8, data: Value) -> bool {
+        let Ok(guard) = self.outgoing_tx.lock() else {
+            return false;
+        };
+        let Some(tx) = guard.as_ref().cloned() else {
+            return false;
+        };
+        let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let req_id = format!("sync_{seq}");
+        let (resp_tx, _resp_rx) = sync_channel(1);
+        tx.send(OutgoingWsRequest {
+            cmd,
+            sub_cmd,
+            req_id,
+            data,
+            resp_tx,
+        })
+        .is_ok()
+    }
+}
+
 /// Spawns the direct Zalo WebSocket listener thread for an authenticated `ZaloSession`.
 /// Stops cleanly when `stop_flag` is set to `true` or when Zalo kicks the session (close 3000/3003).
+/// Automatically backfills recent messages on connect, every `RESYNC_INTERVAL`, and whenever `force_resync` is raised.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_zalo_ws_listener(
     session: ZaloSession,
     store: Arc<Mutex<ChatStore>>,
@@ -148,7 +335,9 @@ pub fn spawn_zalo_ws_listener(
     ctx: egui::Context,
     shared_notify: Arc<Mutex<SharedNotifyState>>,
     file_done_reg: PendingFileDoneRegistry,
+    ws_hub: WsCommandHub,
     stop_flag: Arc<AtomicBool>,
+    force_resync: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
         let mut url_idx: usize = 0;
@@ -162,7 +351,10 @@ pub fn spawn_zalo_ws_listener(
                 true,
             ) {
                 Ok(u) => u,
-                Err(_) => break,
+                Err(e) => {
+                    ws_log_error(&format!("make_url failed: {e}"));
+                    break;
+                }
             };
 
             let parsed_ws = Url::parse(&ws_url).ok();
@@ -195,12 +387,18 @@ pub fn spawn_zalo_ws_listener(
                 .body(())
             {
                 Ok(r) => r,
-                Err(_) => break,
+                Err(e) => {
+                    ws_log_error(&format!("ws request build failed: {e}"));
+                    break;
+                }
             };
 
             let connector = match native_tls::TlsConnector::new() {
                 Ok(tls) => Connector::NativeTls(tls),
-                Err(_) => break,
+                Err(e) => {
+                    ws_log_error(&format!("ws tls init failed: {e}"));
+                    break;
+                }
             };
 
             let tcp_conn = TcpStream::connect((host.as_str(), port));
@@ -213,26 +411,92 @@ pub fn spawn_zalo_ws_listener(
             match ws_result {
                 Ok((mut socket, _resp)) => {
                     backoff_secs = 2;
-                    set_read_timeout(socket.get_mut(), Some(Duration::from_secs(2)));
+                    // 1s read timeout keeps ping & RPC responsive without over-polling Schannel TLS.
+                    set_read_timeout(socket.get_mut(), Some(Duration::from_secs(1)));
 
+                    let (out_tx, out_rx) = sync_channel::<OutgoingWsRequest>(32);
+                    let mut hub_attached = false;
+                    let mut pending_rpcs: VecDeque<PendingWsRequest> = VecDeque::new();
                     let mut cipher_key: Option<String> = None;
                     let mut last_resync: Option<Instant> = None;
                     let mut resync_seq: u64 = 0;
                     let mut user_pages: u32 = 0;
                     let mut group_pages: u32 = 0;
+                    let mut user_in_flight = false;
+                    let mut group_in_flight = false;
                     let mut last_ping = Instant::now();
+                    let mut last_rx = Instant::now();
                     let ping_every = Duration::from_millis(session.ping_interval_ms);
+                    let dead_timeout =
+                        Duration::from_millis(session.ping_interval_ms.saturating_mul(2) + 15_000);
                     let mut kicked = false;
 
                     while !stop_flag.load(Ordering::Relaxed) {
-                        let need_resync = cipher_key.is_some()
+                        if cipher_key.is_some() && !hub_attached {
+                            ws_hub.attach_sender(out_tx.clone());
+                            hub_attached = true;
+                        }
+                        pending_rpcs.retain(|p| p.created_at.elapsed() < Duration::from_secs(60));
+
+                        // Drain queued outbound RPC frames (`cmd 590/591/592` etc.) without blocking.
+                        let mut rpc_send_failed = false;
+                        while let Ok(req) = out_rx.try_recv() {
+                            let frame = build_ws_frame(
+                                1,
+                                req.cmd,
+                                req.sub_cmd,
+                                &json!({ "data": req.data, "reqId": req.req_id }),
+                            );
+                            if let Err(e) = socket.send(Message::Binary(frame)) {
+                                let _ = req.resp_tx.send(Err(format!("Gửi WS frame lỗi: {e}")));
+                                ws_log_error(&format!("rpc cmd={} send failed: {e}", req.cmd));
+                                rpc_send_failed = true;
+                                break;
+                            }
+                            pending_rpcs.push_back(PendingWsRequest {
+                                cmd: req.cmd,
+                                req_id: req.req_id,
+                                created_at: Instant::now(),
+                                resp_tx: req.resp_tx,
+                            });
+                        }
+                        if rpc_send_failed {
+                            break;
+                        }
+
+                        if last_rx.elapsed() >= dead_timeout {
+                            ws_log_error(&format!(
+                                "ws liveness timeout (no rx for {}s), reconnecting",
+                                last_rx.elapsed().as_secs()
+                            ));
+                            break;
+                        }
+                        if (user_in_flight || group_in_flight)
                             && last_resync
-                                .map(|t| t.elapsed() >= RESYNC_INTERVAL)
-                                .unwrap_or(true);
-                        if need_resync {
-                            // Backfill missed 1-on-1 (cmd 510) and group (cmd 511) messages on connect and every 30m.
+                                .map(|t| t.elapsed() >= RESYNC_IN_FLIGHT_TIMEOUT)
+                                .unwrap_or(false)
+                        {
+                            user_in_flight = false;
+                            group_in_flight = false;
+                        }
+
+                        let due_periodic = last_resync
+                            .map(|t| t.elapsed() >= RESYNC_INTERVAL)
+                            .unwrap_or(true);
+                        let due_manual = !user_in_flight
+                            && !group_in_flight
+                            && force_resync.swap(false, Ordering::AcqRel);
+                        if cipher_key.is_some()
+                            && !user_in_flight
+                            && !group_in_flight
+                            && (due_periodic || due_manual)
+                        {
+                            // Backfill missed 1-on-1 (cmd 510) and group (cmd 511) messages
+                            // on connect, every RESYNC_INTERVAL, or when triggered by UI/focus.
                             user_pages = 1;
                             group_pages = 1;
+                            user_in_flight = true;
+                            group_in_flight = true;
                             let u_id = format!("req_{resync_seq}");
                             resync_seq = resync_seq.wrapping_add(1);
                             let g_id = format!("req_{resync_seq}");
@@ -240,7 +504,7 @@ pub fn spawn_zalo_ws_listener(
                             let u_res = send_old_messages_request(&mut socket, 510, true, None, &u_id);
                             let g_res = send_old_messages_request(&mut socket, 511, true, None, &g_id);
                             if let Err(e) = u_res.and(g_res) {
-                                ws_log_error(&format!("periodic requestOldMessages send failed: {e}"));
+                                ws_log_error(&format!("requestOldMessages send failed: {e}"));
                                 break;
                             }
                             last_resync = Some(Instant::now());
@@ -261,7 +525,8 @@ pub fn spawn_zalo_ws_listener(
 
                         match socket.read() {
                             Ok(Message::Binary(bytes)) => {
-                                if let Some((next_cmd, next_last_id)) = handle_binary_frame(
+                                last_rx = Instant::now();
+                                match handle_binary_frame(
                                     &bytes,
                                     &session,
                                     &mut cipher_key,
@@ -270,38 +535,55 @@ pub fn spawn_zalo_ws_listener(
                                     &ctx,
                                     &shared_notify,
                                     &file_done_reg,
+                                    &ws_hub,
+                                    &mut pending_rpcs,
                                 ) {
-                                    // Follow Zalo's `more` + `lastActionId` cursor to fetch newer pages
-                                    // (e.g. group backfill cmd 511 returns oldest 49 messages first).
-                                    let page_counter = if next_cmd == 511 {
-                                        &mut group_pages
-                                    } else {
-                                        &mut user_pages
-                                    };
-                                    if *page_counter < MAX_OLD_MSG_PAGES {
-                                        *page_counter += 1;
-                                        let req_id = format!("req_{resync_seq}");
-                                        resync_seq = resync_seq.wrapping_add(1);
-                                        if let Err(e) = send_old_messages_request(
-                                            &mut socket,
-                                            next_cmd,
-                                            false,
-                                            Some(&next_last_id),
-                                            &req_id,
-                                        ) {
-                                            ws_log_error(&format!(
-                                                "paginated requestOldMessages(cmd={next_cmd}) failed: {e}"
-                                            ));
-                                            break;
+                                    FrameOutcome::OldMessagesPage { cmd, next_cursor } => {
+                                        let (page_counter, in_flight) = if cmd == 511 {
+                                            (&mut group_pages, &mut group_in_flight)
+                                        } else {
+                                            (&mut user_pages, &mut user_in_flight)
+                                        };
+                                        if let Some(cursor) = next_cursor {
+                                            if *page_counter < MAX_OLD_MSG_PAGES {
+                                                *page_counter += 1;
+                                                let req_id = format!("req_{resync_seq}");
+                                                resync_seq = resync_seq.wrapping_add(1);
+                                                if let Err(e) = send_old_messages_request(
+                                                    &mut socket,
+                                                    cmd,
+                                                    false,
+                                                    Some(&cursor),
+                                                    &req_id,
+                                                ) {
+                                                    ws_log_error(&format!(
+                                                        "paginated requestOldMessages(cmd={cmd}) failed: {e}"
+                                                    ));
+                                                    break;
+                                                }
+                                            } else {
+                                                ws_log_error(&format!(
+                                                    "cmd={cmd} reached page cap ({MAX_OLD_MSG_PAGES}) while more=1"
+                                                ));
+                                                *in_flight = false;
+                                            }
+                                        } else {
+                                            *in_flight = false;
                                         }
                                     }
+                                    FrameOutcome::None => {}
                                 }
                             }
                             Ok(Message::Ping(p)) => {
+                                last_rx = Instant::now();
                                 let _ = socket.send(Message::Pong(p));
+                            }
+                            Ok(Message::Pong(_)) | Ok(Message::Text(_)) => {
+                                last_rx = Instant::now();
                             }
                             Ok(Message::Close(frame)) => {
                                 let code = frame.map(|f| u16::from(f.code)).unwrap_or(1006);
+                                ws_log_error(&format!("ws closed code={code}"));
                                 if code == 3000 || code == 3003 {
                                     kicked = true;
                                     let _ = ui_tx.send(UiEvent::State(BackendState {
@@ -314,12 +596,14 @@ pub fn spawn_zalo_ws_listener(
                                 }
                                 break;
                             }
-                            Ok(_) => {}
+                            Ok(_) => {
+                                last_rx = Instant::now();
+                            }
                             Err(tungstenite::Error::Io(ref e))
                                 if e.kind() == std::io::ErrorKind::WouldBlock
                                     || e.kind() == std::io::ErrorKind::TimedOut =>
                             {
-                                // Normal read-timeout tick so we can check stop_flag and ping timer.
+                                // Normal read-timeout tick so we can check stop_flag, force_resync, and ping timer.
                                 continue;
                             }
                             Err(e) => {
@@ -329,7 +613,12 @@ pub fn spawn_zalo_ws_listener(
                         }
                     }
 
+                    ws_hub.detach_sender();
+                    for p in pending_rpcs.drain(..) {
+                        let _ = p.resp_tx.send(Err("Kết nối WebSocket đã đóng".to_string()));
+                    }
                     let _ = socket.close(None);
+                    url_idx = url_idx.wrapping_add(1);
                     if kicked || stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
@@ -411,8 +700,20 @@ fn build_ws_frame(version: u8, cmd: u16, sub_cmd: u8, data: &Value) -> Vec<u8> {
     buf
 }
 
+/// Outcome of processing a single Zalo binary frame.
+enum FrameOutcome {
+    None,
+    /// `cmd 510`/`511` backfill page completed; `next_cursor` is `Some` when `more != 0`.
+    OldMessagesPage {
+        cmd: u16,
+        next_cursor: Option<String>,
+    },
+}
+
 /// Handles a decoded Zalo binary WebSocket frame.
-/// Returns `Some((cmd, last_action_id))` when a `cmd 510`/`511` backfill page reports `more != 0`.
+/// Returns `FrameOutcome::OldMessagesPage` when a `cmd 510`/`511` response finishes so the
+/// listener can advance pagination or clear `in_flight`.
+#[allow(clippy::too_many_arguments)]
 fn handle_binary_frame(
     bytes: &[u8],
     session: &ZaloSession,
@@ -422,29 +723,95 @@ fn handle_binary_frame(
     ctx: &egui::Context,
     shared_notify: &Arc<Mutex<SharedNotifyState>>,
     file_done_reg: &PendingFileDoneRegistry,
-) -> Option<(u16, String)> {
+    ws_hub: &WsCommandHub,
+    pending_rpcs: &mut VecDeque<PendingWsRequest>,
+) -> FrameOutcome {
     if bytes.len() < 5 {
-        return None;
+        return FrameOutcome::None;
     }
     let version = bytes[0];
     let cmd = u16::from_le_bytes([bytes[1], bytes[2]]);
     let sub_cmd = bytes[3];
     let Ok(payload_str) = std::str::from_utf8(&bytes[4..]) else {
-        return None;
+        return FrameOutcome::None;
     };
     if payload_str.is_empty() {
-        return None;
+        return FrameOutcome::None;
     }
     let Ok(parsed) = serde_json::from_str::<Value>(payload_str) else {
-        return None;
+        return FrameOutcome::None;
     };
+
+    if pending_rpcs.iter().any(|p| p.cmd == cmd) {
+        resolve_pending_ws_request(cmd, &parsed, cipher_key.as_deref(), pending_rpcs);
+    }
 
     // Cipher key handshake frame
     if version == 1 && cmd == 1 && sub_cmd == 1 {
         if let Some(key) = parsed.get("key").and_then(|v| v.as_str()) {
             *cipher_key = Some(key.to_string());
         }
-        return None;
+        return FrameOutcome::None;
+    }
+
+    // Sync / multi-event push frames (cmd=504 or cmd=524, sub_cmd=0) carry BOTH 1-on-1 `msgs` and `groupMsgs`.
+    if version == 1 && (cmd == 504 || cmd == 524) && sub_cmd == 0 {
+        let enc_type = parsed.get("encrypt").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let decoded = match decode_ws_event_data(&parsed, cipher_key.as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                ws_log_error(&format!("decode_ws_event_data failed cmd=504 enc={enc_type}: {e}"));
+                return FrameOutcome::None;
+            }
+        };
+        let u_len = decoded
+            .pointer("/data/msgs")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let g_len = decoded
+            .pointer("/data/groupMsgs")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let total_in_frame = u_len + g_len;
+        let allow_toast = total_in_frame <= 3;
+
+        let mut saved_count = 0usize;
+        let mut skipped_count = 0usize;
+        for (list_key, is_group) in [("msgs", false), ("groupMsgs", true)] {
+            if let Some(arr) = decoded
+                .pointer(&format!("/data/{list_key}"))
+                .and_then(|v| v.as_array())
+            {
+                let (saved, skipped) = process_ws_message_list(
+                    arr,
+                    is_group,
+                    allow_toast,
+                    session,
+                    store,
+                    ui_tx,
+                    ctx,
+                    shared_notify,
+                );
+                saved_count += saved;
+                skipped_count += skipped;
+            }
+        }
+        if total_in_frame > 0 || saved_count > 0 || skipped_count > 0 {
+            let more_val = decoded
+                .pointer("/data/more")
+                .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
+                .unwrap_or(-1);
+            ws_log_error(&format!(
+                "sync cmd=504 msgs={u_len} groupMsgs={g_len} saved={saved_count} skipped={skipped_count} more={more_val}"
+            ));
+        }
+        if saved_count > 0 {
+            let _ = ui_tx.send(UiEvent::ContactsSynced);
+            ctx.request_repaint();
+        }
+        return FrameOutcome::None;
     }
 
     // Live messages (501/551 = 1-on-1, 521 = Group, sub_cmd 0)
@@ -460,49 +827,43 @@ fn handle_binary_frame(
                 ws_log_error(&format!(
                     "decode_ws_event_data failed cmd={cmd} sub={sub_cmd} enc={enc_type}: {e}"
                 ));
-                return None;
+                return if is_old_msg {
+                    FrameOutcome::OldMessagesPage {
+                        cmd,
+                        next_cursor: None,
+                    }
+                } else {
+                    FrameOutcome::None
+                };
             }
         };
         let list_key = if is_group { "groupMsgs" } else { "msgs" };
         let Some(msgs) = decoded.pointer(&format!("/data/{list_key}")).and_then(|v| v.as_array()) else {
-            return None;
+            ws_log_error(&format!("missing /data/{list_key} in cmd={cmd} sub={sub_cmd}"));
+            return if is_old_msg {
+                FrameOutcome::OldMessagesPage {
+                    cmd,
+                    next_cursor: None,
+                }
+            } else {
+                FrameOutcome::None
+            };
         };
-        let mut saved_count = 0usize;
-        for raw_msg in msgs {
-            if raw_msg.pointer("/content/deleteMsg").is_some() {
-                if let Some(target_id) = value_to_string(raw_msg.pointer("/content/globalMsgId")) {
-                    if let Ok(db) = store.lock() {
-                        let _ = db.mark_message_deleted(&session.uid, &target_id);
-                    }
-                    let _ = ui_tx.send(UiEvent::Undo {
-                        global_msg_id: target_id,
-                    });
-                    ctx.request_repaint();
-                }
-                continue;
-            }
-            if let Some(inc) = normalize_ws_message(raw_msg, is_group, &session.uid) {
-                let save_res = store
-                    .lock()
-                    .map_err(|_| "DB lock poisoned".to_string())
-                    .and_then(|mut db| db.save_message(&session.uid, &inc));
-                match save_res {
-                    Ok(true) => {
-                        saved_count += 1;
-                        let chat_msg = incoming_to_chat_message(&inc);
-                        if is_live_msg {
-                            maybe_toast_notification(&chat_msg, shared_notify);
-                        }
-                        let _ = ui_tx.send(UiEvent::IncomingMessage {
-                            message: chat_msg,
-                            live: is_live_msg,
-                        });
-                        ctx.request_repaint();
-                    }
-                    Ok(false) => {}
-                    Err(e) => ws_log_error(&format!("save_message failed cmd={cmd}: {e}")),
-                }
-            }
+        let (saved_count, none_count) = process_ws_message_list(
+            msgs,
+            is_group,
+            is_live_msg,
+            session,
+            store,
+            ui_tx,
+            ctx,
+            shared_notify,
+        );
+        if saved_count > 0 || none_count > 0 {
+            ws_log_error(&format!(
+                "sync cmd={cmd} sub={sub_cmd} total={} saved={saved_count} skipped={none_count}",
+                msgs.len()
+            ));
         }
         if is_old_msg && saved_count > 0 {
             let _ = ui_tx.send(UiEvent::ContactsSynced);
@@ -514,23 +875,27 @@ fn handle_binary_frame(
                 .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
                 .unwrap_or(0)
                 != 0;
-            if has_more {
-                if let Some(cursor) = value_to_string(decoded.pointer("/data/lastActionId"))
+            let next_cursor = if has_more {
+                value_to_string(decoded.pointer("/data/lastActionId"))
                     .filter(|s| !s.is_empty() && s != "0")
-                {
-                    return Some((cmd, cursor));
-                }
-            }
+            } else {
+                None
+            };
+            return FrameOutcome::OldMessagesPage { cmd, next_cursor };
         }
-        return None;
+        return FrameOutcome::None;
     }
 
-    // Control frames (cmd 601): handle asyncfile `file_done` callbacks
+    // Control frames (cmd 601): handle asyncfile `file_done` callbacks and `transfer_sync2` events
     if version == 1 && cmd == 601 && sub_cmd == 0 {
         if let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) {
             if let Some(controls) = decoded.pointer("/data/controls").and_then(|v| v.as_array()) {
                 for ctrl in controls {
-                    if ctrl.pointer("/content/act_type").and_then(|v| v.as_str()) == Some("file_done") {
+                    let act_type = ctrl
+                        .pointer("/content/act_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if act_type == "file_done" {
                         let file_id = value_to_string(ctrl.pointer("/content/fileId")).unwrap_or_default();
                         let file_url = ctrl
                             .pointer("/content/data/url")
@@ -540,17 +905,38 @@ fn handle_binary_frame(
                         if !file_id.is_empty() && !file_url.is_empty() {
                             file_done_reg.dispatch(FileDoneEvent { file_id, file_url });
                         }
+                    } else if act_type == "transfer_sync2" {
+                        let act = ctrl
+                            .pointer("/content/act")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if ws_hub.has_sync_subscriber() {
+                            ws_log_error(&format!("sync cmd=601 transfer_sync2 act={act}"));
+                        }
+                        let raw_data = ctrl.pointer("/content/data");
+                        let sync_data = match raw_data {
+                            Some(Value::String(s)) => {
+                                serde_json::from_str::<Value>(s).unwrap_or(Value::Object(Default::default()))
+                            }
+                            Some(v) => v.clone(),
+                            None => Value::Object(Default::default()),
+                        };
+                        ws_hub.dispatch_sync_event(SyncControlEvent {
+                            act,
+                            data: sync_data,
+                        });
                     }
                 }
             }
         }
-        return None;
+        return FrameOutcome::None;
     }
 
     // Realtime reactions (cmd 612)
     if cmd == 612 {
         let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) else {
-            return None;
+            return FrameOutcome::None;
         };
         for (list_key, _is_group) in [("reacts", false), ("reactGroups", true)] {
             if let Some(arr) = decoded.pointer(&format!("/data/{list_key}")).and_then(|v| v.as_array()) {
@@ -583,13 +969,13 @@ fn handle_binary_frame(
                 }
             }
         }
-        return None;
+        return FrameOutcome::None;
     }
 
     // Typing indicators (cmd 602)
     if cmd == 602 && sub_cmd == 0 {
         let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) else {
-            return None;
+            return FrameOutcome::None;
         };
         if let Some(actions) = decoded.pointer("/data/actions").and_then(|v| v.as_array()) {
             for act in actions {
@@ -616,8 +1002,142 @@ fn handle_binary_frame(
                 }
             }
         }
+        return FrameOutcome::None;
     }
-    None
+
+    // Log unknown message-range commands so protocol changes are immediately visible in error.log.
+    if (500..=599).contains(&cmd)
+        && !matches!(cmd, 501 | 551 | 521 | 504 | 524 | 510 | 511 | 502 | 522 | 590 | 591 | 592)
+    {
+        let keys: Vec<String> = decode_ws_event_data(&parsed, cipher_key.as_deref())
+            .ok()
+            .and_then(|d| d.get("data").and_then(|v| v.as_object()).map(|o| o.keys().cloned().collect()))
+            .unwrap_or_default();
+        ws_log_error(&format!("unhandled ws cmd={cmd} sub={sub_cmd} ver={version} data_keys={keys:?}"));
+    }
+    FrameOutcome::None
+}
+
+/// Resolves a waiting WS command RPC (`cmd 590/591/592`) by echoed `reqId` or oldest matching `cmd`.
+fn resolve_pending_ws_request(
+    cmd: u16,
+    parsed: &Value,
+    cipher_key: Option<&str>,
+    pending_rpcs: &mut VecDeque<PendingWsRequest>,
+) {
+    let decoded = if parsed.get("data").and_then(|v| v.as_str()).is_some()
+        && parsed.get("encrypt").and_then(|v| v.as_i64()).is_some()
+    {
+        decode_ws_event_data(parsed, cipher_key).unwrap_or_else(|_| parsed.clone())
+    } else {
+        parsed.clone()
+    };
+
+    let inner = decoded
+        .get("data")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| decoded.clone());
+
+    let echoed_id = [
+        inner.get("reqId"),
+        decoded.get("reqId"),
+        parsed.get("reqId"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|v| v.as_str())
+    .map(str::to_string);
+
+    let pos = if let Some(ref rid) = echoed_id {
+        pending_rpcs
+            .iter()
+            .position(|p| p.cmd == cmd && p.req_id == *rid)
+    } else {
+        None
+    }
+    .or_else(|| pending_rpcs.iter().position(|p| p.cmd == cmd));
+
+    let Some(idx) = pos else {
+        return;
+    };
+    let Some(pending) = pending_rpcs.remove(idx) else {
+        return;
+    };
+
+    let code = decoded
+        .get("error_code")
+        .or_else(|| parsed.get("error_code"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let message = decoded
+        .get("error_message")
+        .or_else(|| parsed.get("error_message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let _ = pending.resp_tx.send(Ok(WsRpcResponse {
+        code,
+        message,
+        data: inner,
+    }));
+}
+
+/// Normalizes, deduplicates into SQLite, and emits UI updates for a slice of raw WS message objects.
+/// Returns `(saved_count, skipped_count)`.
+#[allow(clippy::too_many_arguments)]
+fn process_ws_message_list(
+    msgs: &[Value],
+    is_group: bool,
+    is_live_msg: bool,
+    session: &ZaloSession,
+    store: &Arc<Mutex<ChatStore>>,
+    ui_tx: &Sender<UiEvent>,
+    ctx: &egui::Context,
+    shared_notify: &Arc<Mutex<SharedNotifyState>>,
+) -> (usize, usize) {
+    let mut saved_count = 0usize;
+    let mut skipped_count = 0usize;
+    for raw_msg in msgs {
+        if raw_msg.pointer("/content/deleteMsg").is_some() {
+            if let Some(target_id) = value_to_string(raw_msg.pointer("/content/globalMsgId")) {
+                if let Ok(db) = store.lock() {
+                    let _ = db.mark_message_deleted(&session.uid, &target_id);
+                }
+                let _ = ui_tx.send(UiEvent::Undo {
+                    global_msg_id: target_id,
+                });
+                ctx.request_repaint();
+            }
+            continue;
+        }
+        if let Some(inc) = normalize_ws_message(raw_msg, is_group, &session.uid) {
+            let save_res = store
+                .lock()
+                .map_err(|_| "DB lock poisoned".to_string())
+                .and_then(|mut db| db.save_message(&session.uid, &inc));
+            match save_res {
+                Ok(true) => {
+                    saved_count += 1;
+                    let chat_msg = incoming_to_chat_message(&inc);
+                    if is_live_msg {
+                        maybe_toast_notification(&chat_msg, shared_notify);
+                    }
+                    let _ = ui_tx.send(UiEvent::IncomingMessage {
+                        message: chat_msg,
+                        live: is_live_msg,
+                    });
+                    ctx.request_repaint();
+                }
+                Ok(false) => {}
+                Err(e) => ws_log_error(&format!("save_message failed: {e}")),
+            }
+        } else {
+            skipped_count += 1;
+        }
+    }
+    (saved_count, skipped_count)
 }
 
 fn resolve_thread_id(raw: &Value, is_group: bool, own_uid: &str) -> String {

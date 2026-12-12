@@ -1,5 +1,6 @@
 //! Modal for creating a new Zalo group by naming it and selecting >= 2 friends.
 use crate::models::Conversation;
+use crate::ui::theme;
 use eframe::egui;
 use std::collections::HashSet;
 
@@ -27,22 +28,30 @@ pub fn render_create_group_modal(
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(380.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(390.0)
         .show(ctx, |ui| {
-            ui.label("Tên nhóm:");
+            ui.colored_label(theme::C_SUBTEXT, egui::RichText::new("Tên nhóm:").small());
             ui.add(
                 egui::TextEdit::singleline(&mut state.name)
                     .hint_text("Nhập tên nhóm (tối đa 100 ký tự)...")
                     .desired_width(f32::INFINITY),
             );
-            ui.add_space(6.0);
-            ui.label(format!("Chọn ít nhất 2 thành viên (đã chọn {}):", state.selected_ids.len()));
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Chọn ít nhất 2 thành viên (đã chọn {})",
+                    state.selected_ids.len()
+                ))
+                .strong(),
+            );
+            ui.add_space(4.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.search)
                     .hint_text("Lọc bạn bè...")
                     .desired_width(f32::INFINITY),
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
             let q = state.search.trim().to_lowercase();
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
@@ -51,26 +60,32 @@ pub fn render_create_group_modal(
                         continue;
                     }
                     let mut checked = state.selected_ids.contains(&c.thread_id);
-                    if ui.checkbox(&mut checked, &c.name).changed() {
-                        if checked {
-                            state.selected_ids.insert(c.thread_id.clone());
-                        } else {
-                            state.selected_ids.remove(&c.thread_id);
+                    ui.horizontal(|ui| {
+                        theme::draw_avatar(ui, &c.name, 26.0, false, None);
+                        if ui.checkbox(&mut checked, &c.name).changed() {
+                            if checked {
+                                state.selected_ids.insert(c.thread_id.clone());
+                            } else {
+                                state.selected_ids.remove(&c.thread_id);
+                            }
                         }
-                    }
+                    });
+                    ui.add_space(2.0);
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let can_create = !state.name.trim().is_empty() && state.selected_ids.len() >= 2;
-                if ui.add_enabled(can_create, egui::Button::new("Tạo nhóm")).clicked() {
-                    submit = Some((
-                        state.name.trim().to_string(),
-                        state.selected_ids.iter().cloned().collect(),
-                    ));
-                }
-                if ui.button("Hủy").clicked() {
+                ui.add_enabled_ui(can_create, |ui| {
+                    if theme::primary_button(ui, "Tạo nhóm").clicked() {
+                        submit = Some((
+                            state.name.trim().to_string(),
+                            state.selected_ids.iter().cloned().collect(),
+                        ));
+                    }
+                });
+                if theme::secondary_button(ui, "Hủy").clicked() {
                     state.open = false;
                 }
             });

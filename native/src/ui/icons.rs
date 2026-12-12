@@ -1,0 +1,262 @@
+//! Zero-RAM vector icon primitives painted directly via `egui::Painter`.
+//! Avoids icon fonts, SVG crates, and GPU textures while keeping crisp DPI-scaled shapes.
+use eframe::egui;
+
+use crate::ui::theme;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Chat,
+    Contacts,
+    Cloud,
+    QuickMsg,
+    Settings,
+    Search,
+    Phone,
+    Info,
+    More,
+    Send,
+    Attach,
+    Sticker,
+    Card,
+    Link,
+    Reply,
+    Heart,
+    ThumbUp,
+    Pin,
+    Mute,
+    File,
+    Close,
+    UserPlus,
+    UsersPlus,
+    ZoomIn,
+    ZoomOut,
+}
+
+/// Paints a crisp vector icon centered at `center` within a square of side `size`.
+pub fn paint_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    icon: Icon,
+    color: egui::Color32,
+) {
+    let s = size / 16.0;
+    let stroke = egui::Stroke::new((1.55 * s).clamp(1.2, 2.2), color);
+    let p = |dx: f32, dy: f32| center + egui::vec2(dx * s, dy * s);
+
+    match icon {
+        Icon::Chat => {
+            let rect = egui::Rect::from_center_size(p(0.0, -0.8), egui::vec2(12.5 * s, 9.5 * s));
+            painter.rect_stroke(rect, 3.0 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(-2.5, 4.0), p(-4.5, 6.2)], stroke);
+            painter.line_segment([p(-4.5, 6.2), p(0.2, 4.0)], stroke);
+            painter.circle_filled(p(-2.8, -0.8), 0.9 * s, color);
+            painter.circle_filled(p(0.0, -0.8), 0.9 * s, color);
+            painter.circle_filled(p(2.8, -0.8), 0.9 * s, color);
+        }
+        Icon::Contacts => {
+            painter.circle_stroke(p(-1.5, -2.5), 2.7 * s, stroke);
+            painter.line_segment([p(-6.0, 5.5), p(-4.8, 2.8)], stroke);
+            painter.line_segment([p(-4.8, 2.8), p(1.8, 2.8)], stroke);
+            painter.line_segment([p(1.8, 2.8), p(3.0, 5.5)], stroke);
+            painter.circle_stroke(p(3.6, -1.8), 1.9 * s, stroke);
+            painter.line_segment([p(3.8, 2.4), p(6.4, 5.2)], stroke);
+        }
+        Icon::Cloud => {
+            painter.circle_stroke(p(-2.2, 0.2), 3.0 * s, stroke);
+            painter.circle_stroke(p(1.4, -1.4), 3.4 * s, stroke);
+            painter.circle_stroke(p(4.0, 1.0), 2.4 * s, stroke);
+            painter.line_segment([p(-3.5, 3.2), p(4.5, 3.2)], stroke);
+        }
+        Icon::QuickMsg => {
+            // Lightning bolt
+            painter.line_segment([p(1.2, -6.5), p(-3.5, 0.2)], stroke);
+            painter.line_segment([p(-3.5, 0.2), p(0.5, 0.2)], stroke);
+            painter.line_segment([p(0.5, 0.2), p(-1.5, 6.5)], stroke);
+            painter.line_segment([p(-1.5, 6.5), p(3.8, -0.8)], stroke);
+            painter.line_segment([p(3.8, -0.8), p(-0.2, -0.8)], stroke);
+        }
+        Icon::Settings => {
+            painter.circle_stroke(center, 2.6 * s, stroke);
+            painter.circle_stroke(center, 5.2 * s, stroke);
+            for i in 0..4 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let dx = ang.cos();
+                let dy = ang.sin();
+                painter.line_segment([p(dx * 5.0, dy * 5.0), p(dx * 6.8, dy * 6.8)], stroke);
+                painter.line_segment([p(-dx * 5.0, -dy * 5.0), p(-dx * 6.8, -dy * 6.8)], stroke);
+            }
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(-1.5, -1.5), 4.2 * s, stroke);
+            painter.line_segment([p(1.6, 1.6), p(5.6, 5.6)], stroke);
+        }
+        Icon::Phone => {
+            painter.line_segment([p(-4.5, -5.0), p(-1.8, -2.5)], stroke);
+            painter.line_segment([p(-4.5, -5.0), p(-5.5, -1.8)], stroke);
+            painter.line_segment([p(-5.5, -1.8), p(1.8, 5.5)], stroke);
+            painter.line_segment([p(1.8, 5.5), p(5.0, 4.5)], stroke);
+            painter.line_segment([p(5.0, 4.5), p(2.5, 1.8)], stroke);
+        }
+        Icon::Info => {
+            painter.circle_stroke(center, 6.0 * s, stroke);
+            painter.circle_filled(p(0.0, -2.7), 0.95 * s, color);
+            painter.line_segment([p(0.0, -0.3), p(0.0, 3.6)], stroke);
+        }
+        Icon::More => {
+            for dx in [-4.5_f32, 0.0, 4.5] {
+                painter.circle_filled(p(dx, 0.0), 1.3 * s, color);
+            }
+        }
+        Icon::Send => {
+            // Crisp paper plane arrow pointing right
+            let tip = p(6.2, 0.0);
+            let top = p(-5.2, -5.0);
+            let mid = p(-2.4, 0.0);
+            let bot = p(-5.2, 5.0);
+            painter.line_segment([top, tip], stroke);
+            painter.line_segment([tip, bot], stroke);
+            painter.line_segment([bot, mid], stroke);
+            painter.line_segment([mid, top], stroke);
+            painter.line_segment([mid, tip], stroke);
+        }
+        Icon::Attach => {
+            // Paperclip loop
+            painter.line_segment([p(-2.5, 3.5), p(3.0, -2.5)], stroke);
+            painter.line_segment([p(3.0, -2.5), p(4.5, -1.0)], stroke);
+            painter.line_segment([p(4.5, -1.0), p(-1.5, 5.0)], stroke);
+            painter.line_segment([p(-1.5, 5.0), p(-4.5, 2.0)], stroke);
+            painter.line_segment([p(-4.5, 2.0), p(1.8, -4.5)], stroke);
+        }
+        Icon::Sticker => {
+            painter.circle_stroke(center, 6.0 * s, stroke);
+            painter.circle_filled(p(-2.1, -1.4), 0.9 * s, color);
+            painter.circle_filled(p(2.1, -1.4), 0.9 * s, color);
+            painter.line_segment([p(-2.6, 1.5), p(0.0, 3.0)], stroke);
+            painter.line_segment([p(0.0, 3.0), p(2.6, 1.5)], stroke);
+        }
+        Icon::Card => {
+            let r = egui::Rect::from_center_size(center, egui::vec2(12.5 * s, 9.0 * s));
+            painter.rect_stroke(r, 2.0 * s, stroke, egui::StrokeKind::Middle);
+            painter.circle_filled(p(-3.0, 0.0), 1.5 * s, color);
+            painter.line_segment([p(0.2, -1.4), p(4.2, -1.4)], stroke);
+            painter.line_segment([p(0.2, 1.4), p(3.4, 1.4)], stroke);
+        }
+        Icon::Link => {
+            let r1 = egui::Rect::from_center_size(p(-2.0, 0.0), egui::vec2(6.8 * s, 4.4 * s));
+            let r2 = egui::Rect::from_center_size(p(2.0, 0.0), egui::vec2(6.8 * s, 4.4 * s));
+            painter.rect_stroke(r1, 2.2 * s, stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(r2, 2.2 * s, stroke, egui::StrokeKind::Middle);
+        }
+        Icon::Reply => {
+            // Left-pointing curved reply arrow
+            painter.line_segment([p(-5.5, -1.0), p(-2.0, -4.2)], stroke);
+            painter.line_segment([p(-5.5, -1.0), p(-2.0, 2.2)], stroke);
+            painter.line_segment([p(-5.0, -1.0), p(2.8, -1.0)], stroke);
+            painter.line_segment([p(2.8, -1.0), p(5.0, 1.2)], stroke);
+            painter.line_segment([p(5.0, 1.2), p(5.0, 4.5)], stroke);
+        }
+        Icon::Heart => {
+            painter.circle_filled(p(-2.3, -1.6), 2.5 * s, color);
+            painter.circle_filled(p(2.3, -1.6), 2.5 * s, color);
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(-4.6, -0.7), p(4.6, -0.7), p(0.0, 5.2)],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        Icon::ThumbUp => {
+            let palm = egui::Rect::from_min_max(p(-1.5, -1.2), p(4.8, 4.8));
+            painter.rect_stroke(palm, 1.5 * s, stroke, egui::StrokeKind::Middle);
+            let cuff = egui::Rect::from_min_max(p(-5.2, -0.5), p(-2.5, 4.8));
+            painter.rect_stroke(cuff, 1.0 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(-0.5, -1.2), p(0.8, -5.2)], stroke);
+            painter.line_segment([p(0.8, -5.2), p(2.6, -4.5)], stroke);
+            painter.line_segment([p(2.6, -4.5), p(1.8, -1.2)], stroke);
+        }
+        Icon::Pin => {
+            painter.line_segment([p(-3.5, -4.2), p(3.5, -4.2)], stroke);
+            painter.line_segment([p(-2.2, -4.2), p(-2.8, 0.5)], stroke);
+            painter.line_segment([p(2.2, -4.2), p(2.8, 0.5)], stroke);
+            painter.line_segment([p(-4.2, 0.5), p(4.2, 0.5)], stroke);
+            painter.line_segment([p(0.0, 0.5), p(0.0, 5.5)], stroke);
+        }
+        Icon::Mute => {
+            // Bell with slash
+            painter.line_segment([p(-3.8, 2.6), p(3.8, 2.6)], stroke);
+            painter.line_segment([p(-3.0, 2.6), p(-2.2, -3.2)], stroke);
+            painter.line_segment([p(3.0, 2.6), p(2.2, -3.2)], stroke);
+            painter.line_segment([p(-2.2, -3.2), p(2.2, -3.2)], stroke);
+            painter.line_segment([p(-5.0, -4.8), p(5.0, 4.8)], stroke);
+        }
+        Icon::File => {
+            let r = egui::Rect::from_center_size(center, egui::vec2(10.0 * s, 12.4 * s));
+            painter.rect_stroke(r, 1.8 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(-2.6, -1.6), p(2.6, -1.6)], stroke);
+            painter.line_segment([p(-2.6, 1.2), p(2.6, 1.2)], stroke);
+            painter.line_segment([p(-2.6, 3.8), p(1.2, 3.8)], stroke);
+        }
+        Icon::Close => {
+            painter.line_segment([p(-4.2, -4.2), p(4.2, 4.2)], stroke);
+            painter.line_segment([p(4.2, -4.2), p(-4.2, 4.2)], stroke);
+        }
+        Icon::UserPlus => {
+            painter.circle_stroke(p(-1.5, -2.5), 2.8 * s, stroke);
+            painter.line_segment([p(-5.8, 5.2), p(-4.4, 2.2)], stroke);
+            painter.line_segment([p(-4.4, 2.2), p(1.4, 2.2)], stroke);
+            painter.line_segment([p(1.4, 2.2), p(2.8, 5.2)], stroke);
+            painter.line_segment([p(4.6, -2.2), p(4.6, 2.2)], stroke);
+            painter.line_segment([p(2.4, 0.0), p(6.8, 0.0)], stroke);
+        }
+        Icon::UsersPlus => {
+            painter.circle_stroke(p(-2.4, -2.4), 2.4 * s, stroke);
+            painter.line_segment([p(-6.2, 4.8), p(-4.8, 2.0)], stroke);
+            painter.line_segment([p(-4.8, 2.0), p(0.2, 2.0)], stroke);
+            painter.circle_stroke(p(2.6, -2.0), 1.8 * s, stroke);
+            painter.line_segment([p(4.6, 1.0), p(4.6, 5.0)], stroke);
+            painter.line_segment([p(2.6, 3.0), p(6.6, 3.0)], stroke);
+        }
+        Icon::ZoomIn => {
+            painter.circle_stroke(p(-1.0, -1.0), 4.4 * s, stroke);
+            painter.line_segment([p(2.2, 2.2), p(5.6, 5.6)], stroke);
+            painter.line_segment([p(-2.8, -1.0), p(0.8, -1.0)], stroke);
+            painter.line_segment([p(-1.0, -2.8), p(-1.0, 0.8)], stroke);
+        }
+        Icon::ZoomOut => {
+            painter.circle_stroke(p(-1.0, -1.0), 4.4 * s, stroke);
+            painter.line_segment([p(2.2, 2.2), p(5.6, 5.6)], stroke);
+            painter.line_segment([p(-2.8, -1.0), p(0.8, -1.0)], stroke);
+        }
+    }
+}
+
+/// Interactive icon-only square/rounded button rendered with `Painter` and native `egui::Response`.
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    icon_size: f32,
+    box_size: egui::Vec2,
+    color: egui::Color32,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(box_size, egui::Sense::click());
+    let bg = if active {
+        theme::C_PRIMARY_SOFT
+    } else if resp.hovered() {
+        theme::C_ELEVATED
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    if bg != egui::Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 8.0, bg);
+    }
+    let fg = if active || resp.hovered() {
+        theme::C_PRIMARY
+    } else {
+        color
+    };
+    paint_icon(ui.painter(), rect.center(), icon_size, icon, fg);
+    resp.on_hover_text(tooltip)
+}

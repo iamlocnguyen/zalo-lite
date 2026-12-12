@@ -171,6 +171,11 @@ impl ChatStore {
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (account_id, group_id, user_id)
             );
+
+            CREATE TABLE IF NOT EXISTS pending_resume_sync (
+                account_id TEXT PRIMARY KEY,
+                requested_at_ms INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("Init chat.db schema failed: {e}"))?;
@@ -271,83 +276,311 @@ impl ChatStore {
     }
 
     /// Inserts a deduplicated message (`INSERT OR IGNORE`) and updates the conversation preview/unread counter.
+    /// Inserts a message cleanly (ignoring duplicates on the 4-column primary key).
     /// Returns `true` if a new row was inserted, `false` if it was already stored.
     pub fn save_message(&mut self, account_id: &str, msg: &IncomingMessage) -> Result<bool, String> {
-        let quote_json = msg
-            .quote
-            .as_ref()
-            .and_then(|q| serde_json::to_string(q).ok())
-            .unwrap_or_default();
-        let preview = build_preview(&msg.kind, &msg.text, &msg.file_name);
         let now = chrono::Utc::now().timestamp_millis();
-
         let tx = self.conn.transaction().map_err(|e| format!("Begin save_message tx failed: {e}"))?;
-        let inserted = tx
-            .execute(
-                "INSERT OR IGNORE INTO messages
-                    (account_id, thread_type, thread_id, msg_id, cli_msg_id, sender_id, sender_name,
-                     ts, is_self, kind, text, url, thumb, file_name, deleted, raw_json, quote_json, msg_type, ttl)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-                params![
-                    account_id,
-                    msg.thread_type,
-                    msg.thread_id,
-                    msg.msg_id,
-                    msg.cli_msg_id,
-                    msg.sender_id,
-                    msg.sender_name,
-                    msg.ts,
-                    i32::from(msg.is_self),
-                    msg.kind,
-                    msg.text,
-                    msg.url,
-                    msg.thumb,
-                    msg.file_name,
-                    i32::from(msg.deleted),
-                    msg.raw_json,
-                    quote_json,
-                    msg.msg_type,
-                    msg.ttl,
-                ],
-            )
-            .map_err(|e| format!("Insert message failed: {e}"))?
-            > 0;
-
-        if inserted {
-            let unread_delta = if msg.is_self { 0 } else { 1 };
-            let fallback_name = if msg.thread_type == 0 && !msg.is_self && !msg.sender_name.is_empty() {
-                msg.sender_name.as_str()
-            } else {
-                ""
-            };
-            tx.execute(
-                "INSERT INTO conversations
-                    (account_id, thread_type, thread_id, name, last_message_preview, last_message_ts, unread_count, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
-                    last_message_preview = CASE
-                        WHEN excluded.last_message_ts >= conversations.last_message_ts THEN excluded.last_message_preview
-                        ELSE conversations.last_message_preview
-                    END,
-                    last_message_ts = MAX(conversations.last_message_ts, excluded.last_message_ts),
-                    unread_count = conversations.unread_count + excluded.unread_count,
-                    updated_at = excluded.updated_at",
-                params![
-                    account_id,
-                    msg.thread_type,
-                    msg.thread_id,
-                    fallback_name,
-                    preview,
-                    msg.ts,
-                    unread_delta,
-                    now
-                ],
-            )
-            .map_err(|e| format!("Update conversation preview failed: {e}"))?;
-        }
+        let inserted = insert_message_in_tx(&tx, account_id, msg, true, now)?;
         tx.commit().map_err(|e| format!("Commit save_message failed: {e}"))?;
         Ok(inserted)
     }
+
+    /// Commits a decoded `syncMessages` batch (touched conversation timestamps + messages) in one
+    /// atomic transaction without bumping unread counts (`count_unread = false`).
+    /// Returns the number of newly inserted messages.
+    pub fn save_synced_batch(
+        &mut self,
+        account_id: &str,
+        conv_touches: &[(i32, String, i64)],
+        messages: &[IncomingMessage],
+    ) -> Result<usize, String> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin save_synced_batch tx failed: {e}"))?;
+
+        if !conv_touches.is_empty() {
+            let mut touch_stmt = tx
+                .prepare(
+                    "INSERT INTO conversations
+                        (account_id, thread_type, thread_id, last_message_ts, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
+                        last_message_ts = MAX(conversations.last_message_ts, excluded.last_message_ts),
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| format!("Prepare touch synced conversation failed: {e}"))?;
+            for (tt, tid, last_ts) in conv_touches {
+                if tid.trim().is_empty() {
+                    continue;
+                }
+                touch_stmt
+                    .execute(params![account_id, tt, tid, last_ts, now])
+                    .map_err(|e| format!("Execute touch synced conversation failed: {e}"))?;
+            }
+        }
+
+        let mut inserted_count = 0usize;
+        let mut name_cache: HashMap<(i32, String, String), String> = HashMap::new();
+        for msg in messages {
+            if msg.thread_id.trim().is_empty() || msg.msg_id.trim().is_empty() {
+                continue;
+            }
+            let mut owned_msg;
+            let effective_msg = if !msg.is_self && msg.sender_name.is_empty() && !msg.sender_id.is_empty() {
+                let key = (msg.thread_type, msg.thread_id.clone(), msg.sender_id.clone());
+                let resolved_name = if let Some(cached) = name_cache.get(&key) {
+                    cached.clone()
+                } else {
+                    let found = lookup_sender_display_name(&tx, account_id, msg.thread_type, &msg.thread_id, &msg.sender_id);
+                    name_cache.insert(key, found.clone());
+                    found
+                };
+                if !resolved_name.is_empty() {
+                    owned_msg = msg.clone();
+                    owned_msg.sender_name = resolved_name;
+                    &owned_msg
+                } else {
+                    msg
+                }
+            } else {
+                msg
+            };
+            if insert_message_in_tx(&tx, account_id, effective_msg, false, now)? {
+                inserted_count += 1;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Commit save_synced_batch tx failed: {e}"))?;
+        Ok(inserted_count)
+    }
+
+    /// Reads the newest stored message timestamp across all conversations for `account_id`.
+    pub fn get_global_latest_ts(&self, account_id: &str) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row(
+                "SELECT MAX(ts) FROM messages WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .map_err(|e| format!("Query global latest ts failed: {e}"))
+    }
+
+    /// Records that the user explicitly triggered a full exit ("Thoát hẳn") for `account_id`
+    /// so the next cold launch performs a delta catch-up sync.
+    ///
+    /// # Arguments
+    /// * `account_id` - Stable Zalo user ID of the signed-in account (non-empty).
+    /// * `requested_at_ms` - Unix timestamp in milliseconds when full exit was requested.
+    ///
+    /// # Errors
+    /// Returns an error if `account_id` is empty/whitespace or if the SQLite upsert fails.
+    pub fn mark_resume_sync_pending(
+        &self,
+        account_id: &str,
+        requested_at_ms: i64,
+    ) -> Result<(), String> {
+        let uid = account_id.trim();
+        if uid.is_empty() {
+            return Err("account_id không được rỗng khi ghi pending_resume_sync".to_string());
+        }
+        // Store per-account in chat.db so switching accounts or restoring DB never desyncs state.
+        self.conn
+            .execute(
+                "INSERT INTO pending_resume_sync (account_id, requested_at_ms)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                    requested_at_ms = excluded.requested_at_ms",
+                params![uid, requested_at_ms],
+            )
+            .map_err(|e| format!("Mark pending_resume_sync failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Atomically consumes any pending full-exit marker for `account_id`.
+    ///
+    /// Returns `Ok(true)` only if `account_id` previously exited via "Thoát hẳn" (and removes
+    /// the marker so subsequent reconnects or launches do not re-sync without another full exit).
+    /// Returns `Ok(false)` when `account_id` is empty or no marker exists.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite delete statement fails.
+    pub fn claim_resume_sync(&self, account_id: &str) -> Result<bool, String> {
+        let uid = account_id.trim();
+        if uid.is_empty() {
+            return Ok(false);
+        }
+        let changed = self
+            .conn
+            .execute(
+                "DELETE FROM pending_resume_sync WHERE account_id = ?1",
+                params![uid],
+            )
+            .map_err(|e| format!("Claim pending_resume_sync failed: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Removes any pending full-exit marker for `account_id` (e.g. on explicit logout).
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite delete statement fails.
+    pub fn clear_resume_sync(&self, account_id: &str) -> Result<(), String> {
+        let uid = account_id.trim();
+        if uid.is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "DELETE FROM pending_resume_sync WHERE account_id = ?1",
+                params![uid],
+            )
+            .map_err(|e| format!("Clear pending_resume_sync failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Reads the latest saved timestamp and message ID for one conversation (or returns `None`).
+    #[allow(dead_code)]
+    pub fn get_latest_message_ref(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+    ) -> Result<Option<(i64, String)>, String> {
+        self.conn
+            .query_row(
+                "SELECT ts, msg_id FROM messages
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                 ORDER BY ts DESC, msg_id DESC LIMIT 1",
+                params![account_id, thread_type, thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Query latest message failed: {e}"))
+    }
+}
+
+fn lookup_sender_display_name(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    thread_type: i32,
+    thread_id: &str,
+    sender_id: &str,
+) -> String {
+    if thread_type == 1 {
+        if let Ok(Some(n)) = tx
+            .query_row(
+                "SELECT display_name FROM group_members
+                 WHERE account_id = ?1 AND group_id = ?2 AND user_id = ?3 LIMIT 1",
+                params![account_id, thread_id, sender_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            if !n.trim().is_empty() {
+                return n;
+            }
+        }
+    }
+    if let Ok(Some(n)) = tx
+        .query_row(
+            "SELECT name FROM conversations
+             WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2 LIMIT 1",
+            params![account_id, sender_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    {
+        if !n.trim().is_empty() {
+            return n;
+        }
+    }
+    String::new()
+}
+
+fn insert_message_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    msg: &IncomingMessage,
+    count_unread: bool,
+    now: i64,
+) -> Result<bool, String> {
+    let quote_json = msg
+        .quote
+        .as_ref()
+        .and_then(|q| serde_json::to_string(q).ok())
+        .unwrap_or_default();
+    let preview = build_preview(&msg.kind, &msg.text, &msg.file_name);
+
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO messages
+                (account_id, thread_type, thread_id, msg_id, cli_msg_id, sender_id, sender_name,
+                 ts, is_self, kind, text, url, thumb, file_name, deleted, raw_json, quote_json, msg_type, ttl)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                account_id,
+                msg.thread_type,
+                msg.thread_id,
+                msg.msg_id,
+                msg.cli_msg_id,
+                msg.sender_id,
+                msg.sender_name,
+                msg.ts,
+                i32::from(msg.is_self),
+                msg.kind,
+                msg.text,
+                msg.url,
+                msg.thumb,
+                msg.file_name,
+                i32::from(msg.deleted),
+                msg.raw_json,
+                quote_json,
+                msg.msg_type,
+                msg.ttl,
+            ],
+        )
+        .map_err(|e| format!("Insert message failed: {e}"))?
+        > 0;
+
+    if inserted {
+        let unread_delta = if count_unread && !msg.is_self { 1 } else { 0 };
+        let fallback_name = if msg.thread_type == 0 && !msg.is_self && !msg.sender_name.is_empty() {
+            msg.sender_name.as_str()
+        } else {
+            ""
+        };
+        tx.execute(
+            "INSERT INTO conversations
+                (account_id, thread_type, thread_id, name, last_message_preview, last_message_ts, unread_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
+                last_message_preview = CASE
+                    WHEN excluded.last_message_ts >= conversations.last_message_ts THEN excluded.last_message_preview
+                    ELSE conversations.last_message_preview
+                END,
+                last_message_ts = MAX(conversations.last_message_ts, excluded.last_message_ts),
+                unread_count = conversations.unread_count + excluded.unread_count,
+                updated_at = excluded.updated_at",
+            params![
+                account_id,
+                msg.thread_type,
+                msg.thread_id,
+                fallback_name,
+                preview,
+                msg.ts,
+                unread_delta,
+                now
+            ],
+        )
+        .map_err(|e| format!("Update conversation preview failed: {e}"))?;
+    }
+    Ok(inserted)
+}
+
+impl ChatStore {
 
     /// Lists conversations for `account_id`, optionally filtered by case-insensitive `query`.
     pub fn list_conversations(&self, account_id: &str, query: &str) -> Result<Vec<Conversation>, String> {

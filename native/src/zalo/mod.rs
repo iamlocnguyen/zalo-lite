@@ -5,4 +5,5 @@ pub mod crypto;
 pub mod dpapi;
 pub mod engine;
 pub mod store;
+pub mod sync;
 pub mod ws;
