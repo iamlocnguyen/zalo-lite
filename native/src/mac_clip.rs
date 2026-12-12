@@ -7,6 +7,7 @@ const PREVIEW_MAX_EDGE: u32 = 96;
 
 pub struct ClipboardImage {
     pub file_name: String,
+    pub mime: String,
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -53,6 +54,7 @@ pub fn read_clipboard_image() -> Result<Option<ClipboardImage>, String> {
 
     Ok(Some(ClipboardImage {
         file_name: format!("clipboard_{}.png", chrono::Local::now().timestamp()),
+        mime: "image/png".to_string(),
         bytes: png_bytes,
         width,
         height,

@@ -69,12 +69,19 @@ pub fn is_force_quit_requested() -> bool {
     false
 }
 
-pub fn notify_global(title: &str, body: &str, _target: Option<(i32, String, String)>) {
+pub fn notify_global(
+    title: &str,
+    body: &str,
+    _target: Option<(i32, String, String)>,
+    _play_sound: bool,
+) {
     let title = escape_applescript(title);
     let body = escape_applescript(body);
     let script = format!("display notification \"{body}\" with title \"{title}\"");
     let _ = Command::new("osascript").args(["-e", &script]).spawn();
 }
+
+pub fn update_tray_tooltip(_tip: &str) {}
 
 fn escape_applescript(input: &str) -> String {
     input
