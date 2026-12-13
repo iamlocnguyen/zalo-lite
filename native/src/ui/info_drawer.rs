@@ -8,7 +8,7 @@ use crate::models::{
     SharedMediaItem,
 };
 use crate::ui::icons::{self, Icon};
-use crate::ui::theme;
+use crate::ui::theme::{self, ThemePalette};
 use chrono::{Local, TimeZone};
 use egui;
 use std::collections::HashSet;
@@ -136,6 +136,7 @@ pub enum DrawerAction {
 /// Renders the collapsible right-side Conversation Info Drawer and returns any user actions.
 pub fn render_info_drawer(
     ctx: &egui::Context,
+    p: &ThemePalette,
     state: &mut DrawerState,
     conv: &Conversation,
     members: &[GroupMember],
@@ -154,8 +155,8 @@ pub fn render_info_drawer(
         .max_width(360.0)
         .frame(
             egui::Frame::NONE
-                .fill(theme::C_SIDEBAR)
-                .stroke(egui::Stroke::new(1.0_f32, theme::C_BORDER_SOFT))
+                .fill(p.sidebar)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
                 .inner_margin(egui::Margin::symmetric(14, 12)),
         )
         .show(ctx, |ui| {
@@ -164,15 +165,16 @@ pub fn render_info_drawer(
                     egui::RichText::new("Thông tin hội thoại")
                         .strong()
                         .size(15.0)
-                        .color(theme::C_TEXT),
+                        .color(p.text),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icons::icon_button(
                         ui,
+                        p,
                         Icon::Close,
                         14.0,
                         egui::vec2(26.0, 26.0),
-                        theme::C_SUBTEXT,
+                        p.subtext,
                         false,
                         "Đóng bảng thông tin",
                     )
@@ -184,16 +186,19 @@ pub fn render_info_drawer(
             });
             ui.add_space(6.0);
 
-            // Top pill tab bar (wraps cleanly when the drawer is resized narrow)
+            // Top underline tab bar matching Zalo PC Info Drawer
             ui.horizontal_wrapped(|ui| {
-                if theme::pill_tab(ui, state.tab == DrawerTab::Info, "Chung").clicked() {
+                if theme::underline_tab(ui, p, state.tab == DrawerTab::Info, "Chung").clicked() {
                     state.tab = DrawerTab::Info;
                 }
-                if theme::pill_tab(ui, state.tab == DrawerTab::Media, "Kho lưu trữ").clicked() {
+                if theme::underline_tab(ui, p, state.tab == DrawerTab::Media, "Kho lưu trữ")
+                    .clicked()
+                {
                     state.tab = DrawerTab::Media;
                     actions.push(DrawerAction::LoadSharedMedia(state.media_kind.clone()));
                 }
-                if theme::pill_tab(ui, state.tab == DrawerTab::Board, "Bảng tin").clicked() {
+                if theme::underline_tab(ui, p, state.tab == DrawerTab::Board, "Bảng tin").clicked()
+                {
                     state.tab = DrawerTab::Board;
                     if conv.thread_type == 1 {
                         actions.push(DrawerAction::LoadGroupBoard);
@@ -201,15 +206,16 @@ pub fn render_info_drawer(
                     actions.push(DrawerAction::LoadReminders);
                 }
             });
-            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
 
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 match state.tab {
                     DrawerTab::Info => {
-                        render_info_tab(ui, state, conv, members, friends, own_id, &mut actions)
+                        render_info_tab(ui, p, state, conv, members, friends, own_id, &mut actions)
                     }
-                    DrawerTab::Media => render_media_tab(ui, state, &mut actions),
-                    DrawerTab::Board => render_board_tab(ui, state, conv, &mut actions),
+                    DrawerTab::Media => render_media_tab(ui, p, state, &mut actions),
+                    DrawerTab::Board => render_board_tab(ui, p, state, conv, &mut actions),
                 }
             });
         });
@@ -219,6 +225,7 @@ pub fn render_info_drawer(
 
 fn render_info_tab(
     ui: &mut egui::Ui,
+    p: &ThemePalette,
     state: &mut DrawerState,
     conv: &Conversation,
     members: &[GroupMember],
@@ -227,16 +234,16 @@ fn render_info_tab(
     actions: &mut Vec<DrawerAction>,
 ) {
     // Profile header card
-    theme::card_frame().show(ui, |ui| {
+    theme::card_frame(p).show(ui, |ui| {
         ui.vertical_centered(|ui| {
-            theme::draw_avatar(ui, &conv.name, 52.0, conv.thread_type == 1, None);
+            theme::draw_avatar(ui, p, &conv.name, 52.0, conv.thread_type == 1, None);
             ui.add_space(6.0);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(&conv.name)
                         .strong()
                         .size(15.0)
-                        .color(theme::C_TEXT),
+                        .color(p.text),
                 )
                 .wrap(),
             );
@@ -245,11 +252,11 @@ fn render_info_tab(
                     egui::Label::new(
                         egui::RichText::new(format!("ID: {}", conv.thread_id))
                             .small()
-                            .color(theme::C_MUTED),
+                            .color(p.muted),
                     )
                     .selectable(true),
                 );
-                if theme::ghost_button(ui, "Copy")
+                if theme::ghost_button(ui, p, "Copy")
                     .on_hover_text("Sao chép ID hội thoại")
                     .clicked()
                 {
@@ -264,7 +271,7 @@ fn render_info_tab(
     ui.label(
         egui::RichText::new("Cài đặt hội thoại")
             .strong()
-            .color(theme::C_TEXT),
+            .color(p.text),
     );
     ui.add_space(4.0);
     let arch_lbl = if conv.archived {
@@ -272,13 +279,13 @@ fn render_info_tab(
     } else {
         "Lưu trữ hội thoại"
     };
-    if theme::secondary_button(ui, arch_lbl).clicked() {
+    if theme::secondary_button(ui, p, arch_lbl).clicked() {
         actions.push(DrawerAction::ToggleArchive(!conv.archived));
     }
 
     ui.add_space(6.0);
     ui.colored_label(
-        theme::C_SUBTEXT,
+        p.subtext,
         egui::RichText::new("Tin nhắn tự xóa:").small(),
     );
     ui.add_space(2.0);
@@ -289,7 +296,7 @@ fn render_info_tab(
             ("7 ngày", 604_800_000),
             ("14 ngày", 1_209_600_000),
         ] {
-            if theme::pill_tab(ui, conv.auto_delete_ms == ttl, lbl).clicked()
+            if theme::pill_tab(ui, p, conv.auto_delete_ms == ttl, lbl).clicked()
                 && conv.auto_delete_ms != ttl
             {
                 actions.push(DrawerAction::SetAutoDelete(ttl));
@@ -306,7 +313,7 @@ fn render_info_tab(
         ui.label(
             egui::RichText::new("Quản lý nhóm")
                 .strong()
-                .color(theme::C_TEXT),
+                .color(p.text),
         );
         ui.add_space(4.0);
         let trimmed_rename = state.rename_input.trim().to_string();
@@ -320,7 +327,7 @@ fn render_info_tab(
             let submit_enter =
                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let clicked = ui
-                .add_enabled_ui(can_rename, |ui| theme::primary_button(ui, "Đổi tên"))
+                .add_enabled_ui(can_rename, |ui| theme::primary_button(ui, p, "Đổi tên"))
                 .inner
                 .clicked();
             if (clicked || submit_enter) && can_rename {
@@ -331,10 +338,10 @@ fn render_info_tab(
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.colored_label(
-                theme::C_SUBTEXT,
+                p.subtext,
                 egui::RichText::new("Link tham gia nhóm:").small(),
             );
-            if theme::ghost_button(ui, "Tải link").clicked() {
+            if theme::ghost_button(ui, p, "Tải link").clicked() {
                 actions.push(DrawerAction::LoadGroupLink);
             }
         });
@@ -346,12 +353,12 @@ fn render_info_tab(
                 if link_copied {
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                 }
-                theme::card_frame().show(ui, |ui| {
+                theme::card_frame(p).show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(&link_info.link)
                                 .small()
-                                .color(theme::C_PRIMARY),
+                                .color(p.primary),
                         )
                         .wrap()
                         .selectable(true),
@@ -363,17 +370,17 @@ fn render_info_tab(
                         } else {
                             "Copy link"
                         };
-                        if theme::secondary_button(ui, copy_lbl).clicked() {
+                        if theme::secondary_button(ui, p, copy_lbl).clicked() {
                             ui.ctx().copy_text(link_info.link.clone());
                             state.link_copied_until =
                                 Some(Instant::now() + Duration::from_secs(2));
                         }
-                        if theme::ghost_button(ui, "Tắt link").clicked() {
+                        if theme::ghost_button(ui, p, "Tắt link").clicked() {
                             actions.push(DrawerAction::ToggleGroupLink(false));
                         }
                     });
                 });
-            } else if theme::secondary_button(ui, "Bật link tham gia nhóm").clicked() {
+            } else if theme::secondary_button(ui, p, "Bật link tham gia nhóm").clicked() {
                 actions.push(DrawerAction::ToggleGroupLink(true));
             }
         }
@@ -383,10 +390,10 @@ fn render_info_tab(
             ui.label(
                 egui::RichText::new(format!("Thành viên ({})", members.len()))
                     .strong()
-                    .color(theme::C_TEXT),
+                    .color(p.text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::ghost_button(ui, "Làm mới")
+                if theme::ghost_button(ui, p, "Làm mới")
                     .on_hover_text("Tải lại danh sách thành viên")
                     .clicked()
                 {
@@ -406,7 +413,7 @@ fn render_info_tab(
             let submit_enter =
                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let clicked = ui
-                .add_enabled_ui(can_add, |ui| theme::primary_button(ui, "Thêm"))
+                .add_enabled_ui(can_add, |ui| theme::primary_button(ui, p, "Thêm"))
                 .inner
                 .clicked();
             if (clicked || submit_enter) && can_add {
@@ -429,7 +436,7 @@ fn render_info_tab(
                         egui::Label::new(egui::RichText::new(&f.name).small()).truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::pill_tab(ui, false, "+ Thêm").clicked() {
+                        if theme::pill_tab(ui, p, false, "+ Thêm").clicked() {
                             actions.push(DrawerAction::AddGroupMember(f.thread_id.clone()));
                         }
                     });
@@ -437,7 +444,7 @@ fn render_info_tab(
             }
             if shown == 0 {
                 ui.colored_label(
-                    theme::C_MUTED,
+                    p.muted,
                     egui::RichText::new("Tất cả bạn bè gợi ý đã có trong nhóm.").small(),
                 );
             }
@@ -456,7 +463,7 @@ fn render_info_tab(
                             (ui.available_width() - 28.0).max(100.0)
                         }),
                 );
-                if !search_empty && theme::ghost_button(ui, "×").clicked() {
+                if !search_empty && theme::ghost_button(ui, p, "×").clicked() {
                     state.member_search.clear();
                 }
             });
@@ -475,7 +482,7 @@ fn render_info_tab(
 
         if filtered_members.is_empty() {
             ui.colored_label(
-                theme::C_MUTED,
+                p.muted,
                 egui::RichText::new(if members.is_empty() {
                     "Chưa có dữ liệu thành viên — bấm Làm mới."
                 } else {
@@ -488,17 +495,17 @@ fn render_info_tab(
         for m in filtered_members.iter().take(40) {
             let is_self_member = !own_id.is_empty() && m.user_id == own_id;
             ui.horizontal(|ui| {
-                theme::draw_avatar(ui, &m.display_name, 22.0, false, None);
+                theme::draw_avatar(ui, p, &m.display_name, 22.0, false, None);
                 ui.add(
                     egui::Label::new(egui::RichText::new(&m.display_name).small()).truncate(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_self_member {
-                        ui.colored_label(theme::C_PRIMARY, egui::RichText::new("Bạn").small());
+                        ui.colored_label(p.primary, egui::RichText::new("Bạn").small());
                     } else {
                         // Gom các thao tác quản trị thành viên vào menu ••• để chừa chỗ hiển thị tên.
                         ui.menu_button(
-                            egui::RichText::new("•••").small().color(theme::C_SUBTEXT),
+                            egui::RichText::new("•••").small().color(p.subtext),
                             |ui| {
                                 if ui.button("Bổ nhiệm phó nhóm").clicked() {
                                     actions.push(DrawerAction::ToggleGroupDeputy(
@@ -518,7 +525,7 @@ fn render_info_tab(
                                 if ui
                                     .button(
                                         egui::RichText::new("Mời khỏi nhóm...")
-                                            .color(theme::C_DANGER),
+                                            .color(p.danger),
                                     )
                                     .clicked()
                                 {
@@ -538,7 +545,7 @@ fn render_info_tab(
         }
         if filtered_members.len() > 40 {
             ui.colored_label(
-                theme::C_MUTED,
+                p.muted,
                 egui::RichText::new(format!(
                     "Đang hiện 40/{} thành viên — nhập từ khóa để lọc.",
                     filtered_members.len()
@@ -553,7 +560,7 @@ fn render_info_tab(
                 egui::RichText::new(format!("Chờ duyệt ({})", state.pending_members.len()))
                     .strong(),
             );
-            if theme::ghost_button(ui, "Tải").clicked() {
+            if theme::ghost_button(ui, p, "Tải").clicked() {
                 actions.push(DrawerAction::LoadPendingMembers);
             }
         });
@@ -561,13 +568,13 @@ fn render_info_tab(
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&pm.display_name).small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::ghost_button(ui, "Từ chối").clicked() {
+                    if theme::ghost_button(ui, p, "Từ chối").clicked() {
                         actions.push(DrawerAction::ReviewPendingMember(
                             pm.user_id.clone(),
                             false,
                         ));
                     }
-                    if theme::pill_tab(ui, true, "Duyệt").clicked() {
+                    if theme::pill_tab(ui, p, true, "Duyệt").clicked() {
                         actions.push(DrawerAction::ReviewPendingMember(
                             pm.user_id.clone(),
                             true,
@@ -581,7 +588,7 @@ fn render_info_tab(
         ui.label(
             egui::RichText::new("Quản lý bạn bè")
                 .strong()
-                .color(theme::C_TEXT),
+                .color(p.text),
         );
         ui.add_space(4.0);
         let trimmed_alias = state.alias_input.trim().to_string();
@@ -595,7 +602,7 @@ fn render_info_tab(
             let submit_enter =
                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let clicked = ui
-                .add_enabled_ui(can_alias, |ui| theme::primary_button(ui, "Đặt tên"))
+                .add_enabled_ui(can_alias, |ui| theme::primary_button(ui, p, "Đặt tên"))
                 .inner
                 .clicked();
             if (clicked || submit_enter) && can_alias {
@@ -604,13 +611,13 @@ fn render_info_tab(
         });
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            if theme::secondary_button(ui, "Hủy kết bạn").clicked() {
+            if theme::secondary_button(ui, p, "Hủy kết bạn").clicked() {
                 actions.push(DrawerAction::RemoveFriend(conv.thread_id.clone()));
             }
-            if theme::secondary_button(ui, "Chặn").clicked() {
+            if theme::secondary_button(ui, p, "Chặn").clicked() {
                 actions.push(DrawerAction::SetBlockUser(conv.thread_id.clone(), true));
             }
-            if theme::secondary_button(ui, "Bỏ chặn").clicked() {
+            if theme::secondary_button(ui, p, "Bỏ chặn").clicked() {
                 actions.push(DrawerAction::SetBlockUser(conv.thread_id.clone(), false));
             }
         });
@@ -622,20 +629,20 @@ fn render_info_tab(
     ui.label(
         egui::RichText::new("Vùng nguy hiểm")
             .strong()
-            .color(theme::C_DANGER),
+            .color(p.danger),
     );
     ui.add_space(4.0);
     if state.confirm_danger.as_deref() == Some("delete_chat") {
         ui.horizontal(|ui| {
-            if theme::danger_button(ui, "Xác nhận xóa lịch sử").clicked() {
+            if theme::danger_button(ui, p, "Xác nhận xóa lịch sử").clicked() {
                 actions.push(DrawerAction::DeleteChatHistory);
                 state.confirm_danger = None;
             }
-            if theme::ghost_button(ui, "Hủy").clicked() {
+            if theme::ghost_button(ui, p, "Hủy").clicked() {
                 state.confirm_danger = None;
             }
         });
-    } else if theme::danger_button(ui, "Xóa lịch sử trò chuyện").clicked() {
+    } else if theme::danger_button(ui, p, "Xóa lịch sử trò chuyện").clicked() {
         state.confirm_danger = Some("delete_chat".to_string());
     }
 
@@ -643,30 +650,30 @@ fn render_info_tab(
         ui.add_space(6.0);
         if state.confirm_danger.as_deref() == Some("leave") {
             ui.horizontal(|ui| {
-                if theme::danger_button(ui, "Xác nhận rời nhóm").clicked() {
+                if theme::danger_button(ui, p, "Xác nhận rời nhóm").clicked() {
                     actions.push(DrawerAction::LeaveGroup);
                     state.confirm_danger = None;
                 }
-                if theme::ghost_button(ui, "Hủy").clicked() {
+                if theme::ghost_button(ui, p, "Hủy").clicked() {
                     state.confirm_danger = None;
                 }
             });
-        } else if theme::danger_button(ui, "Rời nhóm").clicked() {
+        } else if theme::danger_button(ui, p, "Rời nhóm").clicked() {
             state.confirm_danger = Some("leave".to_string());
         }
 
         ui.add_space(6.0);
         if state.confirm_danger.as_deref() == Some("disperse") {
             ui.horizontal(|ui| {
-                if theme::danger_button(ui, "Xác nhận giải tán nhóm").clicked() {
+                if theme::danger_button(ui, p, "Xác nhận giải tán nhóm").clicked() {
                     actions.push(DrawerAction::DisperseGroup);
                     state.confirm_danger = None;
                 }
-                if theme::ghost_button(ui, "Hủy").clicked() {
+                if theme::ghost_button(ui, p, "Hủy").clicked() {
                     state.confirm_danger = None;
                 }
             });
-        } else if theme::danger_button(ui, "Giải tán nhóm (Trưởng nhóm)").clicked() {
+        } else if theme::danger_button(ui, p, "Giải tán nhóm (Trưởng nhóm)").clicked() {
             state.confirm_danger = Some("disperse".to_string());
         }
     }
@@ -674,17 +681,18 @@ fn render_info_tab(
 
 fn render_media_tab(
     ui: &mut egui::Ui,
+    p: &ThemePalette,
     state: &mut DrawerState,
     actions: &mut Vec<DrawerAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
         for (key, lbl) in [("images", "Ảnh"), ("files", "Tệp"), ("links", "Link")] {
-            if theme::pill_tab(ui, state.media_kind == key, lbl).clicked() {
+            if theme::pill_tab(ui, p, state.media_kind == key, lbl).clicked() {
                 state.media_kind = key.to_string();
                 actions.push(DrawerAction::LoadSharedMedia(key.to_string()));
             }
         }
-        if theme::ghost_button(ui, "Tải lại").clicked() {
+        if theme::ghost_button(ui, p, "Tải lại").clicked() {
             actions.push(DrawerAction::LoadSharedMedia(state.media_kind.clone()));
         }
     });
@@ -692,7 +700,7 @@ fn render_media_tab(
 
     if state.shared_media.is_empty() {
         ui.colored_label(
-            theme::C_MUTED,
+            p.muted,
             "Chưa có dữ liệu lưu cục bộ trong mục này.",
         );
         return;
@@ -700,7 +708,7 @@ fn render_media_tab(
 
     for item in &state.shared_media {
         let ts_label = format_drawer_ts(item.ts);
-        theme::card_frame().show(ui, |ui| {
+        theme::card_frame(p).show(ui, |ui| {
             if state.media_kind == "images" {
                 let target_url = if !item.url.is_empty() {
                     &item.url
@@ -717,13 +725,13 @@ fn render_media_tab(
                         );
                         if !ts_label.is_empty() {
                             ui.colored_label(
-                                theme::C_MUTED,
+                                p.muted,
                                 egui::RichText::new(&ts_label).small(),
                             );
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !target_url.is_empty() && theme::pill_tab(ui, true, "Xem ảnh").clicked()
+                        if !target_url.is_empty() && theme::pill_tab(ui, p, true, "Xem ảnh").clicked()
                         {
                             actions.push(DrawerAction::OpenLightbox(target_url.to_string()));
                         }
@@ -753,7 +761,7 @@ fn render_media_tab(
                         fr.center(),
                         13.0,
                         Icon::File,
-                        theme::C_PRIMARY,
+                        p.primary,
                     );
                     if item.url.starts_with("https://") {
                         ui.hyperlink_to(fname, &item.url);
@@ -767,7 +775,7 @@ fn render_media_tab(
                     format!("{} • {}", item.sender_name, ts_label)
                 };
                 ui.add(
-                    egui::Label::new(egui::RichText::new(meta).small().color(theme::C_MUTED))
+                    egui::Label::new(egui::RichText::new(meta).small().color(p.muted))
                         .truncate(),
                 );
             } else {
@@ -793,7 +801,7 @@ fn render_media_tab(
                     } else {
                         format!("{} • {}", item.sender_name, ts_label)
                     };
-                    ui.colored_label(theme::C_MUTED, egui::RichText::new(meta).small());
+                    ui.colored_label(p.muted, egui::RichText::new(meta).small());
                 }
             }
         });
@@ -803,6 +811,7 @@ fn render_media_tab(
 
 fn render_board_tab(
     ui: &mut egui::Ui,
+    p: &ThemePalette,
     state: &mut DrawerState,
     conv: &Conversation,
     actions: &mut Vec<DrawerAction>,
@@ -810,7 +819,7 @@ fn render_board_tab(
     if conv.thread_type == 1 {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Bảng tin & Bình chọn").strong());
-            if theme::ghost_button(ui, "Tải lại").clicked() {
+            if theme::ghost_button(ui, p, "Tải lại").clicked() {
                 actions.push(DrawerAction::LoadGroupBoard);
             }
         });
@@ -826,7 +835,7 @@ fn render_board_tab(
             let submit_enter =
                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let clicked = ui
-                .add_enabled_ui(can_note, |ui| theme::primary_button(ui, "Ghim"))
+                .add_enabled_ui(can_note, |ui| theme::primary_button(ui, p, "Ghim"))
                 .inner
                 .clicked();
             if (clicked || submit_enter) && can_note {
@@ -838,17 +847,17 @@ fn render_board_tab(
 
         if state.board_items.is_empty() {
             ui.colored_label(
-                theme::C_MUTED,
+                p.muted,
                 egui::RichText::new("Chưa có ghi chú hay bình chọn nào trong nhóm.").small(),
             );
         }
 
         for item in &state.board_items {
-            theme::card_frame().show(ui, |ui| {
+            theme::card_frame(p).show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(&item.title)
                         .strong()
-                        .color(theme::C_TEXT),
+                        .color(p.text),
                 );
                 if !item.options.is_empty() {
                     ui.add_space(4.0);
@@ -862,17 +871,13 @@ fn render_board_tab(
                                     mark, opt.content, opt.votes
                                 ))
                                 .small()
-                                .color(if opt.voted {
-                                    theme::C_PRIMARY
-                                } else {
-                                    theme::C_SUBTEXT
-                                }),
+                                .color(if opt.voted { p.primary } else { p.subtext }),
                             );
                             if !item.closed && poll_id > 0 {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if theme::pill_tab(ui, opt.voted, "Chọn").clicked() {
+                                        if theme::pill_tab(ui, p, opt.voted, "Chọn").clicked() {
                                             actions.push(DrawerAction::VotePoll(
                                                 poll_id,
                                                 opt.option_id,
@@ -885,12 +890,12 @@ fn render_board_tab(
                     }
                     if !item.closed && poll_id > 0 {
                         ui.add_space(4.0);
-                        if theme::secondary_button(ui, "Khóa bình chọn").clicked() {
+                        if theme::secondary_button(ui, p, "Khóa bình chọn").clicked() {
                             actions.push(DrawerAction::LockPoll(poll_id));
                         }
                     } else if item.closed {
                         ui.colored_label(
-                            theme::C_MUTED,
+                            p.muted,
                             egui::RichText::new("Đã khóa").small(),
                         );
                     }
@@ -905,7 +910,7 @@ fn render_board_tab(
     // Reminders section (works for both 1:1 and Group)
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Nhắc hẹn").strong());
-        if theme::ghost_button(ui, "Tải lại").clicked() {
+        if theme::ghost_button(ui, p, "Tải lại").clicked() {
             actions.push(DrawerAction::LoadReminders);
         }
     });
@@ -920,7 +925,7 @@ fn render_board_tab(
         );
         let submit_enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let clicked = ui
-            .add_enabled_ui(can_rem, |ui| theme::primary_button(ui, "Tạo"))
+            .add_enabled_ui(can_rem, |ui| theme::primary_button(ui, p, "Tạo"))
             .inner
             .clicked();
         if (clicked || submit_enter) && can_rem {
@@ -931,28 +936,28 @@ fn render_board_tab(
     ui.add_space(6.0);
     if state.reminders.is_empty() {
         ui.colored_label(
-            theme::C_MUTED,
+            p.muted,
             egui::RichText::new("Chưa có nhắc hẹn nào.").small(),
         );
     }
     for r in &state.reminders {
         let rem_time = format_drawer_ts(r.start_time);
-        theme::card_frame().show(ui, |ui| {
+        theme::card_frame(p).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.add(
-                        egui::Label::new(egui::RichText::new(&r.title).small().color(theme::C_TEXT))
+                        egui::Label::new(egui::RichText::new(&r.title).small().color(p.text))
                             .wrap(),
                     );
                     if !rem_time.is_empty() {
                         ui.colored_label(
-                            theme::C_MUTED,
+                            p.muted,
                             egui::RichText::new(format!("Lúc {}", rem_time)).small(),
                         );
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !r.id.is_empty() && theme::ghost_button(ui, "Xóa").clicked() {
+                    if !r.id.is_empty() && theme::ghost_button(ui, p, "Xóa").clicked() {
                         actions.push(DrawerAction::RemoveReminder(r.id.clone()));
                     }
                 });

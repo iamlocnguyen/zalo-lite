@@ -850,6 +850,22 @@ impl ChatStore {
         target_ts: i64,
         limit: i64,
     ) -> Result<(Vec<ChatMessage>, bool), String> {
+        let (msgs, has_more_older, _) =
+            self.get_messages_around_window(account_id, thread_type, thread_id, target_ts, limit)?;
+        Ok((msgs, has_more_older))
+    }
+
+    /// Fetches a chronological window of messages centered around `target_ts` and reports
+    /// both `has_more_older` and `has_more_newer` so jumping to a recent notification message
+    /// avoids showing a redundant "jump to latest" banner when already at the bottom.
+    pub fn get_messages_around_window(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+        target_ts: i64,
+        limit: i64,
+    ) -> Result<(Vec<ChatMessage>, bool, bool), String> {
         let lim = limit.clamp(10, MAX_PAGE_LIMIT);
         let half = (lim / 2).max(5);
 
@@ -897,13 +913,17 @@ impl ChatStore {
                 .map_err(|e| format!("Prepare get_messages_around(newer) failed: {e}"))?;
             let rows = stmt
                 .query_map(
-                    params![account_id, thread_type, thread_id, target_ts, half],
+                    params![account_id, thread_type, thread_id, target_ts, half + 1],
                     map_message_row,
                 )
                 .map_err(|e| format!("Query get_messages_around(newer) failed: {e}"))?;
             for r in rows {
                 newer.push(r.map_err(|e| format!("Read message row failed: {e}"))?);
             }
+        }
+        let has_more_newer = newer.len() as i64 > half;
+        if has_more_newer {
+            newer.truncate(half as usize);
         }
 
         older.extend(newer);
@@ -916,7 +936,7 @@ impl ChatStore {
                 }
             }
         }
-        Ok((older, has_more_older))
+        Ok((older, has_more_older, has_more_newer))
     }
 
     /// Batched reaction lookup for a slice of `msg_id`s (avoids N+1 queries).

@@ -136,16 +136,17 @@ impl ApiClient {
             .get_messages(thread_type, thread_id, before_ts, limit as i64)
     }
 
-    /// Loads a historical slice centered around `target_ts` for message-search jumping.
-    pub fn get_messages_around(
+    /// Loads a window centered around `target_ts` for search or notification jump-to-message,
+    /// returning `(messages, has_more_older, has_more_newer)`.
+    pub fn get_messages_around_window(
         &self,
         thread_type: i32,
         thread_id: &str,
         target_ts: i64,
         limit: i32,
-    ) -> Result<(Vec<ChatMessage>, bool), String> {
+    ) -> Result<(Vec<ChatMessage>, bool, bool), String> {
         self.engine
-            .get_messages_around(thread_type, thread_id, target_ts, limit as i64)
+            .get_messages_around_window(thread_type, thread_id, target_ts, limit as i64)
     }
 
     pub fn send_text(
@@ -468,6 +469,25 @@ impl ApiClient {
 
     pub fn sync_cloud_messages(&self) -> Result<(String, usize), String> {
         self.engine.sync_cloud_messages()
+    }
+
+    /// Exports the persisted `SavedSession` for the active account so the desktop WebView2
+    /// call subprocess can pre-authenticate via stdin without prompting for QR scan.
+    #[cfg(windows)]
+    pub fn export_saved_session(&self) -> Result<crate::zalo::dpapi::SavedSession, String> {
+        self.engine.export_saved_session()
+    }
+
+    /// Pauses the Rust WebSocket connection while the WebView2 call window is open.
+    #[cfg(windows)]
+    pub fn pause_ws_for_call(&self) -> Result<(), String> {
+        self.engine.pause_ws_for_call()
+    }
+
+    /// Resumes the Rust WebSocket connection when the WebView2 call window closes.
+    #[cfg(windows)]
+    pub fn resume_ws_after_call(&self) {
+        self.engine.resume_ws_after_call();
     }
 }
 

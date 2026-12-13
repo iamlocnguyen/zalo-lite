@@ -4,7 +4,7 @@
 use egui;
 
 use crate::ui::icons::{self, Icon};
-use crate::ui::theme;
+use crate::ui::theme::{self, ThemePalette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveNav {
@@ -20,9 +20,10 @@ pub enum NavRailAction {
     OpenSettings,
 }
 
-/// Renders the fixed 64px Zalo Blue left Navigation Rail.
+/// Renders the fixed 64px Zalo Blue left Navigation Rail matching official Zalo PC geometry.
 pub fn render_nav_rail(
     ctx: &egui::Context,
+    p: &ThemePalette,
     active: ActiveNav,
     total_unread: i32,
     pending_contacts: usize,
@@ -37,7 +38,7 @@ pub fn render_nav_rail(
         .resizable(false)
         .frame(
             egui::Frame::NONE
-                .fill(theme::C_NAV_BLUE)
+                .fill(p.nav_blue)
                 .inner_margin(egui::Margin::symmetric(0, 14)),
         )
         .show(ctx, |ui| {
@@ -50,34 +51,32 @@ pub fn render_nav_rail(
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_else(|| "Z".to_string());
                 let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::click());
-                if resp.hovered() {
-                    ui.painter().circle_stroke(
-                        rect.center(),
-                        21.5,
-                        egui::Stroke::new(2.0_f32, egui::Color32::from_white_alpha(180)),
-                    );
-                }
+                    ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+                // Subtle Zalo PC white border ring around profile avatar
+                ui.painter().circle_stroke(
+                    rect.center(),
+                    20.5,
+                    egui::Stroke::new(
+                        if resp.hovered() { 2.2_f32 } else { 1.4_f32 },
+                        egui::Color32::from_white_alpha(if resp.hovered() { 220 } else { 150 }),
+                    ),
+                );
                 ui.painter()
-                    .circle_filled(rect.center(), 19.5, egui::Color32::WHITE);
+                    .circle_filled(rect.center(), 19.0, egui::Color32::WHITE);
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     initial,
                     egui::FontId::proportional(16.0),
-                    theme::C_NAV_BLUE,
+                    p.nav_blue,
                 );
                 // Online status dot at bottom-right of avatar
                 let dot_pos = egui::pos2(rect.right() - 6.0, rect.bottom() - 6.0);
-                ui.painter().circle_filled(dot_pos, 5.5, theme::C_NAV_BLUE);
+                ui.painter().circle_filled(dot_pos, 5.5, p.nav_blue);
                 ui.painter().circle_filled(
                     dot_pos,
                     4.0,
-                    if is_online {
-                        theme::C_ONLINE
-                    } else {
-                        theme::C_WARN
-                    },
+                    if is_online { p.online } else { p.warn },
                 );
                 let status_label = if is_online {
                     "Trực tuyến"
@@ -91,7 +90,7 @@ pub fn render_nav_rail(
                     action = Some(NavRailAction::OpenProfile);
                 }
 
-                ui.add_space(18.0);
+                ui.add_space(16.0);
 
                 // Messages nav icon + unread badge
                 let msg_badge = if total_unread > 99 {
@@ -103,9 +102,10 @@ pub fn render_nav_rail(
                 };
                 if rail_icon_button(
                     ui,
+                    p,
                     Icon::Chat,
                     "Tin nhắn",
-                    active == ActiveNav::Messages,
+                    active == ActiveNav::Messages && !settings_open,
                     msg_badge.as_deref(),
                 )
                 .clicked()
@@ -120,9 +120,10 @@ pub fn render_nav_rail(
                 } else {
                     None
                 };
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 if rail_icon_button(
                     ui,
+                    p,
                     Icon::Contacts,
                     "Danh bạ & Lời mời",
                     active == ActiveNav::Contacts && !settings_open,
@@ -133,9 +134,10 @@ pub fn render_nav_rail(
                     action = Some(NavRailAction::SwitchNav(ActiveNav::Contacts));
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 if rail_icon_button(
                     ui,
+                    p,
                     Icon::Cloud,
                     "Cloud của tôi (lưu trữ cá nhân)",
                     false,
@@ -151,8 +153,9 @@ pub fn render_nav_rail(
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                 if rail_icon_button(
                     ui,
+                    p,
                     Icon::Settings,
-                    "Cài đặt, Quyền riêng tư & Đăng xuất",
+                    "Cài đặt, Giao diện & Đăng xuất",
                     settings_open,
                     None,
                 )
@@ -160,9 +163,10 @@ pub fn render_nav_rail(
                 {
                     action = Some(NavRailAction::OpenSettings);
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 if rail_icon_button(
                     ui,
+                    p,
                     Icon::QuickMsg,
                     "Tin nhắn nhanh (gõ / trong ô chat)",
                     false,
@@ -178,49 +182,41 @@ pub fn render_nav_rail(
     action
 }
 
-/// Renders a single 48x44 rail item with left active indicator bar, Painter icon, and unread pill.
+/// Renders a single full-width Zalo PC rail tile (64x50) with active dark-blue fill and unread badge.
 fn rail_icon_button(
     ui: &mut egui::Ui,
+    p: &ThemePalette,
     icon: Icon,
     tooltip: &str,
     selected: bool,
     badge: Option<&str>,
 ) -> egui::Response {
-    let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 44.0), egui::Sense::click());
-    let btn_rect = egui::Rect::from_center_size(row_rect.center(), egui::vec2(46.0, 40.0));
+    let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 50.0), egui::Sense::click());
     let bg = if selected {
-        theme::C_NAV_BLUE_ACTIVE
+        p.nav_blue_active
     } else if resp.hovered() {
-        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 32)
     } else {
         egui::Color32::TRANSPARENT
     };
     if bg != egui::Color32::TRANSPARENT {
-        ui.painter().rect_filled(btn_rect, 10.0, bg);
-    }
-    if selected {
-        let indicator = egui::Rect::from_min_size(
-            egui::pos2(row_rect.left(), row_rect.center().y - 11.0),
-            egui::vec2(3.5, 22.0),
-        );
-        ui.painter()
-            .rect_filled(indicator, 2.0, egui::Color32::WHITE);
+        ui.painter().rect_filled(row_rect, 0.0, bg);
     }
 
     let icon_color = if selected || resp.hovered() {
         egui::Color32::WHITE
     } else {
-        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 220)
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 225)
     };
-    icons::paint_icon(ui.painter(), btn_rect.center(), 20.0, icon, icon_color);
+    icons::paint_icon(ui.painter(), row_rect.center(), 21.5, icon, icon_color);
 
     if let Some(b) = badge {
         let b_w = if b.len() >= 3 { 24.0 } else { 18.0 };
         let b_rect = egui::Rect::from_center_size(
-            egui::pos2(btn_rect.right() - 8.0, btn_rect.top() + 8.0),
+            egui::pos2(row_rect.right() - 14.0, row_rect.top() + 13.0),
             egui::vec2(b_w, 15.0),
         );
-        ui.painter().rect_filled(b_rect, 7.5, theme::C_BADGE);
+        ui.painter().rect_filled(b_rect, 7.5, theme::ZALO_LIGHT.badge);
         ui.painter().text(
             b_rect.center(),
             egui::Align2::CENTER_CENTER,

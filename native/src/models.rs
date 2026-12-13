@@ -404,6 +404,8 @@ pub enum UiEvent {
         prepend: bool,
         has_more: bool,
         jump_msg_id: Option<String>,
+        is_history_window: bool,
+        nav_gen: Option<u64>,
     },
     IncomingMessage {
         message: ChatMessage,

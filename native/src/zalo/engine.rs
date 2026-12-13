@@ -49,6 +49,7 @@ pub struct ZaloEngine {
     state: Arc<RwLock<BackendState>>,
     qr_cancel: Arc<AtomicBool>,
     ws_stop: Arc<Mutex<Arc<AtomicBool>>>,
+    ws_thread: Mutex<Option<thread::JoinHandle<()>>>,
     ws_startup_backfill: Arc<AtomicBool>,
     ws_force_resync: Arc<AtomicBool>,
     runtime_started_uid: Mutex<Option<String>>,
@@ -83,6 +84,7 @@ impl ZaloEngine {
             })),
             qr_cancel: Arc::new(AtomicBool::new(false)),
             ws_stop: Arc::new(Mutex::new(Arc::new(AtomicBool::new(true)))),
+            ws_thread: Mutex::new(None),
             ws_startup_backfill: Arc::new(AtomicBool::new(false)),
             ws_force_resync: Arc::new(AtomicBool::new(false)),
             runtime_started_uid: Mutex::new(None),
@@ -144,8 +146,18 @@ impl ZaloEngine {
         }
     }
 
-    fn start_ws(&self, session: ZaloSession) {
+    /// Signals the WebSocket listener to close and waits for its thread to finish closing the
+    /// underlying socket so an on-demand WebView2 call session never overlaps with Rust WSS.
+    fn stop_ws_and_wait(&self) {
         self.stop_ws();
+        let handle = self.ws_thread.lock().ok().and_then(|mut g| g.take());
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    fn start_ws(&self, session: ZaloSession) {
+        self.stop_ws_and_wait();
         self.sync_cancel.store(false, Ordering::Release);
         self.ws_force_resync.store(false, Ordering::Release);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -154,7 +166,7 @@ impl ZaloEngine {
         }
         let bridge_opt = self.ui_bridge.lock().ok().and_then(|g| g.clone());
         if let Some((tx, ctx, shared_notify)) = bridge_opt {
-            spawn_zalo_ws_listener(
+            let handle = spawn_zalo_ws_listener(
                 session,
                 Arc::clone(&self.account),
                 Arc::clone(&self.sync_in_flight),
@@ -168,6 +180,43 @@ impl ZaloEngine {
                 Arc::clone(&self.ws_startup_backfill),
                 Arc::clone(&self.ws_force_resync),
             );
+            if let Ok(mut g) = self.ws_thread.lock() {
+                *g = Some(handle);
+            }
+        }
+    }
+
+    /// Returns the decrypted `SavedSession` for an active signed-in session without logging secrets.
+    #[cfg(windows)]
+    pub fn export_saved_session(&self) -> Result<crate::zalo::dpapi::SavedSession, String> {
+        let _ = self.require_session()?;
+        load_encrypted_session(&self.session_path)?
+            .ok_or_else(|| "Không tìm thấy tệp phiên đăng nhập đã lưu.".to_string())
+    }
+
+    /// Closes the Rust WebSocket connection cleanly before launching the WebView2 call window
+    /// so Zalo does not treat parallel WebSocket connections as a conflicting browser session.
+    #[cfg(windows)]
+    pub fn pause_ws_for_call(&self) -> Result<(), String> {
+        let _ = self.require_session()?;
+        self.stop_ws_and_wait();
+        self.emit_state(
+            "reconnecting",
+            "Đang mở cửa sổ gọi riêng (tạm nhường kết nối Zalo)...",
+            None,
+        );
+        Ok(())
+    }
+
+    /// Re-establishes the Rust WebSocket listener and backfills missed messages after the call
+    /// window exits (no-op if the user logged out while the call window was open).
+    #[cfg(windows)]
+    pub fn resume_ws_after_call(&self) {
+        let sess_opt = self.session.read().ok().and_then(|g| g.clone());
+        if let Some(sess) = sess_opt {
+            self.ws_startup_backfill.store(true, Ordering::Release);
+            self.start_ws(sess);
+            self.emit_state("online", "Đã kết nối lại Zalo (100% Rust)", None);
         }
     }
 
@@ -598,17 +647,18 @@ impl ZaloEngine {
         db.get_messages(&uid, thread_type, thread_id, before_ts, Some(limit))
     }
 
-    /// Loads a historical window of messages centered around `target_ts` for search jump-to-message.
-    pub fn get_messages_around(
+    /// Loads a historical window of messages centered around `target_ts` for search/notification jump-to-message,
+    /// returning `(messages, has_more_older, has_more_newer)`.
+    pub fn get_messages_around_window(
         &self,
         thread_type: i32,
         thread_id: &str,
         target_ts: i64,
         limit: i64,
-    ) -> Result<(Vec<ChatMessage>, bool), String> {
+    ) -> Result<(Vec<ChatMessage>, bool, bool), String> {
         let uid = self.current_uid()?;
         let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        db.get_messages_around(&uid, thread_type, thread_id, target_ts, limit)
+        db.get_messages_around_window(&uid, thread_type, thread_id, target_ts, limit)
     }
 
     pub fn send_text(

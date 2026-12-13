@@ -340,7 +340,7 @@ pub fn spawn_zalo_ws_listener(
     stop_flag: Arc<AtomicBool>,
     startup_backfill: Arc<AtomicBool>,
     force_resync: Arc<AtomicBool>,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut url_idx: usize = 0;
         let mut backoff_secs: u64 = 2;
@@ -678,7 +678,7 @@ pub fn spawn_zalo_ws_listener(
             }
             backoff_secs = (backoff_secs * 2).min(30);
         }
-    });
+    })
 }
 
 fn set_read_timeout(stream: &mut tungstenite::stream::MaybeTlsStream<TcpStream>, dur: Option<Duration>) {
@@ -1324,6 +1324,8 @@ fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
     }
 }
 
+/// Emits a desktop notification for an incoming live message when the target thread is not
+/// actively focused and not muted, attaching [`NotifTarget`] so clicking jumps to that message.
 fn maybe_toast_notification(msg: &ChatMessage, shared_notify: &Arc<Mutex<SharedNotifyState>>) {
     if msg.is_self {
         return;
@@ -1337,17 +1339,34 @@ fn maybe_toast_notification(msg: &ChatMessage, shared_notify: &Arc<Mutex<SharedN
         if is_active {
             return None;
         }
-        let title = if !msg.sender_name.is_empty() {
+        let conv_name = st
+            .conv_names
+            .get(&key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if !msg.sender_name.trim().is_empty() {
+                    msg.sender_name.clone()
+                } else if msg.thread_type == 1 {
+                    "Nhóm Zalo".to_string()
+                } else {
+                    "Zalo Lite".to_string()
+                }
+            });
+        let title = if msg.thread_type == 1
+            && !msg.sender_name.trim().is_empty()
+            && msg.sender_name.trim() != conv_name
+        {
+            format!("{} · {}", msg.sender_name.trim(), conv_name)
+        } else if !msg.sender_name.trim().is_empty() {
             msg.sender_name.clone()
         } else {
-            st.conv_names
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| "Zalo Lite".to_string())
+            conv_name.clone()
         };
-        Some((title, !st.mute_sound))
+        Some((title, conv_name, !st.mute_sound))
     });
-    if let Some((title, play_sound)) = notify_info {
+    if let Some((title, conv_name, play_sound)) = notify_info {
         let preview = if !msg.text.trim().is_empty() {
             msg.text.clone()
         } else {
@@ -1356,7 +1375,13 @@ fn maybe_toast_notification(msg: &ChatMessage, shared_notify: &Arc<Mutex<SharedN
         crate::win_tray::notify_global(
             &title,
             &preview,
-            Some((msg.thread_type, msg.thread_id.clone(), title.clone())),
+            Some(crate::win_tray::NotifTarget {
+                thread_type: msg.thread_type,
+                thread_id: msg.thread_id.clone(),
+                conv_name,
+                msg_id: msg.msg_id.clone(),
+                ts: msg.ts,
+            }),
             play_sound,
         );
     }

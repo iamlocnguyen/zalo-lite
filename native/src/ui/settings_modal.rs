@@ -1,7 +1,7 @@
 //! Tabbed Settings, Own Profile, My QR Code, Privacy Controls, and Quick Messages (`/`) modal.
 //! Releases the My QR `TextureHandle` immediately on close to keep RAM strictly under 200 MB.
 use crate::models::{OwnProfile, PrivacySettings, QuickMessageItem};
-use crate::ui::theme;
+use crate::ui::theme::{self, ThemeMode, ThemePalette};
 use crate::updater::UpdateUiStatus;
 use crate::version;
 use egui;
@@ -57,6 +57,7 @@ pub enum SettingsAction {
     RefreshLabels,
     CreateDesktopShortcut,
     ToggleNotifSound(bool),
+    ChangeTheme(ThemeMode),
     CheckForUpdates,
     ApplyReadyUpdate,
     ToggleAutoUpdate(bool),
@@ -68,6 +69,8 @@ pub enum SettingsAction {
 /// Renders the tabbed Profile / Privacy / Quick Messages / System modal.
 pub fn render_settings_modal(
     ctx: &egui::Context,
+    p: &ThemePalette,
+    theme_mode: ThemeMode,
     state: &mut SettingsModalState,
     quick_messages: &[QuickMessageItem],
     mute_notif_sound: bool,
@@ -116,7 +119,7 @@ pub fn render_settings_modal(
                     (SettingsTab::QuickMessages, "Tin nhắn nhanh (/)"),
                     (SettingsTab::System, "Hệ thống"),
                 ] {
-                    if theme::pill_tab(ui, state.tab == tab, lbl).clicked() {
+                    if theme::pill_tab(ui, p, state.tab == tab, lbl).clicked() {
                         state.tab = tab;
                         match tab {
                             SettingsTab::Profile => actions.push(SettingsAction::LoadProfileAndQr),
@@ -135,26 +138,26 @@ pub fn render_settings_modal(
 
             match state.tab {
                 SettingsTab::Profile => {
-                    if let Some(p) = &state.profile {
-                        theme::card_frame().show(ui, |ui| {
+                    if let Some(prof) = &state.profile {
+                        theme::card_frame(p).show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                theme::draw_avatar(ui, &p.name, 46.0, false, Some(true));
+                                theme::draw_avatar(ui, p, &prof.name, 46.0, false, Some(true));
                                 ui.add_space(6.0);
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        egui::RichText::new(&p.name)
+                                        egui::RichText::new(&prof.name)
                                             .strong()
                                             .size(16.0)
-                                            .color(theme::C_TEXT),
+                                            .color(p.text),
                                     );
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(format!(
                                                 "ID: {}  •  SĐT: {}",
-                                                p.user_id,
-                                                if p.phone.is_empty() { "Ẩn" } else { &p.phone }
+                                                prof.user_id,
+                                                if prof.phone.is_empty() { "Ẩn" } else { &prof.phone }
                                             ))
-                                            .color(theme::C_SUBTEXT),
+                                            .color(p.subtext),
                                         )
                                         .selectable(true),
                                     );
@@ -162,7 +165,7 @@ pub fn render_settings_modal(
                             });
                             ui.add_space(10.0);
                             ui.colored_label(
-                                theme::C_SUBTEXT,
+                                p.subtext,
                                 egui::RichText::new("Tiểu sử (Bio, tối đa 200 ký tự):").small(),
                             );
                             ui.add_space(2.0);
@@ -175,14 +178,14 @@ pub fn render_settings_modal(
                                 );
                                 let enter =
                                     r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if theme::primary_button(ui, "Lưu Bio").clicked() || enter {
+                                if theme::primary_button(ui, p, "Lưu Bio").clicked() || enter {
                                     actions.push(SettingsAction::UpdateBio(
                                         state.bio_input.trim().to_string(),
                                     ));
                                 }
                             });
                         });
-                    } else if theme::primary_button(ui, "Tải hồ sơ & Mã QR").clicked() {
+                    } else if theme::primary_button(ui, p, "Tải hồ sơ & Mã QR").clicked() {
                         actions.push(SettingsAction::LoadProfileAndQr);
                     }
 
@@ -192,11 +195,12 @@ pub fn render_settings_modal(
                             ui.label(
                                 egui::RichText::new("Mã QR cá nhân của tôi")
                                     .strong()
-                                    .color(theme::C_TEXT),
+                                    .color(p.text),
                             );
                             ui.add_space(6.0);
                             egui::Frame::NONE
                                 .fill(egui::Color32::WHITE)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border))
                                 .corner_radius(12.0)
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
@@ -205,15 +209,15 @@ pub fn render_settings_modal(
                         });
                     } else if let Some(ref err) = state.qr_error {
                         ui.add_space(8.0);
-                        ui.colored_label(theme::C_DANGER, err);
+                        ui.colored_label(p.danger, err);
                     } else if state.profile.is_some() {
                         ui.add_space(8.0);
-                        ui.colored_label(theme::C_MUTED, "Đang tải mã QR cá nhân...");
+                        ui.colored_label(p.muted, "Đang tải mã QR cá nhân...");
                     }
                 }
                 SettingsTab::Privacy => {
                     if let Some(ref mut priv_cfg) = state.privacy {
-                        theme::card_frame().show(ui, |ui| {
+                        theme::card_frame(p).show(ui, |ui| {
                             // Giãn thẻ hết bề rộng khả dụng của modal để không bị co lệch về bên trái.
                             ui.set_min_width(ui.available_width());
                             let mut show_online = priv_cfg.show_online_status == 1;
@@ -289,17 +293,17 @@ pub fn render_settings_modal(
                                 ));
                             }
                         });
-                    } else if theme::primary_button(ui, "Tải cài đặt quyền riêng tư").clicked() {
+                    } else if theme::primary_button(ui, p, "Tải cài đặt quyền riêng tư").clicked() {
                         actions.push(SettingsAction::LoadPrivacy);
                     }
                 }
                 SettingsTab::QuickMessages => {
                     ui.horizontal(|ui| {
                         ui.colored_label(
-                            theme::C_SUBTEXT,
+                            p.subtext,
                             egui::RichText::new("Gõ /từ_khóa trong ô chat để chèn nhanh:").small(),
                         );
-                        if theme::ghost_button(ui, "Tải lại").clicked() {
+                        if theme::ghost_button(ui, p, "Tải lại").clicked() {
                             actions.push(SettingsAction::LoadQuickMessages);
                         }
                     });
@@ -324,7 +328,7 @@ pub fn render_settings_modal(
                             .replace(' ', "");
                         let can_add = !clean_kw.is_empty() && !state.qm_title.trim().is_empty();
                         ui.add_enabled_ui(can_add, |ui| {
-                            if theme::primary_button(ui, "Thêm").clicked() || (enter && can_add) {
+                            if theme::primary_button(ui, p, "Thêm").clicked() || (enter && can_add) {
                                 actions.push(SettingsAction::AddQuickMessage(
                                     clean_kw,
                                     state.qm_title.trim().to_string(),
@@ -338,15 +342,15 @@ pub fn render_settings_modal(
                     egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                         if quick_messages.is_empty() {
                             ui.colored_label(
-                                theme::C_MUTED,
+                                p.muted,
                                 "Chưa có tin nhắn nhanh nào. Thêm từ khóa ở trên.",
                             );
                         }
                         for item in quick_messages {
-                            theme::card_frame().show(ui, |ui| {
+                            theme::card_frame(p).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.colored_label(
-                                        theme::C_PRIMARY,
+                                        p.primary,
                                         egui::RichText::new(format!("/{}", item.keyword)).strong(),
                                     );
                                     ui.add(egui::Label::new(&item.title).truncate())
@@ -354,7 +358,7 @@ pub fn render_settings_modal(
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if theme::ghost_button(ui, "Xóa").clicked() {
+                                            if theme::ghost_button(ui, p, "Xóa").clicked() {
                                                 actions.push(SettingsAction::RemoveQuickMessage(
                                                     item.id,
                                                 ));
@@ -369,9 +373,25 @@ pub fn render_settings_modal(
                 }
                 SettingsTab::System => {
                     ui.label(
+                        egui::RichText::new("Giao diện ứng dụng")
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                            if theme::pill_tab(ui, p, theme_mode == mode, mode.label()).clicked()
+                                && theme_mode != mode
+                            {
+                                actions.push(SettingsAction::ChangeTheme(mode));
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.label(
                         egui::RichText::new("Thông báo & Âm thanh")
                             .strong()
-                            .color(theme::C_TEXT),
+                            .color(p.text),
                     );
                     ui.add_space(4.0);
                     let mut muted = mute_notif_sound;
@@ -385,20 +405,20 @@ pub fn render_settings_modal(
                     ui.label(
                         egui::RichText::new("Đồng bộ & Dữ liệu")
                             .strong()
-                            .color(theme::C_TEXT),
+                            .color(p.text),
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if theme::primary_button(ui, "Đồng bộ 14 ngày từ điện thoại").clicked() {
+                        if theme::primary_button(ui, p, "Đồng bộ 14 ngày từ điện thoại").clicked() {
                             actions.push(SettingsAction::SyncRecent14Days);
                         }
-                        if theme::secondary_button(ui, "Đồng bộ danh bạ & nhóm").clicked() {
+                        if theme::secondary_button(ui, p, "Đồng bộ danh bạ & nhóm").clicked() {
                             actions.push(SettingsAction::SyncContacts);
                         }
-                        if theme::secondary_button(ui, "Tải nhãn Phân loại").clicked() {
+                        if theme::secondary_button(ui, p, "Tải nhãn Phân loại").clicked() {
                             actions.push(SettingsAction::RefreshLabels);
                         }
-                        if theme::secondary_button(ui, "Tạo shortcut ra Desktop").clicked() {
+                        if theme::secondary_button(ui, p, "Tạo shortcut ra Desktop").clicked() {
                             actions.push(SettingsAction::CreateDesktopShortcut);
                         }
                     });
@@ -406,13 +426,13 @@ pub fn render_settings_modal(
                     ui.label(
                         egui::RichText::new("Cập nhật ứng dụng")
                             .strong()
-                            .color(theme::C_TEXT),
+                            .color(p.text),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(format!("Phiên bản hiện tại: v{}", version::APP_VERSION))
                             .small()
-                            .color(theme::C_SUBTEXT),
+                            .color(p.subtext),
                     );
                     let mut auto_upd = auto_update_enabled;
                     if ui
@@ -424,7 +444,7 @@ pub fn render_settings_modal(
                     ui.add_space(4.0);
                     match update_status {
                         UpdateUiStatus::Idle => {
-                            if theme::secondary_button(ui, "Kiểm tra cập nhật").clicked() {
+                            if theme::secondary_button(ui, p, "Kiểm tra cập nhật").clicked() {
                                 actions.push(SettingsAction::CheckForUpdates);
                             }
                         }
@@ -432,14 +452,14 @@ pub fn render_settings_modal(
                             ui.label(
                                 egui::RichText::new("Đang kiểm tra bản cập nhật...")
                                     .small()
-                                    .color(theme::C_SUBTEXT),
+                                    .color(p.subtext),
                             );
                         }
                         UpdateUiStatus::Downloading { version: ver } => {
                             ui.label(
                                 egui::RichText::new(format!("Đang tải Zalo Lite v{ver}..."))
                                     .small()
-                                    .color(theme::C_PRIMARY),
+                                    .color(p.primary),
                             );
                         }
                         UpdateUiStatus::Ready(ready) => {
@@ -450,26 +470,26 @@ pub fn render_settings_modal(
                                     ready.size as f64 / (1024.0 * 1024.0)
                                 ))
                                 .small()
-                                .color(theme::C_ONLINE),
+                                .color(p.online),
                             );
                             if !ready.notes.trim().is_empty() {
                                 ui.label(
                                     egui::RichText::new(ready.notes.trim())
                                         .small()
-                                        .color(theme::C_SUBTEXT),
+                                        .color(p.subtext),
                                 );
                             }
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                if theme::primary_button(ui, "Cập nhật & khởi động lại").clicked() {
+                                if theme::primary_button(ui, p, "Cập nhật & khởi động lại").clicked() {
                                     actions.push(SettingsAction::ApplyReadyUpdate);
                                 }
-                                if theme::secondary_button(ui, "Trang phát hành").clicked() {
+                                if theme::secondary_button(ui, p, "Trang phát hành").clicked() {
                                     actions.push(SettingsAction::OpenReleasesPage(
                                         ready.release_url.clone(),
                                     ));
                                 }
-                                if theme::secondary_button(ui, "Kiểm tra lại").clicked() {
+                                if theme::secondary_button(ui, p, "Kiểm tra lại").clicked() {
                                     actions.push(SettingsAction::CheckForUpdates);
                                 }
                             });
@@ -478,7 +498,7 @@ pub fn render_settings_modal(
                             ui.label(
                                 egui::RichText::new(format!("Đang cài đặt Zalo Lite v{ver}..."))
                                     .small()
-                                    .color(theme::C_PRIMARY),
+                                    .color(p.primary),
                             );
                         }
                         UpdateUiStatus::UpToDate { checked_version } => {
@@ -488,9 +508,9 @@ pub fn render_settings_modal(
                                         "Bạn đang dùng phiên bản mới nhất (v{checked_version})."
                                     ))
                                     .small()
-                                    .color(theme::C_ONLINE),
+                                    .color(p.online),
                                 );
-                                if theme::secondary_button(ui, "Kiểm tra lại").clicked() {
+                                if theme::secondary_button(ui, p, "Kiểm tra lại").clicked() {
                                     actions.push(SettingsAction::CheckForUpdates);
                                 }
                             });
@@ -499,14 +519,14 @@ pub fn render_settings_modal(
                             ui.label(
                                 egui::RichText::new(err)
                                     .small()
-                                    .color(theme::C_DANGER),
+                                    .color(p.danger),
                             );
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                if theme::secondary_button(ui, "Thử kiểm tra lại").clicked() {
+                                if theme::secondary_button(ui, p, "Thử kiểm tra lại").clicked() {
                                     actions.push(SettingsAction::CheckForUpdates);
                                 }
-                                if theme::secondary_button(ui, "Mở trang Releases").clicked() {
+                                if theme::secondary_button(ui, p, "Mở trang Releases").clicked() {
                                     actions.push(SettingsAction::OpenReleasesPage(
                                         crate::updater::DEFAULT_RELEASES_URL.to_string(),
                                     ));
@@ -518,10 +538,10 @@ pub fn render_settings_modal(
                     ui.separator();
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if theme::danger_button(ui, "Đăng xuất tài khoản Zalo").clicked() {
+                        if theme::danger_button(ui, p, "Đăng xuất tài khoản Zalo").clicked() {
                             actions.push(SettingsAction::Logout);
                         }
-                        if theme::secondary_button(ui, "Thoát hẳn Zalo Lite").clicked() {
+                        if theme::secondary_button(ui, p, "Thoát hẳn Zalo Lite").clicked() {
                             actions.push(SettingsAction::QuitApp);
                         }
                     });

@@ -491,11 +491,22 @@ unsafe fn restore_and_focus_hwnd(main_hwnd: *mut c_void) {
     let _ = SetForegroundWindow(main_hwnd);
 }
 
+/// Target message metadata attached to a desktop or in-app notification so clicking it
+/// opens the exact conversation and scrolls/highlights that message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifTarget {
+    pub thread_type: i32,
+    pub thread_id: String,
+    pub conv_name: String,
+    pub msg_id: String,
+    pub ts: i64,
+}
+
 /// Commands emitted from the Win32 System Tray thread to the `egui` UI loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowWindow,
-    OpenConversation(i32, String, String),
+    OpenMessage(NotifTarget),
     QuitApp,
     SystemShutdown,
 }
@@ -505,7 +516,7 @@ struct SharedTrayBus {
     egui_ctx: egui::Context,
     pending_notif: Mutex<Option<(String, String)>>,
     pending_tip: Mutex<Option<String>>,
-    last_notif_target: Mutex<Option<(i32, String, String)>>,
+    last_notif_target: Mutex<Option<NotifTarget>>,
 }
 
 static TRAY_BUS: OnceLock<Arc<SharedTrayBus>> = OnceLock::new();
@@ -520,12 +531,12 @@ pub fn is_force_quit_requested() -> bool {
 }
 
 /// Thread-safe global notification trigger callable directly from the 24/7 WebSocket thread
-/// even while the `eframe` GUI window is hidden in the System Tray.
-/// Optionally records `(thread_type, thread_id, conv_name)` so clicking the notification jumps straight to that chat.
+/// even while the `egui` GUI window is hidden in the System Tray.
+/// Optionally records [`NotifTarget`] so clicking the notification jumps straight to that message.
 pub fn notify_global(
     title: &str,
     body: &str,
-    target: Option<(i32, String, String)>,
+    target: Option<NotifTarget>,
     play_sound: bool,
 ) {
     let hwnd_raw = TRAY_HWND.load(Ordering::Relaxed);
@@ -533,12 +544,19 @@ pub fn notify_global(
         return;
     }
     if let Some(bus) = TRAY_BUS.get() {
-        if let Ok(mut guard) = bus.pending_notif.lock() {
-            *guard = Some((title.to_string(), body.to_string()));
-        }
-        if let Ok(mut tgt) = bus.last_notif_target.lock() {
-            *tgt = target;
-        }
+        // Recover from poisoned mutexes instead of dropping notifications or panicking.
+        let mut guard = bus
+            .pending_notif
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((title.to_string(), body.to_string()));
+        drop(guard);
+        let mut tgt = bus
+            .last_notif_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *tgt = target;
+        drop(tgt);
         unsafe {
             if play_sound {
                 let _ = MessageBeep(MB_ICONASTERISK);
@@ -692,12 +710,14 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 WM_LBUTTONDBLCLK => {}
                 NIN_BALLOONUSERCLICK => {
-                    let target = TRAY_BUS
-                        .get()
-                        .and_then(|b| b.last_notif_target.lock().ok())
-                        .and_then(|mut g| g.take());
-                    if let Some((tt, tid, name)) = target {
-                        dispatch_tray_cmd(TrayCommand::OpenConversation(tt, tid, name));
+                    let target = TRAY_BUS.get().and_then(|b| {
+                        b.last_notif_target
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                    });
+                    if let Some(tgt) = target {
+                        dispatch_tray_cmd(TrayCommand::OpenMessage(tgt));
                     } else {
                         dispatch_tray_cmd(TrayCommand::ShowWindow);
                     }
@@ -813,7 +833,7 @@ unsafe fn show_context_menu(hwnd: *mut c_void) {
 
 fn dispatch_tray_cmd(cmd: TrayCommand) {
     if let Some(bus) = TRAY_BUS.get() {
-        let should_show = matches!(cmd, TrayCommand::ShowWindow | TrayCommand::OpenConversation(..));
+        let should_show = matches!(cmd, TrayCommand::ShowWindow | TrayCommand::OpenMessage(..));
         let is_quit = matches!(cmd, TrayCommand::QuitApp | TrayCommand::SystemShutdown);
         let _ = bus.cmd_tx.send(cmd);
         // Immediately wake the viewport even when hidden so eframe processes the command right away

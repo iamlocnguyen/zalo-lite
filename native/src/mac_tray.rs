@@ -49,10 +49,20 @@ pub fn acquire_or_activate_existing() -> SingleInstanceResult {
     }
 }
 
+/// Target message metadata attached to a notification (shared signature with `win_tray.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifTarget {
+    pub thread_type: i32,
+    pub thread_id: String,
+    pub conv_name: String,
+    pub msg_id: String,
+    pub ts: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowWindow,
-    OpenConversation(i32, String, String),
+    OpenMessage(NotifTarget),
     QuitApp,
     SystemShutdown,
 }
@@ -72,7 +82,7 @@ pub fn is_force_quit_requested() -> bool {
 pub fn notify_global(
     title: &str,
     body: &str,
-    _target: Option<(i32, String, String)>,
+    _target: Option<NotifTarget>,
     _play_sound: bool,
 ) {
     let title = escape_applescript(title);

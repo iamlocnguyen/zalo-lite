@@ -2,7 +2,7 @@
 //! Immediately drops the full-resolution `TextureHandle` and raw bytes on close
 //! so GPU/RAM returns to baseline (<130 MB target).
 use crate::ui::icons::{self, Icon};
-use crate::ui::theme;
+use crate::ui::theme::{self, ThemePalette};
 use egui;
 
 #[derive(Default)]
@@ -49,7 +49,11 @@ fn guess_image_filename(bytes: &[u8]) -> &'static str {
 }
 
 /// Renders the full-size Image Lightbox window. Returns an optional toast message on save.
-pub fn render_lightbox(ctx: &egui::Context, state: &mut LightboxState) -> Option<String> {
+pub fn render_lightbox(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    state: &mut LightboxState,
+) -> Option<String> {
     if state.url.is_none() {
         return None;
     }
@@ -71,10 +75,11 @@ pub fn render_lightbox(ctx: &egui::Context, state: &mut LightboxState) -> Option
                 ui.add_enabled_ui(state.zoom > 0.5, |ui| {
                     if icons::icon_button(
                         ui,
+                        p,
                         Icon::ZoomOut,
                         15.0,
                         egui::vec2(28.0, 28.0),
-                        theme::C_SUBTEXT,
+                        p.subtext,
                         false,
                         "Thu nhỏ",
                     )
@@ -85,6 +90,7 @@ pub fn render_lightbox(ctx: &egui::Context, state: &mut LightboxState) -> Option
                 });
                 if theme::pill_tab(
                     ui,
+                    p,
                     (state.zoom - 1.0).abs() < 0.01,
                     &format!("{}%", (state.zoom * 100.0).round() as i32),
                 )
@@ -96,10 +102,11 @@ pub fn render_lightbox(ctx: &egui::Context, state: &mut LightboxState) -> Option
                 ui.add_enabled_ui(state.zoom < 6.0, |ui| {
                     if icons::icon_button(
                         ui,
+                        p,
                         Icon::ZoomIn,
                         15.0,
                         egui::vec2(28.0, 28.0),
-                        theme::C_SUBTEXT,
+                        p.subtext,
                         false,
                         "Phóng to",
                     )
@@ -113,7 +120,7 @@ pub fn render_lightbox(ctx: &egui::Context, state: &mut LightboxState) -> Option
                         ui.hyperlink_to("Mở trình duyệt", url);
                     }
                     if !state.raw_bytes.is_empty()
-                        && theme::primary_button(ui, "Lưu về máy").clicked()
+                        && theme::primary_button(ui, p, "Lưu về máy").clicked()
                     {
                         let bytes = state.raw_bytes.clone();
                         let fname = guess_image_filename(&bytes);
@@ -132,14 +139,18 @@ pub fn render_lightbox(ctx: &egui::Context, state: &mut LightboxState) -> Option
             ui.add_space(4.0);
             ui.separator();
 
+            // Keep dark photo-viewer canvas in both Light & Dark modes like real Zalo PC
             egui::Frame::NONE
-                .fill(theme::C_BG_CANVAS)
+                .fill(egui::Color32::from_rgb(20, 24, 31))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     if state.loading {
                         ui.centered_and_justified(|ui| {
-                            ui.colored_label(theme::C_SUBTEXT, "Đang tải ảnh gốc...");
+                            ui.colored_label(
+                                egui::Color32::from_rgb(203, 213, 225),
+                                "Đang tải ảnh gốc...",
+                            );
                         });
                     } else if let Some(tex) = &state.texture {
                         let raw = tex.size_vec2();
@@ -169,7 +180,7 @@ pub fn render_lightbox(ctx: &egui::Context, state: &mut LightboxState) -> Option
                             .error
                             .as_deref()
                             .unwrap_or("Không thể hiển thị ảnh.");
-                        ui.colored_label(theme::C_DANGER, msg);
+                        ui.colored_label(p.danger, msg);
                     }
                 });
         });

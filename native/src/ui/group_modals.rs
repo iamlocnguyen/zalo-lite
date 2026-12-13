@@ -1,6 +1,6 @@
 //! Modal for creating a new Zalo group by naming it and selecting >= 2 friends.
 use crate::models::Conversation;
-use crate::ui::theme;
+use crate::ui::theme::{self, ThemePalette};
 use egui;
 use std::collections::HashSet;
 
@@ -15,6 +15,7 @@ pub struct CreateGroupState {
 /// Renders the Create Group modal. Returns `Some((group_name, member_ids))` on submit.
 pub fn render_create_group_modal(
     ctx: &egui::Context,
+    p: &ThemePalette,
     state: &mut CreateGroupState,
     conversations: &[Conversation],
 ) -> Option<(String, Vec<String>)> {
@@ -33,10 +34,10 @@ pub fn render_create_group_modal(
         .default_width(390.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.colored_label(theme::C_SUBTEXT, egui::RichText::new("Tên nhóm:").small());
+                ui.colored_label(p.subtext, egui::RichText::new("Tên nhóm:").small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.colored_label(
-                        theme::C_MUTED,
+                        p.muted,
                         egui::RichText::new(format!("{}/100", state.name.chars().count())).small(),
                     );
                 });
@@ -73,7 +74,7 @@ pub fn render_create_group_modal(
                     any = true;
                     let mut checked = state.selected_ids.contains(&c.thread_id);
                     ui.horizontal(|ui| {
-                        theme::draw_avatar(ui, &c.name, 26.0, false, None);
+                        theme::draw_avatar(ui, p, &c.name, 26.0, false, None);
                         if ui.checkbox(&mut checked, &c.name).changed() {
                             if checked {
                                 state.selected_ids.insert(c.thread_id.clone());
@@ -85,7 +86,7 @@ pub fn render_create_group_modal(
                     ui.add_space(2.0);
                 }
                 if !any {
-                    ui.colored_label(theme::C_MUTED, "Không tìm thấy bạn bè phù hợp.");
+                    ui.colored_label(p.muted, "Không tìm thấy bạn bè phù hợp.");
                 }
             });
 
@@ -100,7 +101,7 @@ pub fn render_create_group_modal(
                     "Tạo nhóm mới"
                 };
                 ui.add_enabled_ui(can_create, |ui| {
-                    if theme::primary_button(ui, "Tạo nhóm")
+                    if theme::primary_button(ui, p, "Tạo nhóm")
                         .on_disabled_hover_text(tip)
                         .clicked()
                     {
@@ -110,7 +111,7 @@ pub fn render_create_group_modal(
                         ));
                     }
                 });
-                if theme::secondary_button(ui, "Hủy").clicked() {
+                if theme::secondary_button(ui, p, "Hủy").clicked() {
                     state.open = false;
                 }
             });

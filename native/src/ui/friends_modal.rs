@@ -1,7 +1,7 @@
 //! Modal for Friends & Requests management: view sent requests, accept/reject
 //! incoming friend request by User ID, and check online friends on-demand.
 use crate::models::{Conversation, OnlineFriend, SentFriendRequest};
-use crate::ui::theme;
+use crate::ui::theme::{self, ThemePalette};
 use egui;
 
 #[derive(Default)]
@@ -23,6 +23,7 @@ pub enum FriendAction {
 /// Renders the Friends & Requests management modal and returns emitted actions.
 pub fn render_friends_modal(
     ctx: &egui::Context,
+    p: &ThemePalette,
     state: &mut FriendsModalState,
     conversations: &[Conversation],
 ) -> Vec<FriendAction> {
@@ -54,13 +55,13 @@ pub fn render_friends_modal(
                         .hint_text("Nhập userId người gửi...")
                         .desired_width(210.0),
                 );
-                if theme::primary_button(ui, "Chấp nhận").clicked()
+                if theme::primary_button(ui, p, "Chấp nhận").clicked()
                     && !state.incoming_uid.trim().is_empty()
                 {
                     actions.push(FriendAction::Accept(state.incoming_uid.trim().to_string()));
                     state.incoming_uid.clear();
                 }
-                if theme::secondary_button(ui, "Từ chối").clicked()
+                if theme::secondary_button(ui, p, "Từ chối").clicked()
                     && !state.incoming_uid.trim().is_empty()
                 {
                     actions.push(FriendAction::Reject(state.incoming_uid.trim().to_string()));
@@ -76,7 +77,7 @@ pub fn render_friends_modal(
                     "Lời mời đã gửi ({})",
                     state.sent_requests.len()
                 )).strong());
-                if theme::ghost_button(ui, "Tải danh sách").clicked() {
+                if theme::ghost_button(ui, p, "Tải danh sách").clicked() {
                     actions.push(FriendAction::RefreshSent);
                 }
             });
@@ -86,16 +87,16 @@ pub fn render_friends_modal(
                 .show(ui, |ui| {
                     if state.sent_requests.is_empty() {
                         ui.colored_label(
-                            theme::C_MUTED,
+                            p.muted,
                             "Chưa có dữ liệu (bấm Tải danh sách).",
                         );
                     }
                     for req in &state.sent_requests {
-                        theme::card_frame().show(ui, |ui| {
+                        theme::card_frame(p).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(&req.display_name).strong());
                                 ui.colored_label(
-                                    theme::C_SUBTEXT,
+                                    p.subtext,
                                     egui::RichText::new(&req.message).small(),
                                 );
                             });
@@ -112,7 +113,7 @@ pub fn render_friends_modal(
                     "Bạn bè đang online ({})",
                     state.online_friends.len()
                 )).strong());
-                if theme::ghost_button(ui, "Kiểm tra").clicked() {
+                if theme::ghost_button(ui, p, "Kiểm tra").clicked() {
                     actions.push(FriendAction::RefreshOnline);
                 }
             });
@@ -122,7 +123,7 @@ pub fn render_friends_modal(
                 .show(ui, |ui| {
                     if state.online_friends.is_empty() {
                         ui.colored_label(
-                            theme::C_MUTED,
+                            p.muted,
                             "Không có bạn bè đang online hoặc chưa kiểm tra.",
                         );
                     }
@@ -133,7 +134,7 @@ pub fn render_friends_modal(
                             .map(|c| c.name.as_str())
                             .unwrap_or(&on.user_id);
                         ui.horizontal(|ui| {
-                            theme::draw_avatar(ui, name, 24.0, false, Some(true));
+                            theme::draw_avatar(ui, p, name, 24.0, false, Some(true));
                             ui.add(egui::Label::new(name).truncate());
                         });
                         ui.add_space(2.0);

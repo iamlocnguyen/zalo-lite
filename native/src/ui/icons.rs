@@ -241,8 +241,10 @@ pub fn paint_icon(
 }
 
 /// Interactive icon-only square/rounded button rendered with `Painter` and native `egui::Response`.
+/// Adapts hover/active backgrounds and accent ink to the active `ThemePalette`.
 pub fn icon_button(
     ui: &mut egui::Ui,
+    p: &theme::ThemePalette,
     icon: Icon,
     icon_size: f32,
     box_size: egui::Vec2,
@@ -252,17 +254,17 @@ pub fn icon_button(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(box_size, egui::Sense::click());
     let bg = if active {
-        theme::C_PRIMARY_SOFT
+        p.primary_soft
     } else if resp.hovered() {
-        theme::C_ELEVATED
+        p.row_hover
     } else {
         egui::Color32::TRANSPARENT
     };
     if bg != egui::Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 8.0, bg);
+        ui.painter().rect_filled(rect, 6.0, bg);
     }
     let fg = if active || resp.hovered() {
-        theme::C_PRIMARY
+        p.primary
     } else {
         color
     };
