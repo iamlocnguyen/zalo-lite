@@ -48,11 +48,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $dist = Join-Path $env:RUNNER_TEMP 'zalo-lite-dist'
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          Copy-Item "native/target/${{ matrix.target }}/release/zalo-lite-native.exe" (Join-Path $dist 'ZaloLite.exe')
-          Copy-Item 'README.md' (Join-Path $dist 'README.md')
-          Compress-Archive -Path (Join-Path $dist '*') -DestinationPath (Join-Path $env:RUNNER_TEMP 'ZaloLite-${{ matrix.label }}.zip') -Force
+          Copy-Item "native/target/${{ matrix.target }}/release/ZaloLite.exe" (Join-Path $env:RUNNER_TEMP 'ZaloLite-${{ matrix.label }}.exe')
 
       - name: Build and package macOS app
         if: runner.os == 'macOS'
@@ -66,7 +62,7 @@ jobs:
           app="$RUNNER_TEMP/Zalo Lite.app"
           contents="$app/Contents"
           mkdir -p "$contents/MacOS" "$contents/Resources"
-          cp "native/target/${{ matrix.target }}/release/zalo-lite-native" "$contents/MacOS/ZaloLite"
+          cp "native/target/${{ matrix.target }}/release/ZaloLite" "$contents/MacOS/ZaloLite"
           cp packaging/macos/Info.plist "$contents/Info.plist"
 
           version="${GITHUB_REF_NAME#v}"
@@ -84,7 +80,6 @@ jobs:
           done
           iconutil -c icns "$iconset" -o "$contents/Resources/AppIcon.icns"
 
-          ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/ZaloLite-${{ matrix.label }}.zip"
           hdiutil create -volname "Zalo Lite" -srcfolder "$app" -ov -format UDZO "$RUNNER_TEMP/ZaloLite-${{ matrix.label }}.dmg"
 
       - name: Upload packaged download
@@ -113,7 +108,7 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            Windows downloads are portable ZIP files for x86, x64, and ARM64.
-            macOS downloads include Intel and Apple Silicon app bundles in ZIP and DMG formats.
+            Bản tải cho Windows là file `.exe` chạy trực tiếp (x64, ARM64, x86).
+            Bản tải cho macOS là bộ cài `.dmg` cho chip Apple Silicon và Intel.
 
-            macOS builds are unsigned. On first launch, use Finder's Open action to confirm the app.
+            Lưu ý: Bản macOS chưa ký chứng chỉ Apple Developer; lần mở đầu tiên vui lòng chuột phải vào `Zalo Lite.app` và chọn Open.
