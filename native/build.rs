@@ -70,6 +70,9 @@ END
     // On MSVC targets, prefer Windows SDK rc.exe (produces arch-neutral .res for x86/x64/arm64)
     // instead of host-arch MinGW windres (which defaults to x64 COFF and breaks x86/arm64 linking).
     if target_env == "msvc" {
+        // Why: Windows defaults to a 1 MB stack reserve, which overflows (`0xC00000FD`) on 32-bit x86
+        // during `wasmi` / `--self-check`; reserve 8 MB virtual stack (committed 4 KB on demand).
+        println!("cargo:rustc-link-arg=/STACK:8388608");
         if let Some(rc_exe) = find_windows_sdk_rc() {
             if let Ok(s) = Command::new(rc_exe)
                 .args(["/nologo", "/fo"])
