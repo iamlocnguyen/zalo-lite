@@ -1,5 +1,5 @@
 //! Zero-dependency Windows FFI helper to read a clipboard image (`CF_DIB` bitmap or
-//! `CF_HDROP` image file copied from Explorer) and build a lightweight preview thumbnail.
+//! `CF_HDROP` image file copied from Explorer) for composer paste & upload.
 use image::{GenericImageView, ImageEncoder};
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
@@ -12,7 +12,6 @@ const BI_BITFIELDS: u32 = 3;
 const MAX_DIM: u32 = 8192;
 const MAX_PIXELS: usize = 25_000_000;
 const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
-const PREVIEW_MAX_EDGE: u32 = 96;
 
 /// Image captured from the Windows clipboard, ready for UI preview and upload.
 pub struct ClipboardImage {
@@ -21,9 +20,6 @@ pub struct ClipboardImage {
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
-    pub preview_rgba: Vec<u8>,
-    pub preview_width: u32,
-    pub preview_height: u32,
 }
 
 #[link(name = "user32")]
@@ -153,8 +149,6 @@ fn load_hdrop_image(path: &PathBuf) -> Result<Option<ClipboardImage>, String> {
     if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
         return Err("Kích thước ảnh clipboard không hợp lệ.".to_string());
     }
-    let thumb = dyn_img.thumbnail(PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE).to_rgba8();
-    let (preview_width, preview_height) = thumb.dimensions();
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -174,14 +168,10 @@ fn load_hdrop_image(path: &PathBuf) -> Result<Option<ClipboardImage>, String> {
         bytes,
         width,
         height,
-        preview_rgba: thumb.into_raw(),
-        preview_width,
-        preview_height,
     }))
 }
 
-/// Decodes a Windows `BITMAPINFOHEADER` (`CF_DIB`) buffer (24-bit or 32-bit) into PNG bytes
-/// plus a compact RGBA thumbnail for the composer preview bar.
+/// Decodes a Windows `BITMAPINFOHEADER` (`CF_DIB`) buffer (24-bit or 32-bit) into PNG bytes.
 fn decode_dib_to_clipboard_image(dib: &[u8]) -> Result<ClipboardImage, String> {
     if dib.len() < 40 {
         return Err("Dữ liệu ảnh clipboard không hợp lệ.".to_string());
@@ -239,17 +229,6 @@ fn decode_dib_to_clipboard_image(dib: &[u8]) -> Result<ClipboardImage, String> {
         .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| format!("Nén ảnh PNG thất bại: {e}"))?;
 
-    let (preview_rgba, preview_width, preview_height) =
-        if let Some(buf) = image::RgbaImage::from_raw(width, height, rgba) {
-            let thumb = image::DynamicImage::ImageRgba8(buf)
-                .thumbnail(PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE)
-                .to_rgba8();
-            let (tw, th) = thumb.dimensions();
-            (thumb.into_raw(), tw, th)
-        } else {
-            (Vec::new(), 0, 0)
-        };
-
     let file_name = format!("clipboard_{}.png", chrono::Local::now().timestamp());
     Ok(ClipboardImage {
         file_name,
@@ -257,8 +236,5 @@ fn decode_dib_to_clipboard_image(dib: &[u8]) -> Result<ClipboardImage, String> {
         bytes: png_bytes,
         width,
         height,
-        preview_rgba,
-        preview_width,
-        preview_height,
     })
 }

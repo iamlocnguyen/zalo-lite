@@ -41,7 +41,6 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use chrono::{Local, TimeZone};
-use egui;
 
 use crate::backend::{resolve_project_root, spawn_ws_listener, ApiClient, BackendProcess};
 use crate::sw_host::SwApp;

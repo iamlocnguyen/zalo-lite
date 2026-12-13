@@ -4,13 +4,9 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const PROCESS_SET_QUOTA: u32 = 0x0100;
-
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> *mut std::ffi::c_void;
-    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
-    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     fn SetProcessWorkingSetSize(
         process: *mut std::ffi::c_void,
         min_size: usize,
@@ -23,20 +19,6 @@ pub fn trim_current_process() {
     unsafe {
         let handle = GetCurrentProcess();
         let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
-    }
-}
-
-/// Asks Windows to trim idle pages from the child `node.exe` process working set.
-pub fn trim_process_by_pid(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    unsafe {
-        let handle = OpenProcess(PROCESS_SET_QUOTA, 0, pid);
-        if !handle.is_null() {
-            let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
-            let _ = CloseHandle(handle);
-        }
     }
 }
 

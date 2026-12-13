@@ -34,11 +34,6 @@ impl BackendProcess {
         Ok(Self { engine })
     }
 
-    /// Returns `0` because there is no child `node.exe` process in 100% Rust mode.
-    pub fn child_pid(&self) -> u32 {
-        0
-    }
-
     /// Creates a lightweight clonable handle bound to the in-process `ZaloEngine`.
     pub fn client(&self) -> ApiClient {
         ApiClient {

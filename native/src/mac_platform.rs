@@ -4,8 +4,6 @@ use std::process::{Command, Stdio};
 
 pub fn trim_current_process() {}
 
-pub fn trim_process_by_pid(_pid: u32) {}
-
 /// Opens Zalo's call page in the user's default browser.
 pub fn open_on_demand_call_window() -> Result<(), String> {
     Command::new("open")
