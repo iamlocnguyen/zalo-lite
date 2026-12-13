@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zalo Lite — Nhắn tin Zalo siêu nhẹ cho Windows &amp; macOS</title>
+  <meta name="description" content="Tải Zalo Lite chính thức cho Windows (.exe, .zip) và macOS (.dmg, .zip). Nhắn tin Zalo mượt mà, tiêu thụ dưới 200 MB RAM, bảo mật phiên cục bộ.">
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --surface-alt: #eef3fb;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #dbe4f0;
+      --brand: #0068ff;
+      --brand-hover: #0054d1;
+      --brand-soft: rgba(0, 104, 255, 0.1);
+      --ok: #0f766e;
+      --ok-soft: rgba(15, 118, 110, 0.1);
+      --warn-bg: #fff8eb;
+      --warn-border: #f59e0b;
+      --warn-text: #78350f;
+      --shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+      --radius: 16px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --surface-alt: #172236;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --border: #263349;
+        --brand: #3b82f6;
+        --brand-hover: #2563eb;
+        --brand-soft: rgba(59, 130, 246, 0.16);
+        --ok: #2dd4bf;
+        --ok-soft: rgba(45, 212, 191, 0.14);
+        --warn-bg: #261c0a;
+        --warn-border: #d97706;
+        --warn-text: #fde68a;
+        --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--brand); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    a:focus-visible, button:focus-visible {
+      outline: 3px solid var(--brand);
+      outline-offset: 2px;
+      border-radius: 8px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+
+    /* Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 64px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--text);
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: var(--brand);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 0.95rem;
+      letter-spacing: -0.02em;
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+      font-size: 0.95rem;
+    }
+    .nav a { color: var(--muted); font-weight: 500; }
+    .nav a:hover { color: var(--text); text-decoration: none; }
+
+    /* Hero */
+    .hero {
+      padding: 56px 0 36px;
+      text-align: center;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: var(--brand-soft);
+      color: var(--brand);
+      font-weight: 600;
+      font-size: 0.88rem;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0 auto 16px;
+      max-width: 760px;
+      font-size: clamp(1.9rem, 4vw, 2.9rem);
+      line-height: 1.18;
+      letter-spacing: -0.02em;
+    }
+    .hero-sub {
+      margin: 0 auto 28px;
+      max-width: 650px;
+      font-size: 1.08rem;
+      color: var(--muted);
+    }
+    .hero-actions {
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 13px 22px;
+      border-radius: 12px;
+      font-weight: 600;
+      font-size: 0.98rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:hover {
+      text-decoration: none;
+      transform: translateY(-1px);
+      border-color: var(--brand);
+    }
+    .btn-primary {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: #ffffff;
+      box-shadow: 0 6px 18px rgba(0, 104, 255, 0.25);
+    }
+    .btn-primary:hover {
+      background: var(--brand-hover);
+      border-color: var(--brand-hover);
+      color: #ffffff;
+    }
+    .hero-note {
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+
+    /* Section */
+    section { padding: 34px 0; }
+    .section-head {
+      margin-bottom: 22px;
+      text-align: center;
+    }
+    .section-head h2 {
+      margin: 0 0 8px;
+      font-size: clamp(1.4rem, 2.6vw, 1.9rem);
+      letter-spacing: -0.015em;
+    }
+    .section-head p {
+      margin: 0;
+      color: var(--muted);
+    }
+
+    /* Download cards */
+    .download-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .card.is-recommended {
+      border-color: var(--brand);
+      box-shadow: 0 0 0 2px var(--brand-soft), var(--shadow);
+    }
+    .card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .os-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 0;
+      font-size: 1.25rem;
+    }
+    .badge-rec {
+      display: none;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--ok-soft);
+      color: var(--ok);
+      font-size: 0.8rem;
+      font-weight: 700;
+    }
+    .card.is-recommended .badge-rec { display: inline-block; }
+    .card-desc {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.96rem;
+    }
+    .dl-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .dl-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .dl-label strong { display: block; font-size: 0.96rem; }
+    .dl-label span { display: block; font-size: 0.84rem; color: var(--muted); }
+    .dl-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn-sm {
+      padding: 8px 13px;
+      border-radius: 10px;
+      font-size: 0.88rem;
+      font-weight: 600;
+    }
+
+    /* Comparison metrics */
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      text-align: center;
+    }
+    .metric-val {
+      font-size: 1.55rem;
+      font-weight: 800;
+      color: var(--brand);
+      margin-bottom: 4px;
+    }
+    .metric-label { font-weight: 600; margin-bottom: 4px; }
+    .metric-sub { font-size: 0.88rem; color: var(--muted); }
+
+    /* Features */
+    .feature-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .feature-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+    .feature-card h3 {
+      margin: 0 0 8px;
+      font-size: 1.05rem;
+    }
+    .feature-card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+
+    /* Guide & Disclaimer */
+    .guide-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+    }
+    .guide-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+    }
+    .guide-card h3 { margin: 0 0 10px; font-size: 1.08rem; }
+    .guide-card ol, .guide-card ul {
+      margin: 0;
+      padding-left: 20px;
+      color: var(--muted);
+    }
+    .guide-card li + li { margin-top: 6px; }
+
+    .disclaimer {
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-text);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      font-size: 0.95rem;
+    }
+    .disclaimer strong { display: block; margin-bottom: 6px; font-size: 1rem; }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 26px 0 40px;
+      margin-top: 24px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    .footer-links {
+      display: flex;
+      justify-content: center;
+      gap: 18px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+
+    @media (max-width: 860px) {
+      .download-grid, .feature-grid, .guide-grid, .metrics {
+        grid-template-columns: 1fr;
+      }
+    }
+    @media (max-width: 520px) {
+      .topbar-inner { flex-direction: column; padding: 10px 0; }
+      .nav { justify-content: center; gap: 14px; font-size: 0.9rem; }
+      .hero { padding: 36px 0 24px; }
+      .card, .guide-card, .feature-card { padding: 18px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top" aria-label="Zalo Lite trang chủ">
+        <span class="brand-mark" aria-hidden="true">ZL</span>
+        <span>Zalo Lite</span>
+      </a>
+      <nav class="nav" aria-label="Điều hướng chính">
+        <a href="#tai-xuong">Tải xuống</a>
+        <a href="#tinh-nang">Tính năng</a>
+        <a href="#huong-dan">Hướng dẫn mở</a>
+        <a href="#luu-y">Lưu ý</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <div class="pill">Phiên bản mới nhất v0.3.0 · Windows &amp; macOS</div>
+        <h1>Ứng dụng nhắn tin Zalo siêu nhẹ cho máy tính</h1>
+        <p class="hero-sub">
+          Zalo Lite được thiết kế thay thế bản Zalo PC nặng RAM trên Windows và macOS.
+          Mở lên là dùng ngay, chạy mượt dưới 200 MB RAM và lưu trữ lịch sử trò chuyện an toàn ngay trên máy của bạn.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" id="hero-win-btn" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x64.exe" rel="noopener noreferrer">
+            Tải cho Windows (.exe)
+          </a>
+          <a class="btn" id="hero-mac-btn" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-apple-silicon.dmg" rel="noopener noreferrer">
+            Tải cho macOS (.dmg)
+          </a>
+          <a class="btn" href="#tai-xuong">Chọn đúng phiên bản máy</a>
+        </div>
+        <div class="hero-note">
+          Miễn phí · Không cần cài đặt phức tạp · Đăng nhập bằng mã QR trực tiếp từ điện thoại
+        </div>
+      </div>
+    </section>
+
+    <section aria-label="Điểm nổi bật hiệu năng">
+      <div class="container">
+        <div class="metrics">
+          <div class="metric">
+            <div class="metric-val">&lt; 200 MB RAM</div>
+            <div class="metric-label">Nhẹ hơn nhiều lần Zalo PC</div>
+            <div class="metric-sub">Thực tế hoạt động thường ở mức ~40–90 MB RAM, giữ máy văn phòng luôn mát và mượt.</div>
+          </div>
+          <div class="metric">
+            <div class="metric-val">1 tệp duy nhất</div>
+            <div class="metric-label">Không chạy nhân trình duyệt nền</div>
+            <div class="metric-sub">Không kèm tiến trình nặng hay nền web ngầm; mở nhanh, ẩn xuống khay hệ thống gọn gàng.</div>
+          </div>
+          <div class="metric">
+            <div class="metric-val">Mã hóa cục bộ</div>
+            <div class="metric-label">Bảo vệ phiên trên thiết bị</div>
+            <div class="metric-sub">Dùng Windows DPAPI hoặc macOS Keychain để bảo vệ phiên đăng nhập và dữ liệu SQLite tại máy.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tai-xuong">
+      <div class="container">
+        <div class="section-head">
+          <h2>Tải xuống Zalo Lite</h2>
+          <p>Chọn đúng hệ điều hành và dòng chip máy tính của bạn.</p>
+        </div>
+
+        <div class="download-grid">
+          <!-- Windows -->
+          <article class="card" id="card-windows">
+            <div class="card-top">
+              <h3 class="os-title">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M3 5.5 11 4.4v7.1H3V5.5Zm9-1.2L21 3v8.5h-9V4.3ZM3 12.5h8v7.1l-8-1.1v-6Zm9 0h9V21l-9-1.3v-7.2Z"/>
+                </svg>
+                Windows 10 / 11
+              </h3>
+              <span class="badge-rec">Phù hợp với máy của bạn</span>
+            </div>
+            <p class="card-desc">
+              Hỗ trợ chạy trực tiếp bằng file <strong>.exe</strong> hoặc tải bản <strong>.zip</strong> giải nén chạy ngay.
+            </p>
+            <div class="dl-list">
+              <div class="dl-row">
+                <div class="dl-label">
+                  <strong>Windows 64-bit (Khuyên dùng)</strong>
+                  <span>Dành cho đa số laptop &amp; PC Windows hiện nay</span>
+                </div>
+                <div class="dl-actions">
+                  <a class="btn btn-primary btn-sm" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x64.exe" rel="noopener noreferrer">Tải .exe</a>
+                  <a class="btn btn-sm" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x64.zip" rel="noopener noreferrer">Tải .zip</a>
+                </div>
+              </div>
+              <div class="dl-row">
+                <div class="dl-label">
+                  <strong>Windows ARM64</strong>
+                  <span>Dành cho Surface / laptop chip Snapdragon ARM</span>
+                </div>
+                <div class="dl-actions">
+                  <a class="btn btn-sm" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-arm64.exe" rel="noopener noreferrer">Tải .exe</a>
+                  <a class="btn btn-sm" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-arm64.zip" rel="noopener noreferrer">Tải .zip</a>
+                </div>
+              </div>
+              <div class="dl-row">
+                <div class="dl-label">
+                  <strong>Windows 32-bit (x86)</strong>
+                  <span>Dành cho máy Windows đời cũ 32-bit</span>
+                </div>
+                <div class="dl-actions">
+                  <a class="btn btn-sm" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x86.exe" rel="noopener noreferrer">Tải .exe</a>
+                  <a class="btn btn-sm" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x86.zip" rel="noopener noreferrer">Tải .zip</a>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- macOS -->
+          <article class="card" id="card-macos">
+            <div class="card-top">
+              <h3 class="os-title">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M16.5 12.6c0-2.1 1.7-3.1 1.8-3.2-1-1.4-2.5-1.6-3-1.7-1.3-.1-2.5.8-3.1.8-.6 0-1.6-.8-2.7-.7-1.4 0-2.6.8-3.3 2.1-1.4 2.5-.4 6.1 1 8.1.7 1 1.5 2.1 2.6 2 1 0 1.4-.7 2.7-.7 1.2 0 1.6.7 2.7.7 1.1 0 1.8-1 2.5-2 .8-1.1 1.1-2.2 1.1-2.3 0 0-2.3-.9-2.3-3.1ZM14.4 6.2c.6-.7 1-1.7.9-2.7-.9 0-1.9.6-2.5 1.3-.5.6-1 1.6-.9 2.6 1 .1 1.9-.5 2.5-1.2Z"/>
+                </svg>
+                macOS 11 trở lên
+              </h3>
+              <span class="badge-rec">Phù hợp với máy của bạn</span>
+            </div>
+            <p class="card-desc">
+              Mở file <strong>.dmg</strong> rồi kéo <strong>Zalo Lite.app</strong> vào thư mục <strong>Applications</strong> để sử dụng.
+            </p>
+            <div class="dl-list">
+              <div class="dl-row">
+                <div class="dl-label">
+                  <strong>Mac Apple Silicon (M1, M2, M3, M4)</strong>
+                  <span>Khuyên dùng cho các dòng MacBook / iMac từ 2020 trở lại đây</span>
+                </div>
+                <div class="dl-actions">
+                  <a class="btn btn-primary btn-sm" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-apple-silicon.dmg" rel="noopener noreferrer">Tải .dmg</a>
+                  <a class="btn btn-sm" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-apple-silicon.zip" rel="noopener noreferrer">Tải .zip</a>
+                </div>
+              </div>
+              <div class="dl-row">
+                <div class="dl-label">
+                  <strong>Mac chip Intel (x64)</strong>
+                  <span>Dành cho các dòng MacBook / iMac sử dụng CPU Intel</span>
+                </div>
+                <div class="dl-actions">
+                  <a class="btn btn-sm" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-intel.dmg" rel="noopener noreferrer">Tải .dmg</a>
+                  <a class="btn btn-sm" href="https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-intel.zip" rel="noopener noreferrer">Tải .zip</a>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="tinh-nang">
+      <div class="container">
+        <div class="section-head">
+          <h2>Đầy đủ tính năng cho công việc hằng ngày</h2>
+          <p>Giao diện 4 vùng quen thuộc như Zalo PC, tối ưu gọn nhẹ và phản hồi nhanh.</p>
+        </div>
+        <div class="feature-grid">
+          <article class="feature-card">
+            <h3>Đăng nhập QR &amp; nhớ phiên an toàn</h3>
+            <p>Quét mã QR bằng điện thoại để vào ngay. Lần sau mở app tự khôi phục phiên, được bảo vệ bằng Windows DPAPI hoặc macOS Keychain.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Chat cá nhân &amp; nhóm realtime</h3>
+            <p>Nhắn tin mượt mà, hỗ trợ trả lời trích dẫn, thả cảm xúc, thu hồi, chuyển tiếp, nhắc tên thành viên và hiển thị trạng thái đang soạn.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Gửi ảnh, tệp &amp; dán Ctrl+V nhanh</h3>
+            <p>Hỗ trợ gửi ảnh/tệp tới 25 MB, kéo-thả trực tiếp hoặc dán ảnh chụp màn hình vào khung chat và phóng to xem ảnh ngay trong app.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Đồng bộ &amp; lưu lịch sử cục bộ</h3>
+            <p>Tự động đồng bộ tin nhắn gần đây và lưu lịch sử trên máy bằng SQLite, giúp tìm kiếm tin nhắn, ảnh, tệp, link cực nhanh.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Quản lý nhóm, danh bạ &amp; tin nhanh</h3>
+            <p>Tạo nhóm, duyệt thành viên chờ, bình chọn, nhắc hẹn, quản lý lời mời kết bạn, Cloud của tôi, phân loại nhãn và gõ <code>/</code> chèn tin nhắn nhanh.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Thông báo &amp; chạy nền gọn gàng</h3>
+            <p>Báo tin nhắn mới trên desktop. Trên Windows có thể ẩn xuống khay hệ thống chỉ tốn vài MB RAM; cuộc gọi thoại/video mở qua trình duyệt khi bấm gọi.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="huong-dan">
+      <div class="container">
+        <div class="section-head">
+          <h2>Hướng dẫn mở ứng dụng lần đầu</h2>
+          <p>Do app phát hành miễn phí chưa mua chứng chỉ ký số thương mại, hệ điều hành có thể hỏi xác nhận ở lần mở đầu tiên.</p>
+        </div>
+        <div class="guide-grid">
+          <article class="guide-card">
+            <h3>Trên Windows 10 / 11</h3>
+            <ol>
+              <li>Tải file <strong>.exe</strong> (hoặc giải nén file <strong>.zip</strong> và mở <strong>ZaloLite.exe</strong>).</li>
+              <li>Nếu hiện thông báo <em>Windows protected your PC</em>, bấm <strong>More info</strong> rồi chọn <strong>Run anyway</strong>.</li>
+              <li>Mở Zalo trên điện thoại, quét mã QR hiện trên màn hình để đăng nhập.</li>
+            </ol>
+          </article>
+          <article class="guide-card">
+            <h3>Trên macOS 11+</h3>
+            <ol>
+              <li>Mở file <strong>.dmg</strong> vừa tải và kéo biểu tượng <strong>Zalo Lite.app</strong> vào <strong>Applications</strong>.</li>
+              <li>Ở lần đầu tiên, bấm <strong>chuột phải</strong> vào <strong>Zalo Lite.app</strong> trong Applications rồi chọn <strong>Open</strong> (Mở).</li>
+              <li>Nếu macOS vẫn chặn do app chưa ký, vào <strong>Cài đặt hệ thống &rarr; Quyền riêng tư &amp; Bảo mật</strong> và chọn <strong>Open Anyway</strong>.</li>
+            </ol>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="luu-y">
+      <div class="container">
+        <div class="disclaimer">
+          <strong>Lưu ý quan trọng về tài khoản</strong>
+          Zalo Lite là ứng dụng độc lập giao tiếp qua giao thức không chính thức, không phải phần mềm chính chủ của Zalo / VNG.
+          Việc sử dụng ứng dụng bên thứ ba có thể vi phạm Điều khoản sử dụng của Zalo và dẫn tới yêu cầu xác minh hoặc khóa tài khoản.
+          Khuyến nghị bạn thử nghiệm trên tài khoản phụ trước khi quyết định dùng thường xuyên.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      <div class="footer-links">
+        <a href="https://github.com/iamlocnguyen/zalo-lite/releases" rel="noopener noreferrer">Xem tất cả phiên bản phát hành</a>
+        <a href="https://github.com/iamlocnguyen/zalo-lite" rel="noopener noreferrer">Trang dự án trên GitHub</a>
+      </div>
+      <div>Zalo Lite · Dành cho Windows &amp; macOS</div>
+    </div>
+  </footer>
+
+  <script>
+    // Progressive enhancement only: highlight the card matching the visitor's OS
+    // without hiding any download option if detection is unavailable or JS is off.
+    (function () {
+      var platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+      var ua = navigator.userAgent || "";
+      var isMac = /mac/i.test(platform) || /mac os x/i.test(ua);
+      var isWin = /win/i.test(platform) || /windows/i.test(ua);
+      var winCard = document.getElementById("card-windows");
+      var macCard = document.getElementById("card-macos");
+      if (isMac && macCard) {
+        macCard.classList.add("is-recommended");
+      } else if (isWin && winCard) {
+        winCard.classList.add("is-recommended");
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -5,6 +5,7 @@
 node_modules/
 native/target/
 .runtime/
+*.exe
 
 # Local runtime data & secrets (normally stored in %LOCALAPPDATA%\ZaloLite)
 *.db

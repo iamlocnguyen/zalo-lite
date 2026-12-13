@@ -190,6 +190,9 @@ fn main() -> Result<(), String> {
         win_tray::SingleInstanceResult::ActivatedExisting => return Ok(()),
     };
 
+    // Tự tạo hoặc nâng cấp shortcut Desktop một lần ở nền để chạy thẳng 1 file .exe không cần .bat.
+    win_mem::ensure_first_run_desktop_shortcut(&zalo::dpapi::data_dir());
+
     let project_root = resolve_project_root().expect("Không xác định được thư mục ứng dụng");
     let backend_proc =
         BackendProcess::spawn(&project_root).expect("Không khởi tạo được ZaloEngine (Rust)");

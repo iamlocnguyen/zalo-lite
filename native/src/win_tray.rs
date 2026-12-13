@@ -332,8 +332,9 @@ struct FallbackMainWindowSearch {
     found_pid: u32,
 }
 
-/// Checks whether `pid` runs the same executable filename as the current process so `EnumWindows`
-/// fallback never activates an unrelated window whose title happens to end with `"Zalo Lite"`.
+/// Checks whether `pid` runs a Zalo Lite executable filename (`ZaloLite.exe` or legacy
+/// `zalo-lite-native.exe`) so `EnumWindows` fallback activates old/new instances safely
+/// without matching unrelated windows whose title happens to end with `"Zalo Lite"`.
 unsafe fn is_matching_exe_pid(pid: u32, expected_exe_lower: &str) -> bool {
     if pid == 0 || expected_exe_lower.is_empty() {
         return false;
@@ -356,6 +357,8 @@ unsafe fn is_matching_exe_pid(pid: u32, expected_exe_lower: &str) -> bool {
         .unwrap_or("")
         .to_lowercase();
     file_name == expected_exe_lower
+        || file_name == "zalolite.exe"
+        || file_name == "zalo-lite-native.exe"
 }
 
 unsafe extern "system" fn enum_any_zalo_main_window_proc(
@@ -386,12 +389,12 @@ unsafe extern "system" fn enum_any_zalo_main_window_proc(
 }
 
 /// Fallback when `"Zalo Lite Tray"` is missing while the mutex is still held: locates the
-/// existing `zalo-lite-native` main window and restores/foregrounds it via Win32.
+/// existing Zalo Lite main window and restores/foregrounds it via Win32.
 fn try_activate_existing_main_window() -> bool {
     let exe_name_lower = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-        .unwrap_or_else(|| "zalo-lite-native.exe".to_string());
+        .unwrap_or_else(|| "zalolite.exe".to_string());
     let mut search = FallbackMainWindowSearch {
         self_pid: unsafe { GetCurrentProcessId() },
         exe_name_lower,
@@ -419,7 +422,7 @@ fn try_activate_existing_main_window() -> bool {
 fn show_stuck_instance_warning() {
     let title = to_wide("Zalo Lite");
     let body = to_wide(
-        "Zalo Lite đang chạy ngầm hoặc đang đóng dở nhưng không phản hồi.\nHãy mở Task Manager và kết thúc tiến trình zalo-lite-native.exe rồi mở lại.",
+        "Zalo Lite đang chạy ngầm hoặc đang đóng dở nhưng không phản hồi.\nHãy mở Task Manager và kết thúc tiến trình ZaloLite.exe rồi mở lại.",
     );
     unsafe {
         let _ = MessageBoxW(

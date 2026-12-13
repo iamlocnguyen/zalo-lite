@@ -4,6 +4,9 @@ use std::process::{Command, Stdio};
 
 pub fn trim_current_process() {}
 
+/// No-op on macOS; Desktop shortcuts are managed via Finder alias on user request.
+pub fn ensure_first_run_desktop_shortcut(_data_dir: &Path) {}
+
 /// Opens Zalo's call page in the user's default browser.
 pub fn open_on_demand_call_window() -> Result<(), String> {
     Command::new("open")

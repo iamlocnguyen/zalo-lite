@@ -4,6 +4,12 @@ version = "0.3.0"
 edition = "2021"
 description = "Cross-platform native Rust desktop client for Zalo Lite (Windows DPAPI, macOS Keychain, SQLite WAL)"
 
+# Xuất thẳng 1 binary duy nhất tên ZaloLite(.exe) thay vì zalo-lite-native(.exe),
+# giữ nguyên package name để không làm xáo trộn Cargo.lock.
+[[bin]]
+name = "ZaloLite"
+path = "src/main.rs"
+
 [dependencies]
 egui = { version = "0.33", default-features = false }
 egui-winit = { version = "0.33", default-features = false, features = ["clipboard", "links"] }
