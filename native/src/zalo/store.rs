@@ -272,7 +272,11 @@ impl ChatStore {
                         (account_id, thread_type, thread_id, name, avatar_url, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
-                        name = CASE WHEN excluded.name != '' THEN excluded.name ELSE conversations.name END,
+                        name = CASE
+                            WHEN excluded.thread_type = 0 AND excluded.thread_id = ?1 THEN 'Cloud của tôi'
+                            WHEN excluded.name != '' THEN excluded.name
+                            ELSE conversations.name
+                        END,
                         avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE conversations.avatar_url END,
                         updated_at = excluded.updated_at",
                 )
@@ -725,6 +729,32 @@ fn insert_message_in_tx(
 }
 
 impl ChatStore {
+    /// Ensures the signed-in account's personal `"Cloud của tôi"` conversation row
+    /// (`thread_type = 0`, `thread_id = account_id`) exists without altering `last_message_ts`,
+    /// `last_message_preview`, or `pinned` state.
+    ///
+    /// # Errors
+    /// Returns an error if `account_id` is empty/`"0"` or the SQLite upsert fails.
+    pub fn ensure_self_cloud(&self, account_id: &str) -> Result<(), String> {
+        let uid = account_id.trim();
+        if uid.is_empty() || uid == "0" {
+            return Err("account_id không hợp lệ cho Cloud của tôi".to_string());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        self.conn
+            .execute(
+                "INSERT INTO conversations
+                    (account_id, thread_type, thread_id, name, avatar_url, updated_at)
+                 VALUES (?1, 0, ?1, 'Cloud của tôi', '', ?2)
+                 ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
+                    name = 'Cloud của tôi',
+                    unread_count = 0,
+                    updated_at = excluded.updated_at",
+                params![uid, now],
+            )
+            .map_err(|e| format!("Ensure self cloud failed: {e}"))?;
+        Ok(())
+    }
 
     /// Lists conversations for `account_id`, optionally filtered by case-insensitive `query`.
     pub fn list_conversations(&self, account_id: &str, query: &str) -> Result<Vec<Conversation>, String> {
@@ -764,6 +794,43 @@ impl ChatStore {
         let mut out = Vec::new();
         for item in rows {
             out.push(item.map_err(|e| format!("Read conversation row failed: {e}"))?);
+        }
+        // Always include the user's personal Cloud row when present even if >500 conversations exist.
+        if !account_id.trim().is_empty()
+            && !out
+                .iter()
+                .any(|c| c.thread_type == 0 && c.thread_id == account_id)
+        {
+            if let Ok(Some(cloud_row)) = self
+                .conn
+                .query_row(
+                    "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
+                            last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms
+                     FROM conversations
+                     WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?1
+                       AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
+                     LIMIT 1",
+                    params![account_id, q, like],
+                    |row| {
+                        Ok(Conversation {
+                            thread_type: row.get(0)?,
+                            thread_id: row.get(1)?,
+                            name: row.get(2)?,
+                            avatar_url: row.get(3)?,
+                            last_message_preview: row.get(4)?,
+                            last_message_ts: row.get(5)?,
+                            unread_count: row.get(6)?,
+                            pinned: row.get::<_, i64>(7).unwrap_or(0) != 0,
+                            muted: row.get::<_, i64>(8).unwrap_or(0) != 0,
+                            archived: row.get::<_, i64>(9).unwrap_or(0) != 0,
+                            auto_delete_ms: row.get(10).unwrap_or(0),
+                        })
+                    },
+                )
+                .optional()
+            {
+                out.push(cloud_row);
+            }
         }
         Ok(out)
     }

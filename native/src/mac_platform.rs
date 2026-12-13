@@ -1,23 +1,11 @@
-//! macOS implementations for memory trimming, calls, and Desktop aliases.
+//! macOS implementations for memory trimming and Desktop aliases.
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 pub fn trim_current_process() {}
 
 /// No-op on macOS; Desktop shortcuts are managed via Finder alias on user request.
 pub fn ensure_first_run_desktop_shortcut(_data_dir: &Path) {}
-
-/// Opens Zalo's call page in the user's default browser.
-pub fn open_on_demand_call_window() -> Result<(), String> {
-    Command::new("open")
-        .arg("https://chat.zalo.me")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Không thể mở Zalo trong trình duyệt: {e}"))?;
-    Ok(())
-}
 
 /// Creates a Finder alias to the containing `.app` bundle on the Desktop.
 pub fn create_desktop_shortcut(_project_root: &Path) -> Result<String, String> {

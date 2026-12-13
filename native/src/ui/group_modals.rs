@@ -18,6 +18,7 @@ pub fn render_create_group_modal(
     p: &ThemePalette,
     state: &mut CreateGroupState,
     conversations: &[Conversation],
+    own_id: &str,
 ) -> Option<(String, Vec<String>)> {
     if !state.open {
         return None;
@@ -67,7 +68,7 @@ pub fn render_create_group_modal(
             let q = state.search.trim().to_lowercase();
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 let mut any = false;
-                for c in conversations.iter().filter(|c| c.thread_type == 0) {
+                for c in conversations.iter().filter(|c| c.is_friend_peer(own_id)) {
                     if !q.is_empty() && !c.name.to_lowercase().contains(&q) && !c.thread_id.contains(&q) {
                         continue;
                     }

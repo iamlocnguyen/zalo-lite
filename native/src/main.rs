@@ -5,7 +5,7 @@
 //! - CPU software rendering (`egui_software_backend` + `softbuffer`)
 //! - Automatic Windows `SetProcessWorkingSetSize` trimming + surface/cache disposal on tray hide
 //! - Bounded LRU cache (max 10 downscaled thumbnails) for inline images & stickers
-//! - On-demand temporary `chat.zalo.me` call window (frees 100% WebRTC RAM on close)
+//! - Integrated personal "Cloud của tôi" sync & storage workspace
 
 mod backend;
 mod models;
@@ -13,8 +13,6 @@ mod sw_host;
 mod ui;
 mod updater;
 mod version;
-#[cfg(windows)]
-mod win_call;
 #[cfg(windows)]
 mod win_clip;
 #[cfg(target_os = "macos")]
@@ -187,14 +185,6 @@ fn main() -> Result<(), String> {
     if std::env::args().any(|a| a == "--check-update") {
         return run_update_check_cli();
     }
-    #[cfg(windows)]
-    if std::env::args().any(|a| a == "--call-window") {
-        let code = win_call::run_call_window_entrypoint();
-        if code != 0 {
-            return Err(format!("Cửa sổ gọi WebView2 thoát với mã {code}."));
-        }
-        return Ok(());
-    }
 
     // Enforce single-instance before initializing engine so a 2nd launch immediately
     // wakes the running/tray instance without starting a duplicate connection.
@@ -204,7 +194,9 @@ fn main() -> Result<(), String> {
     };
 
     // Tự tạo hoặc nâng cấp shortcut Desktop một lần ở nền để chạy thẳng 1 file .exe không cần .bat.
-    win_mem::ensure_first_run_desktop_shortcut(&zalo::dpapi::data_dir());
+    let app_data_dir = zalo::dpapi::data_dir();
+    win_mem::ensure_first_run_desktop_shortcut(&app_data_dir);
+    cleanup_legacy_call_dirs(&app_data_dir);
 
     let project_root = resolve_project_root().expect("Không xác định được thư mục ứng dụng");
     let backend_proc =
@@ -972,8 +964,6 @@ impl ZaloLiteApp {
             }
         });
         self.tray.take();
-        #[cfg(windows)]
-        win_call::close_active_call_window();
         // Record marker before shutdown() so checkpoint_truncate() flushes it into chat.db.
         self._backend_proc.mark_explicit_quit();
         self._backend_proc.shutdown();
@@ -1907,7 +1897,34 @@ impl ZaloLiteApp {
                     self.active_nav = ActiveNav::Messages;
                     self.reload_conversations(ctx);
                     if !thread_id.is_empty() {
-                        self.select_conversation(ctx, 0, thread_id, "Cloud của tôi".into());
+                        let already_viewing = self
+                            .active_thread
+                            .as_ref()
+                            .is_some_and(|(tt, tid, _)| *tt == 0 && tid == &thread_id);
+                        if !already_viewing {
+                            self.select_conversation(ctx, 0, thread_id, "Cloud của tôi".into());
+                        } else if synced_count > 0 {
+                            self.nav_gen = self.nav_gen.wrapping_add(1);
+                            let gen = self.nav_gen;
+                            self.in_flight_msg_gen = Some(gen);
+                            let tid_reload = thread_id;
+                            self.spawn_task(ctx, move |api, tx| {
+                                if let Ok((messages, has_more)) =
+                                    api.get_messages(0, &tid_reload, None, MAX_UI_MESSAGES as i32)
+                                {
+                                    let _ = tx.send(UiEvent::Messages {
+                                        thread_type: 0,
+                                        thread_id: tid_reload,
+                                        messages,
+                                        prepend: false,
+                                        has_more,
+                                        jump_msg_id: None,
+                                        is_history_window: false,
+                                        nav_gen: Some(gen),
+                                    });
+                                }
+                            });
+                        }
                     }
                     if synced_count > 0 {
                         self.toast(format!("Đã đồng bộ {synced_count} tin Cloud của tôi."));
@@ -3071,8 +3088,16 @@ impl ZaloLiteApp {
                             }
                         });
                         ui.horizontal(|ui| {
+                            let is_personal_cloud = active_tt == 0
+                                && self
+                                    .state
+                                    .account
+                                    .as_ref()
+                                    .is_some_and(|a| !a.user_id.is_empty() && a.user_id == active_tid);
                             let kind = if active_tt == 1 {
                                 "Nhóm trò chuyện"
+                            } else if is_personal_cloud {
+                                "Lưu trữ cá nhân"
                             } else {
                                 "Trò chuyện cá nhân"
                             };
@@ -3236,40 +3261,6 @@ impl ZaloLiteApp {
                                         }
                                     });
                                 }
-                            }
-                        }
-
-                        if icons::icon_button(
-                            ui,
-                            &p,
-                            Icon::Phone,
-                            16.5,
-                            egui::vec2(32.0, 32.0),
-                            p.subtext,
-                            false,
-                            "Gọi thoại / Video trên Desktop (WebView2 tự đăng nhập, đóng là trả sạch RAM)",
-                        )
-                        .clicked()
-                        {
-                            #[cfg(windows)]
-                            {
-                                let tid_call = active_tid.clone();
-                                let name_call = active_name.clone();
-                                self.toast("Đang mở cửa sổ gọi Desktop...");
-                                self.spawn_task(ctx, move |api, tx| {
-                                    if let Err(e) = win_call::launch_desktop_call_window(
-                                        &api,
-                                        &tid_call,
-                                        &name_call,
-                                    ) {
-                                        let _ = tx.send(UiEvent::Toast(e));
-                                    }
-                                });
-                            }
-                            #[cfg(not(windows))]
-                            match win_mem::open_on_demand_call_window() {
-                                Ok(()) => self.toast("Đã mở cửa sổ gọi thoại/video Zalo."),
-                                Err(e) => self.toast(e),
                             }
                         }
 
@@ -6036,9 +6027,19 @@ impl ZaloLiteApp {
 
     /// Renders modular Phase 1 modals: Create Group, Friends Manager, and Image Lightbox.
     fn render_phase1_modals(&mut self, ctx: &egui::Context) {
-        if let Some((name, members)) =
-            render_create_group_modal(ctx, &self.palette, &mut self.create_group, &self.conversations)
-        {
+        let own_id = self
+            .state
+            .account
+            .as_ref()
+            .map(|a| a.user_id.clone())
+            .unwrap_or_default();
+        if let Some((name, members)) = render_create_group_modal(
+            ctx,
+            &self.palette,
+            &mut self.create_group,
+            &self.conversations,
+            &own_id,
+        ) {
             self.toast("Đang tạo nhóm...");
             self.spawn_task(ctx, move |api, tx| match api.create_group(&name, &members) {
                 Ok(_gid) => {
@@ -6137,7 +6138,17 @@ impl ZaloLiteApp {
                     self.active_nav = nav;
                 }
                 NavRailAction::OpenMyCloud => {
-                    self.toast("Đang mở Cloud của tôi...");
+                    // Open cached "Cloud của tôi" immediately (even offline) while syncing latest messages.
+                    if let Some(uid) = self
+                        .state
+                        .account
+                        .as_ref()
+                        .map(|a| a.user_id.clone())
+                        .filter(|id| !id.is_empty())
+                    {
+                        self.active_nav = ActiveNav::Messages;
+                        self.select_conversation(ctx, 0, uid, "Cloud của tôi".into());
+                    }
                     self.spawn_task(ctx, |api, tx| match api.sync_cloud_messages() {
                         Ok((thread_id, synced_count)) => {
                             let _ = tx.send(UiEvent::CloudOpened {
@@ -6224,11 +6235,18 @@ impl ZaloLiteApp {
 
     /// Renders the Contacts Workspace (`Danh bạ`) and dispatches its emitted actions.
     fn render_contacts_panel(&mut self, ctx: &egui::Context) {
+        let own_id = self
+            .state
+            .account
+            .as_ref()
+            .map(|a| a.user_id.as_str())
+            .unwrap_or("");
         let actions = render_contacts_workspace(
             ctx,
             &self.palette,
             &mut self.contacts,
             &self.conversations,
+            own_id,
         );
         for action in actions {
             match action {
@@ -7350,6 +7368,87 @@ fn run_self_check() {
                             .get_messages_around("__selfcheck_acc__", 1, "__missing_gid__", 0, 5)
                             .map(|(msgs, has_more)| !has_more && msgs.is_empty())
                             .unwrap_or(false);
+                    // Personal "Cloud của tôi" checks (S1/S2/S6/S9/S11): empty/"0" rejected,
+                    // name protected from profile-name overwrite, >500 limit preserved, account isolated.
+                    let cloud_acc = "__selfcheck_cloud__";
+                    let cloud_bad_rejected = store.ensure_self_cloud("").is_err()
+                        && store.ensure_self_cloud("   ").is_err()
+                        && store.ensure_self_cloud("0").is_err();
+                    let cloud_created = store.ensure_self_cloud(cloud_acc).is_ok();
+                    let _ = store.upsert_conversations(
+                        cloud_acc,
+                        &[zalo::store::ConversationSeed {
+                            thread_type: 0,
+                            thread_id: cloud_acc.to_string(),
+                            name: "Ten Ca Nhan Bi Ghi De".to_string(),
+                            avatar_url: String::new(),
+                        }],
+                    );
+                    let mut bulk_convs: Vec<zalo::store::ConversationSeed> = Vec::with_capacity(505);
+                    let mut bulk_touches: Vec<(i32, String, i64)> = Vec::with_capacity(505);
+                    for idx in 1..=505_i64 {
+                        let tid = format!("__sc_bulk_{idx}__");
+                        bulk_convs.push(zalo::store::ConversationSeed {
+                            thread_type: 0,
+                            thread_id: tid.clone(),
+                            name: format!("Peer {idx}"),
+                            avatar_url: String::new(),
+                        });
+                        bulk_touches.push((0, tid, 1_765_600_000_000 + idx));
+                    }
+                    let _ = store.upsert_conversations(cloud_acc, &bulk_convs);
+                    let _ = store.save_synced_batch(cloud_acc, &bulk_touches, &[]);
+                    let cloud_list = store.list_conversations(cloud_acc, "").unwrap_or_default();
+                    let cloud_row_opt = cloud_list.iter().find(|c| c.is_personal_cloud(cloud_acc));
+                    let cloud_name_ok = cloud_row_opt
+                        .map(|c| c.name == "Cloud của tôi" && !c.is_friend_peer(cloud_acc))
+                        .unwrap_or(false);
+                    let cloud_peer_ok = cloud_list
+                        .iter()
+                        .find(|c| c.thread_id == "__sc_bulk_505__")
+                        .map(|c| !c.is_personal_cloud(cloud_acc) && c.is_friend_peer(cloud_acc))
+                        .unwrap_or(false);
+                    let cloud_isolated = store
+                        .list_conversations("__selfcheck_other__", "")
+                        .unwrap_or_default()
+                        .iter()
+                        .all(|c| c.thread_id != cloud_acc);
+                    let ws_self_cloud_ok = zalo::ws::normalize_ws_message(
+                        &serde_json::json!({
+                            "msgId": "9001",
+                            "cliMsgId": "1",
+                            "uidFrom": "0",
+                            "idTo": "0",
+                            "ts": 1765600000000_i64,
+                            "content": "cloud note",
+                            "msgType": "webchat"
+                        }),
+                        false,
+                        cloud_acc,
+                    )
+                    .map(|m| m.is_self && m.thread_id == cloud_acc)
+                    .unwrap_or(false)
+                        && zalo::ws::normalize_ws_message(
+                            &serde_json::json!({
+                                "msgId": "9002",
+                                "cliMsgId": "2",
+                                "uidFrom": "0",
+                                "idTo": "friend_99",
+                                "ts": 1765600000001_i64,
+                                "content": "hi friend",
+                                "msgType": "webchat"
+                            }),
+                            false,
+                            cloud_acc,
+                        )
+                        .map(|m| m.is_self && m.thread_id == "friend_99")
+                        .unwrap_or(false);
+                    let self_cloud_ok = cloud_bad_rejected
+                        && cloud_created
+                        && cloud_name_ok
+                        && cloud_peer_ok
+                        && cloud_isolated
+                        && ws_self_cloud_ok;
                     store.checkpoint_truncate();
                     let _ = std::fs::remove_file(&tmp_db);
                     if first_ins == 1
@@ -7359,10 +7458,13 @@ fn run_self_check() {
                         && resume_marker_ok
                         && media_plural_ok
                         && around_ok
+                        && self_cloud_ok
                     {
                         "OPEN_AND_SYNC_BATCH_OK".to_string()
                     } else {
-                        format!("BATCH_ASSERT_ERR({first_ins},{dup_ins},{unread_zero},{latest_ts_ok},{resume_marker_ok},{media_plural_ok},{around_ok})")
+                        format!(
+                            "BATCH_ASSERT_ERR({first_ins},{dup_ins},{unread_zero},{latest_ts_ok},{resume_marker_ok},{media_plural_ok},{around_ok},cloud=({cloud_bad_rejected},{cloud_created},{cloud_name_ok},{cloud_peer_ok},{cloud_isolated},{ws_self_cloud_ok}))"
+                        )
                     }
                 }
                 Err(e) => format!("ERR({e})"),
@@ -7628,4 +7730,20 @@ fn run_update_check_cli() -> Result<(), String> {
             Err(err)
         }
     }
+}
+
+/// Removes legacy WebView2/Edge call profile directories from `data_dir` in the background
+/// so users upgrading from call-enabled builds reclaim disk space automatically.
+fn cleanup_legacy_call_dirs(data_dir: &std::path::Path) {
+    let targets = [data_dir.join("webview-call"), data_dir.join("call-profile")];
+    if !targets.iter().any(|p| p.exists()) {
+        return;
+    }
+    thread::spawn(move || {
+        for dir in targets {
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    });
 }

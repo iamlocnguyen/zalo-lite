@@ -114,41 +114,6 @@ END
             println!("cargo:rustc-link-arg={}", obj_path.display());
         }
     }
-
-    // On windows-gnu toolchains, `webview2-com-sys` dynamically links `WebView2Loader.dll` instead
-    // of the MSVC-only static library; copy the matching DLL into the target output dir so local
-    // GNU builds launch directly without manual copying. CI MSVC builds remain a single .exe.
-    if target_env == "gnu" {
-        copy_gnu_webview2_loader(&out_dir, &target_arch);
-    }
-}
-
-fn copy_gnu_webview2_loader(out_dir: &std::path::Path, target_arch: &str) {
-    let arch_dir = match target_arch {
-        "x86_64" => "x64",
-        "x86" => "x86",
-        "aarch64" => "arm64",
-        _ => return,
-    };
-    let Some(profile_dir) = out_dir.ancestors().nth(3) else {
-        return;
-    };
-    let build_dir = profile_dir.join("build");
-    let Ok(entries) = fs::read_dir(&build_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with("webview2-com-sys-") {
-            continue;
-        }
-        let candidate = entry.path().join("out").join(arch_dir).join("WebView2Loader.dll");
-        if candidate.is_file() {
-            let dest = profile_dir.join("WebView2Loader.dll");
-            let _ = fs::copy(&candidate, &dest);
-            break;
-        }
-    }
 }
 
 fn find_windows_sdk_rc() -> Option<PathBuf> {

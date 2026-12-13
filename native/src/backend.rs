@@ -470,25 +470,6 @@ impl ApiClient {
     pub fn sync_cloud_messages(&self) -> Result<(String, usize), String> {
         self.engine.sync_cloud_messages()
     }
-
-    /// Exports the persisted `SavedSession` for the active account so the desktop WebView2
-    /// call subprocess can pre-authenticate via stdin without prompting for QR scan.
-    #[cfg(windows)]
-    pub fn export_saved_session(&self) -> Result<crate::zalo::dpapi::SavedSession, String> {
-        self.engine.export_saved_session()
-    }
-
-    /// Pauses the Rust WebSocket connection while the WebView2 call window is open.
-    #[cfg(windows)]
-    pub fn pause_ws_for_call(&self) -> Result<(), String> {
-        self.engine.pause_ws_for_call()
-    }
-
-    /// Resumes the Rust WebSocket connection when the WebView2 call window closes.
-    #[cfg(windows)]
-    pub fn resume_ws_after_call(&self) {
-        self.engine.resume_ws_after_call();
-    }
 }
 
 /// Attaches the `egui` UI channel to the in-process `ZaloEngine` and starts session restore + WSS.

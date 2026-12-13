@@ -55,6 +55,20 @@ pub struct Conversation {
     pub auto_delete_ms: i64,
 }
 
+impl Conversation {
+    /// Returns `true` when this conversation represents the signed-in account's
+    /// personal `"Cloud của tôi"` storage thread (`thread_type == 0 && thread_id == own_uid`).
+    pub fn is_personal_cloud(&self, own_uid: &str) -> bool {
+        let uid = own_uid.trim();
+        self.thread_type == 0 && !uid.is_empty() && self.thread_id == uid
+    }
+
+    /// Returns `true` for 1-on-1 peer conversations excluding the user's own personal Cloud.
+    pub fn is_friend_peer(&self, own_uid: &str) -> bool {
+        self.thread_type == 0 && !self.is_personal_cloud(own_uid)
+    }
+}
+
 /// Quoted message snippet attached to a reply.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

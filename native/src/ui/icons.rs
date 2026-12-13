@@ -12,7 +12,6 @@ pub enum Icon {
     QuickMsg,
     Settings,
     Search,
-    Phone,
     Info,
     More,
     Send,
@@ -92,13 +91,6 @@ pub fn paint_icon(
         Icon::Search => {
             painter.circle_stroke(p(-1.5, -1.5), 4.2 * s, stroke);
             painter.line_segment([p(1.6, 1.6), p(5.6, 5.6)], stroke);
-        }
-        Icon::Phone => {
-            painter.line_segment([p(-4.5, -5.0), p(-1.8, -2.5)], stroke);
-            painter.line_segment([p(-4.5, -5.0), p(-5.5, -1.8)], stroke);
-            painter.line_segment([p(-5.5, -1.8), p(1.8, 5.5)], stroke);
-            painter.line_segment([p(1.8, 5.5), p(5.0, 4.5)], stroke);
-            painter.line_segment([p(5.0, 4.5), p(2.5, 1.8)], stroke);
         }
         Icon::Info => {
             painter.circle_stroke(center, 6.0 * s, stroke);

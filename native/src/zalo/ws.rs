@@ -1187,7 +1187,12 @@ fn resolve_thread_id(raw: &Value, is_group: bool, own_uid: &str) -> String {
             uid_from
         }
     } else if uid_from == "0" || uid_from == own_uid {
-        id_to
+        // Normalize self-sent "Cloud của tôi" echoes (`idTo` = "0", empty, or `own_uid`) to `own_uid`.
+        if id_to.is_empty() || id_to == "0" || id_to == own_uid {
+            own_uid.to_string()
+        } else {
+            id_to
+        }
     } else {
         uid_from
     }

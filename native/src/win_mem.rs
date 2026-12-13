@@ -1,8 +1,8 @@
 //! Minimal zero-dependency Windows FFI helpers for:
 //! 1. Trimming idle working set RAM (`SetProcessWorkingSetSize`) when the window is minimized.
-//! 2. Launching an on-demand temporary `chat.zalo.me` call window via MS Edge `--app`.
+//! 2. Creating and upgrading the Desktop shortcut `Zalo Lite.lnk`.
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -20,41 +20,6 @@ pub fn trim_current_process() {
         let handle = GetCurrentProcess();
         let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
     }
-}
-
-/// Opens a lightweight temporary MS Edge `--app` window to `https://chat.zalo.me` for voice/video calls.
-/// When the user closes that call window, Windows frees 100% of its WebRTC RAM immediately.
-#[allow(dead_code)]
-pub fn open_on_demand_call_window() -> Result<(), String> {
-    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
-    let local_edge = format!(r"{local_app}\Microsoft\Edge\Application\msedge.exe");
-    let edge_candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        local_edge.as_str(),
-    ];
-    let edge = edge_candidates
-        .iter()
-        .find(|p| Path::new(p).exists())
-        .ok_or_else(|| "Không tìm thấy Microsoft Edge để mở cửa sổ gọi.".to_string())?;
-    let call_profile = format!(r"{local_app}\ZaloLite\call-profile");
-
-    Command::new(edge)
-        .args([
-            "--app=https://chat.zalo.me",
-            &format!("--user-data-dir={call_profile}"),
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-extensions",
-            "--window-size=960,680",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Không thể mở cửa sổ gọi: {e}"))?;
-
-    Ok(())
 }
 
 /// Creates or overwrites `Zalo Lite.lnk` on the user's Windows Desktop pointing to the current

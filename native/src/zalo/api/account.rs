@@ -258,12 +258,14 @@ pub fn fetch_cloud_messages(
         "count": 50,
         "msgIds": [],
         "imei": session.imei,
-        "src": 1,
+        "src": -1,
     });
-    let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    // `nretry=0` is required by `group_cloud_message/api/cm/getrecentv2`; omitting it triggers Zalo error 604.
+    let data = call_zalo_api(agent, session, "GET", &url, &[("nretry", "0")], Some(&payload))?;
     let mut msgs = Vec::new();
     let arr_opt = data
-        .get("msgs")
+        .get("groupMsgs")
+        .or_else(|| data.get("msgs"))
         .or_else(|| data.get("messages"))
         .and_then(|v| v.as_array());
     if let Some(arr) = arr_opt {

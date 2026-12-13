@@ -64,6 +64,7 @@ pub fn render_contacts_workspace(
     p: &ThemePalette,
     state: &mut ContactsState,
     conversations: &[Conversation],
+    own_id: &str,
 ) -> Vec<ContactsAction> {
     let mut actions = Vec::new();
 
@@ -177,7 +178,9 @@ pub fn render_contacts_workspace(
                 .inner_margin(egui::Margin::symmetric(22, 16)),
         )
         .show(ctx, |ui| match state.tab {
-            ContactsTab::Friends => render_friends_tab(ui, p, state, conversations, &mut actions),
+            ContactsTab::Friends => {
+                render_friends_tab(ui, p, state, conversations, own_id, &mut actions)
+            }
             ContactsTab::Groups => render_groups_tab(ui, p, state, conversations, &mut actions),
             ContactsTab::FriendRequests => render_requests_tab(ui, p, state, &mut actions),
             ContactsTab::GroupInvites => render_group_invites_tab(ui, p, state, &mut actions),
@@ -191,6 +194,7 @@ fn render_friends_tab(
     p: &ThemePalette,
     state: &mut ContactsState,
     conversations: &[Conversation],
+    own_id: &str,
     actions: &mut Vec<ContactsAction>,
 ) {
     let online_set: HashSet<&str> = state
@@ -200,7 +204,7 @@ fn render_friends_tab(
         .collect();
     let friends: Vec<&Conversation> = conversations
         .iter()
-        .filter(|c| c.thread_type == 0)
+        .filter(|c| c.is_friend_peer(own_id))
         .collect();
 
     ui.horizontal_wrapped(|ui| {

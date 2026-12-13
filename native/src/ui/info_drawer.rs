@@ -247,6 +247,12 @@ fn render_info_tab(
                 )
                 .wrap(),
             );
+            if conv.is_personal_cloud(own_id) {
+                ui.colored_label(
+                    p.subtext,
+                    egui::RichText::new("Lưu trữ cá nhân").small(),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.add(
                     egui::Label::new(
@@ -427,7 +433,7 @@ fn render_info_tab(
             let mut shown = 0_usize;
             for f in friends
                 .iter()
-                .filter(|c| c.thread_type == 0 && !member_ids.contains(c.thread_id.as_str()))
+                .filter(|c| c.is_friend_peer(own_id) && !member_ids.contains(c.thread_id.as_str()))
                 .take(15)
             {
                 shown += 1;
@@ -583,8 +589,8 @@ fn render_info_tab(
                 });
             });
         }
-    } else {
-        // 1:1 Friend management section
+    } else if !conv.is_personal_cloud(own_id) {
+        // 1:1 Friend management section (hidden for personal "Cloud của tôi")
         ui.label(
             egui::RichText::new("Quản lý bạn bè")
                 .strong()

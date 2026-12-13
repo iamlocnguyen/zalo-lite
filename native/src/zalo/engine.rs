@@ -147,7 +147,7 @@ impl ZaloEngine {
     }
 
     /// Signals the WebSocket listener to close and waits for its thread to finish closing the
-    /// underlying socket so an on-demand WebView2 call session never overlaps with Rust WSS.
+    /// underlying socket before starting a replacement connection.
     fn stop_ws_and_wait(&self) {
         self.stop_ws();
         let handle = self.ws_thread.lock().ok().and_then(|mut g| g.take());
@@ -186,40 +186,6 @@ impl ZaloEngine {
         }
     }
 
-    /// Returns the decrypted `SavedSession` for an active signed-in session without logging secrets.
-    #[cfg(windows)]
-    pub fn export_saved_session(&self) -> Result<crate::zalo::dpapi::SavedSession, String> {
-        let _ = self.require_session()?;
-        load_encrypted_session(&self.session_path)?
-            .ok_or_else(|| "Không tìm thấy tệp phiên đăng nhập đã lưu.".to_string())
-    }
-
-    /// Closes the Rust WebSocket connection cleanly before launching the WebView2 call window
-    /// so Zalo does not treat parallel WebSocket connections as a conflicting browser session.
-    #[cfg(windows)]
-    pub fn pause_ws_for_call(&self) -> Result<(), String> {
-        let _ = self.require_session()?;
-        self.stop_ws_and_wait();
-        self.emit_state(
-            "reconnecting",
-            "Đang mở cửa sổ gọi riêng (tạm nhường kết nối Zalo)...",
-            None,
-        );
-        Ok(())
-    }
-
-    /// Re-establishes the Rust WebSocket listener and backfills missed messages after the call
-    /// window exits (no-op if the user logged out while the call window was open).
-    #[cfg(windows)]
-    pub fn resume_ws_after_call(&self) {
-        let sess_opt = self.session.read().ok().and_then(|g| g.clone());
-        if let Some(sess) = sess_opt {
-            self.ws_startup_backfill.store(true, Ordering::Release);
-            self.start_ws(sess);
-            self.emit_state("online", "Đã kết nối lại Zalo (100% Rust)", None);
-        }
-    }
-
     /// Attempts to restore saved DPAPI session and connect directly to Zalo.
     pub fn try_restore_session(self: &Arc<Self>) {
         self.emit_state("starting", "Đang kiểm tra phiên đăng nhập đã lưu...", None);
@@ -253,21 +219,24 @@ impl ZaloEngine {
                             first
                         })
                         .unwrap_or(false);
-                    let should_delta_sync = if is_cold_start {
-                        self.ws_startup_backfill.store(true, Ordering::Release);
+                    let should_delta_sync = {
                         self.store
                             .lock()
                             .ok()
                             .map(|mut db| {
-                                let now_ms = chrono::Utc::now().timestamp_millis();
-                                let was_unclean =
-                                    db.begin_runtime_session(&uid, now_ms).unwrap_or(false);
-                                let had_pending = db.claim_resume_sync(&uid).unwrap_or(false);
-                                was_unclean || had_pending
+                                let _ = db.ensure_self_cloud(&uid);
+                                if is_cold_start {
+                                    self.ws_startup_backfill.store(true, Ordering::Release);
+                                    let now_ms = chrono::Utc::now().timestamp_millis();
+                                    let was_unclean =
+                                        db.begin_runtime_session(&uid, now_ms).unwrap_or(false);
+                                    let had_pending = db.claim_resume_sync(&uid).unwrap_or(false);
+                                    was_unclean || had_pending
+                                } else {
+                                    false
+                                }
                             })
                             .unwrap_or(false)
-                    } else {
-                        false
                     };
                     self.start_ws(sess);
                     self.emit_state("online", "Đã kết nối Zalo (100% Rust)", None);
@@ -355,6 +324,7 @@ impl ZaloEngine {
                     }
                     if let Ok(mut db) = eng.store.lock() {
                         let _ = db.clear_resume_sync(&uid);
+                        let _ = db.ensure_self_cloud(&uid);
                         let _ = db.begin_runtime_session(
                             &uid,
                             chrono::Utc::now().timestamp_millis(),
@@ -630,8 +600,13 @@ impl ZaloEngine {
         let g_cnt = group_list.len() as i64;
         let mut all = friend_list;
         all.extend(group_list);
-        let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        db.upsert_conversations(&sess.uid, &all)?;
+        {
+            let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.upsert_conversations(&sess.uid, &all)?;
+            let _ = db.ensure_self_cloud(&sess.uid);
+        }
+        // Best-effort sync of recent personal Cloud messages after releasing the DB lock.
+        let _ = self.sync_cloud_messages();
         Ok((f_cnt, g_cnt))
     }
 
@@ -985,6 +960,9 @@ impl ZaloEngine {
 
     pub fn send_typing(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
         let sess = self.require_session()?;
+        if thread_type == 0 && thread_id.trim() == sess.uid {
+            return Ok(());
+        }
         messaging::send_typing(&self.http, &sess, thread_type, thread_id)
     }
 
@@ -1470,16 +1448,25 @@ impl ZaloEngine {
 
     pub fn remove_friend(&self, user_id: &str) -> Result<(), String> {
         let sess = self.require_session()?;
+        if user_id.trim() == sess.uid {
+            return Err("Không thể hủy kết bạn với Cloud của tôi.".to_string());
+        }
         friends::remove_friend(&self.http, &sess, user_id)
     }
 
     pub fn set_block_user(&self, user_id: &str, blocked: bool) -> Result<(), String> {
         let sess = self.require_session()?;
+        if user_id.trim() == sess.uid {
+            return Err("Không thể chặn Cloud của tôi.".to_string());
+        }
         friends::set_block_user(&self.http, &sess, user_id, blocked)
     }
 
     pub fn change_friend_alias(&self, user_id: &str, alias: &str) -> Result<(), String> {
         let sess = self.require_session()?;
+        if user_id.trim() == sess.uid {
+            return Err("Không thể đổi tên gợi nhớ cho Cloud của tôi.".to_string());
+        }
         friends::change_friend_alias(&self.http, &sess, user_id, alias)?;
         let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let _ = db.rename_conversation(&sess.uid, 0, user_id, alias.trim());
@@ -1543,19 +1530,24 @@ impl ZaloEngine {
         account::remove_quick_message(&self.http, &sess, id)
     }
 
+    /// Ensures personal `"Cloud của tôi"` exists in SQLite and attempts to pull recent cloud
+    /// messages, falling back gracefully when Zalo rejects `group_cloud_message` for user IDs.
     pub fn sync_cloud_messages(&self) -> Result<(String, usize), String> {
         let sess = self.require_session()?;
-        let (tid, msgs) = account::fetch_cloud_messages(&self.http, &sess)?;
+        {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = db.ensure_self_cloud(&sess.uid);
+        }
+        let (tid, msgs) = match account::fetch_cloud_messages(&self.http, &sess) {
+            Ok(pair) => pair,
+            Err(err) if err.contains("(10002)") || err.contains("(604)") => {
+                // `group_cloud_message` can reject personal `uid` on some sessions; keep local Cloud open.
+                return Ok((sess.uid, 0));
+            }
+            Err(err) => return Err(err),
+        };
         let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let _ = db.upsert_conversations(
-            &sess.uid,
-            &[ConversationSeed {
-                thread_type: 0,
-                thread_id: tid.clone(),
-                name: "Cloud của tôi".to_string(),
-                avatar_url: String::new(),
-            }],
-        );
+        let _ = db.ensure_self_cloud(&sess.uid);
         let mut count = 0usize;
         for m in &msgs {
             if db.save_message(&sess.uid, m).unwrap_or(false) {
