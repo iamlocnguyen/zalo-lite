@@ -4,7 +4,7 @@
 
 **Ứng dụng nhắn tin Zalo siêu nhẹ cho Windows và macOS — Tiết kiệm RAM, khởi động nhanh, giao diện quen thuộc.**
 
-[**Mở trang giới thiệu & tải xuống (`/download`)**](https://iamlocnguyen.github.io/zalo-lite/download/) · [**Xem tất cả phiên bản**](https://github.com/iamlocnguyen/zalo-lite/releases)
+[**Xem tất cả phiên bản phát hành**](https://github.com/iamlocnguyen/zalo-lite/releases)
 
 </div>
 
@@ -14,18 +14,18 @@
 
 ### Windows (10 / 11)
 
-| Phiên bản máy | Chạy trực tiếp (`.exe`) | Bản nén (`.zip`) |
-| --- | --- | --- |
-| **Windows 64-bit** *(Phổ biến nhất)* | [Tải ZaloLite-windows-x64.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x64.exe) | [Tải ZaloLite-windows-x64.zip](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x64.zip) |
-| **Windows ARM64** *(Snapdragon)* | [Tải ZaloLite-windows-arm64.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-arm64.exe) | [Tải ZaloLite-windows-arm64.zip](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-arm64.zip) |
-| **Windows 32-bit (x86)** | [Tải ZaloLite-windows-x86.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x86.exe) | [Tải ZaloLite-windows-x86.zip](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x86.zip) |
+| Phiên bản máy | Tải trực tiếp (`.exe`) |
+| --- | --- |
+| **Windows 64-bit** *(Phổ biến nhất)* | [Tải ZaloLite-windows-x64.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x64.exe) |
+| **Windows ARM64** *(Snapdragon)* | [Tải ZaloLite-windows-arm64.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-arm64.exe) |
+| **Windows 32-bit (x86)** | [Tải ZaloLite-windows-x86.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x86.exe) |
 
 ### macOS (11 Big Sur trở lên)
 
-| Dòng máy Mac | Bộ cài (`.dmg` — khuyên dùng) | Bản nén (`.zip`) |
-| --- | --- | --- |
-| **Apple Silicon (M1 / M2 / M3 / M4)** | [Tải ZaloLite-macos-apple-silicon.dmg](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-apple-silicon.dmg) | [Tải ZaloLite-macos-apple-silicon.zip](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-apple-silicon.zip) |
-| **Mac Intel** | [Tải ZaloLite-macos-intel.dmg](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-intel.dmg) | [Tải ZaloLite-macos-intel.zip](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-intel.zip) |
+| Dòng máy Mac | Tải trực tiếp (`.dmg`) |
+| --- | --- |
+| **Apple Silicon (M1 / M2 / M3 / M4)** | [Tải ZaloLite-macos-apple-silicon.dmg](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-apple-silicon.dmg) |
+| **Mac Intel** | [Tải ZaloLite-macos-intel.dmg](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-intel.dmg) |
 
 ---
 
@@ -42,7 +42,7 @@
 
 ## Hướng dẫn mở lần đầu
 
-- **Windows:** Tải trực tiếp file `.exe` (hoặc giải nén `.zip` rồi chạy `ZaloLite.exe`). Nếu Windows SmartScreen hỏi xác nhận, chọn **More info** rồi bấm **Run anyway**.
+- **Windows:** Tải trực tiếp file `.exe` và mở để chạy ngay không cần cài đặt. Nếu Windows SmartScreen hỏi xác nhận, chọn **More info** rồi bấm **Run anyway**.
 - **macOS:** Mở file `.dmg` và kéo **Zalo Lite.app** vào thư mục **Applications**. Vì bản phát hành miễn phí chưa ký chứng chỉ Apple Developer, ở lần mở đầu tiên hãy **chuột phải vào ứng dụng → Open (Mở)** (hoặc cho phép trong **System Settings → Privacy & Security → Open Anyway**).
 
 ---
