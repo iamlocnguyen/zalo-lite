@@ -496,25 +496,41 @@ fn render_info_tab(
                     if is_self_member {
                         ui.colored_label(theme::C_PRIMARY, egui::RichText::new("Bạn").small());
                     } else {
-                        // Delegate removal confirmation to main.rs's unified PendingConfirm modal.
-                        if theme::ghost_button(ui, "Xóa")
-                            .on_hover_text("Mời khỏi nhóm (có xác nhận)")
-                            .clicked()
-                        {
-                            actions.push(DrawerAction::RemoveGroupMember(m.user_id.clone()));
-                        }
-                        if theme::ghost_button(ui, "-Phó")
-                            .on_hover_text("Gỡ quyền phó nhóm")
-                            .clicked()
-                        {
-                            actions.push(DrawerAction::ToggleGroupDeputy(m.user_id.clone(), false));
-                        }
-                        if theme::ghost_button(ui, "+Phó")
-                            .on_hover_text("Bổ nhiệm phó nhóm")
-                            .clicked()
-                        {
-                            actions.push(DrawerAction::ToggleGroupDeputy(m.user_id.clone(), true));
-                        }
+                        // Gom các thao tác quản trị thành viên vào menu ••• để chừa chỗ hiển thị tên.
+                        ui.menu_button(
+                            egui::RichText::new("•••").small().color(theme::C_SUBTEXT),
+                            |ui| {
+                                if ui.button("Bổ nhiệm phó nhóm").clicked() {
+                                    actions.push(DrawerAction::ToggleGroupDeputy(
+                                        m.user_id.clone(),
+                                        true,
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button("Gỡ quyền phó nhóm").clicked() {
+                                    actions.push(DrawerAction::ToggleGroupDeputy(
+                                        m.user_id.clone(),
+                                        false,
+                                    ));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        egui::RichText::new("Mời khỏi nhóm...")
+                                            .color(theme::C_DANGER),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(DrawerAction::RemoveGroupMember(
+                                        m.user_id.clone(),
+                                    ));
+                                    ui.close();
+                                }
+                            },
+                        )
+                        .response
+                        .on_hover_text("Thao tác thành viên");
                     }
                 });
             });

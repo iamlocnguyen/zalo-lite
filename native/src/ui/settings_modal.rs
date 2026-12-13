@@ -206,6 +206,8 @@ pub fn render_settings_modal(
                 SettingsTab::Privacy => {
                     if let Some(ref mut priv_cfg) = state.privacy {
                         theme::card_frame().show(ui, |ui| {
+                            // Giãn thẻ hết bề rộng khả dụng của modal để không bị co lệch về bên trái.
+                            ui.set_min_width(ui.available_width());
                             let mut show_online = priv_cfg.show_online_status == 1;
                             if ui
                                 .checkbox(&mut show_online, "Hiển thị trạng thái truy cập (Online)")

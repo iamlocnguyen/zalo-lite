@@ -101,13 +101,14 @@ enum ConvFilter {
     Archived,
 }
 
-const REACTIONS: &[(&str, &str)] = &[
-    ("/-heart", "Tim"),
-    ("/-strong", "Like"),
-    (":>", "Haha"),
-    (":o", "Wow"),
-    (":-((", "Buồn"),
-    (":-h", "Giận"),
+/// Danh sách cảm xúc nhanh hỗ trợ trên Zalo: `(mã Zalo, biểu tượng hiển thị, tên tiếng Việt)`.
+const REACTIONS: &[(&str, &str, &str)] = &[
+    ("/-heart", "❤", "Tim"),
+    ("/-strong", "👍", "Thích"),
+    (":>", "😂", "Haha"),
+    (":o", "😮", "Wow"),
+    (":-((", "😢", "Buồn"),
+    (":-h", "😡", "Giận"),
 ];
 
 /// Appends a timestamped metadata-only diagnostic line to `%LOCALAPPDATA%\ZaloLite\error.log`.
@@ -1674,10 +1675,8 @@ impl ZaloLiteApp {
         let mut sidebar_ctx_action: Option<(i32, String, &'static str, bool)> = None;
 
         egui::SidePanel::left("sidebar")
+            .exact_width(304.0)
             .resizable(false)
-            .default_width(304.0)
-            .min_width(304.0)
-            .max_width(304.0)
             .frame(
                 egui::Frame::NONE
                     .fill(C_SIDEBAR)
@@ -1768,7 +1767,9 @@ impl ZaloLiteApp {
                         .corner_radius(16.0)
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
-                            let search_w = (ui.available_width() - 68.0).max(120.0);
+                            // Trừ đủ 20px margin khung + 2px viền + hai nút 30px + 2 khoảng cách 8px
+                            // để tổng bề rộng không vượt 284px và không tạo vệt đen cạnh panel.
+                            let search_w = (sidebar_inner_w - 98.0).max(110.0);
                             ui.set_width(search_w);
                             ui.horizontal(|ui| {
                                 let (icon_r, _) = ui.allocate_exact_size(
@@ -1948,7 +1949,10 @@ impl ZaloLiteApp {
                             .auto_shrink([false; 2])
                             .show(ui, |ui| {
                                 let mut shown_any = false;
-                                let row_w = ui.available_width().min(sidebar_inner_w - 4.0);
+                                // Chừa đủ chỗ cho thanh cuộn 6px + lề để ScrollArea không đẩy rộng SidePanel.
+                                let row_w = (ui.available_width() - 8.0)
+                                    .min(sidebar_inner_w - 10.0)
+                                    .max(180.0);
                                 for c in &self.conversations {
                                     match self.conv_filter {
                                         ConvFilter::All => {
@@ -2374,6 +2378,8 @@ impl ZaloLiteApp {
             .cloned();
         let is_pinned = active_meta.as_ref().map(|c| c.pinned).unwrap_or(false);
         let is_muted = active_meta.as_ref().map(|c| c.muted).unwrap_or(false);
+        // Dùng chung cờ tiêu thụ phím Esc giữa header (Ctrl+F), composer (Emoji/ảnh dán) và menu tin nhắn.
+        let mut esc_consumed = false;
 
         // Top header bar (58px clean Zalo PC style: primary actions visible + secondary actions in •••)
         egui::TopBottomPanel::top("chat_header")
@@ -2626,8 +2632,14 @@ impl ZaloLiteApp {
                     });
                 });
 
-                // Inline search drawer (Ctrl+F)
+                // Inline search drawer (Ctrl+F); Esc closes search first without dropping pasted images
                 if self.show_msg_search {
+                    if !self.is_any_modal_open() && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        self.show_msg_search = false;
+                        self.msg_search_submitted = false;
+                        esc_consumed = true;
+                    }
                     ui.add_space(6.0);
                     let mut trigger = false;
                     egui::Frame::NONE
@@ -2636,12 +2648,15 @@ impl ZaloLiteApp {
                         .corner_radius(10.0)
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            // Co giãn ô nhập theo bề rộng khả dụng (kể cả khi mở Info Drawer)
+                            // để nút Tìm và nút Đóng không bao giờ bị đẩy ra ngoài khung.
+                            let input_w = (ui.available_width() - 216.0).clamp(88.0, 260.0);
+                            ui.horizontal_wrapped(|ui| {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.msg_search_query)
                                         .frame(false)
-                                        .hint_text("Nhập từ khóa tìm tin nhắn...")
-                                        .desired_width(250.0),
+                                        .hint_text("Tìm tin nhắn...")
+                                        .desired_width(input_w),
                                 );
                                 if self.focus_search_next_frame {
                                     r.request_focus();
@@ -2663,7 +2678,7 @@ impl ZaloLiteApp {
                                     egui::vec2(26.0, 26.0),
                                     C_MUTED,
                                     false,
-                                    "Đóng tìm kiếm",
+                                    "Đóng tìm kiếm (Esc)",
                                 )
                                 .clicked()
                                 {
@@ -2786,8 +2801,9 @@ impl ZaloLiteApp {
                     .inner_margin(egui::Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
-                // Pending Ctrl+V pasted image preview bar (only cancel on Esc when no overlay/modal is open)
+                // Pending Ctrl+V pasted image preview bar (chỉ hủy bằng Esc khi không có overlay nào phía trên tiêu thụ Esc)
                 if self.pending_paste_image.is_some()
+                    && !esc_consumed
                     && !self.is_any_modal_open()
                     && !self.show_msg_search
                     && !self.show_emoji_popover
@@ -3032,13 +3048,39 @@ impl ZaloLiteApp {
                         "🔥", "🎉", "👌", "🤝", "✨", "💯", "😅", "🤔", "👏", "😎",
                     ];
                     let mut picked_emoji: Option<&str> = None;
-                    let mut close_emoji = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    let mut close_emoji = !esc_consumed && ctx.input(|i| i.key_pressed(egui::Key::Escape));
                     egui::Frame::NONE
                         .fill(C_ELEVATED)
                         .stroke(egui::Stroke::new(1.0_f32, C_BORDER))
                         .corner_radius(10.0)
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
+                            // Đặt nút đóng ở thanh tiêu đề nhỏ phía trên để không bị rớt trơ trọi xuống hàng cuối.
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    C_SUBTEXT,
+                                    egui::RichText::new("Biểu cảm nhanh").small().strong(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icons::icon_button(
+                                            ui,
+                                            Icon::Close,
+                                            11.0,
+                                            egui::vec2(22.0, 22.0),
+                                            C_MUTED,
+                                            false,
+                                            "Đóng bảng Emoji (Esc)",
+                                        )
+                                        .clicked()
+                                        {
+                                            close_emoji = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(2.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                 for &em in QUICK_EMOJIS {
@@ -3054,19 +3096,6 @@ impl ZaloLiteApp {
                                     {
                                         picked_emoji = Some(em);
                                     }
-                                }
-                                if icons::icon_button(
-                                    ui,
-                                    Icon::Close,
-                                    11.0,
-                                    egui::vec2(24.0, 24.0),
-                                    C_MUTED,
-                                    false,
-                                    "Đóng bảng Emoji",
-                                )
-                                .clicked()
-                                {
-                                    close_emoji = true;
                                 }
                             });
                         });
@@ -3314,9 +3343,9 @@ impl ZaloLiteApp {
                                         )))
                                         .desired_width((ui.available_width() - 56.0).max(160.0))
                                         .hint_text(if self.pending_paste_image.is_some() {
-                                            "Nhập chú thích cho ảnh (tùy chọn), Enter để gửi, Esc để hủy..."
+                                            "Chú thích ảnh (tùy chọn), Enter gửi, Esc hủy..."
                                         } else {
-                                            "Nhập tin nhắn... (Enter gửi, Shift+Enter xuống dòng, @ tag)"
+                                            "Nhập tin nhắn... (@ nhắc tên, / tin nhắn nhanh)"
                                         }),
                                 );
                                 if self.focus_composer_next_frame {
@@ -3490,7 +3519,8 @@ impl ZaloLiteApp {
                 let mut action_lightbox: Option<String> = None;
                 let mut images_to_fetch: Vec<String> = Vec::new();
                 self.visible_image_urls.clear();
-                let mut close_menu_requested = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                let mut close_menu_requested =
+                    !esc_consumed && ctx.input(|i| i.key_pressed(egui::Key::Escape));
                 let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
                 let any_pointer_pressed = ctx.input(|i| i.pointer.any_pressed());
                 let feed_clip = ui.clip_rect();
@@ -3498,6 +3528,8 @@ impl ZaloLiteApp {
                 let max_bubble_w = (feed_w * 0.68).clamp(240.0, 540.0);
 
                 egui::ScrollArea::vertical()
+                    // Đặt id_salt riêng theo từng hội thoại để không chia sẻ scroll offset với Danh bạ.
+                    .id_salt(("chat_feed_scroll", active_tt, &active_tid))
                     .auto_shrink([false; 2])
                     .stick_to_bottom(!self.is_viewing_history_window)
                     .show(ui, |ui| {
@@ -3591,7 +3623,8 @@ impl ZaloLiteApp {
                             // Compute exact shrink-wrapped width for outgoing bubbles so they hug text
                             // instead of stretching to max_bubble_w inside right_to_left layouts.
                             let self_content_w = if m.is_self {
-                                let mut cw = 44.0_f32;
+                                // Tin gộp cụm không hiển thị timestamp ở đáy không cần ép rộng tối thiểu 42px.
+                                let mut cw = if is_group_end { 42.0_f32 } else { 18.0_f32 };
                                 if m.deleted {
                                     cw = 152.0;
                                 } else {
@@ -3646,7 +3679,7 @@ impl ZaloLiteApp {
                                         cw = cw.max((n as f32 * 6.8 + 42.0).clamp(130.0, inner_max));
                                     }
                                     if !m.reactions.is_empty() {
-                                        cw = cw.max((m.reactions.len() as f32 * 56.0).min(inner_max));
+                                        cw = cw.max((m.reactions.len() as f32 * 44.0).min(inner_max));
                                     }
                                 }
                                 cw.min(inner_max)
@@ -3943,6 +3976,8 @@ impl ZaloLiteApp {
                                                         ui.add_space(4.0);
                                                         ui.horizontal_wrapped(|ui| {
                                                             for r in &m.reactions {
+                                                                let (icon, name) =
+                                                                    reaction_label(&r.icon);
                                                                 egui::Frame::NONE
                                                                     .fill(C_SURFACE)
                                                                     .stroke(egui::Stroke::new(
@@ -3956,10 +3991,10 @@ impl ZaloLiteApp {
                                                                     )
                                                                     .show(ui, |ui| {
                                                                         ui.small(format!(
-                                                                            "{} {}",
-                                                                            reaction_label(&r.icon),
+                                                                            "{icon} {}",
                                                                             r.count
-                                                                        ));
+                                                                        ))
+                                                                        .on_hover_text(name);
                                                                     });
                                                             }
                                                         });
@@ -3979,6 +4014,14 @@ impl ZaloLiteApp {
                                     })
                                     .response;
 
+                                let bubble_resp = if !m.deleted && !is_group_end && m.ts > 0 {
+                                    bubble_resp.on_hover_text(format!(
+                                        "Gửi lúc {}",
+                                        format_full_ts(m.ts)
+                                    ))
+                                } else {
+                                    bubble_resp
+                                };
                                 bubble_rect_opt = Some(bubble_resp.rect);
                                 if self.scroll_to_msg_id.as_deref() == Some(m.msg_id.as_str()) {
                                     bubble_resp.scroll_to_me(Some(egui::Align::Center));
@@ -4138,7 +4181,7 @@ impl ZaloLiteApp {
 
                                         if react_picker_open {
                                             let screen = ctx.content_rect();
-                                            let picker_w = 290.0_f32;
+                                            let picker_w = 228.0_f32;
                                             let picker_pos = egui::pos2(
                                                 (pill_resp.rect.center().x - picker_w * 0.5)
                                                     .clamp(8.0, screen.right() - picker_w - 8.0),
@@ -4160,8 +4203,9 @@ impl ZaloLiteApp {
                                                     .show(ui, |ui| {
                                                         ui.horizontal(|ui| {
                                                             ui.spacing_mut().item_spacing.x = 4.0;
-                                                            for (code, label) in REACTIONS {
-                                                                if theme::pill_tab(ui, false, label)
+                                                            for (code, icon, name) in REACTIONS {
+                                                                if theme::pill_tab(ui, false, icon)
+                                                                    .on_hover_text(*name)
                                                                     .clicked()
                                                                 {
                                                                     action_react = Some((
@@ -6178,13 +6222,27 @@ fn detect_mention_query(text: &str) -> Option<(usize, &str)> {
     Some((at_idx, query))
 }
 
-fn reaction_label(code: &str) -> &'static str {
-    for (k, v) in REACTIONS {
+/// Trả về cặp `(biểu tượng hiển thị, tên tiếng Việt)` cho mã reaction của Zalo.
+/// Nếu gặp mã reaction lạ chưa định nghĩa sẽ rơi về `("+", "Cảm xúc")`.
+fn reaction_label(code: &str) -> (&'static str, &'static str) {
+    for (k, icon, name) in REACTIONS {
         if *k == code {
-            return v;
+            return (icon, name);
         }
     }
-    "+"
+    ("+", "Cảm xúc")
+}
+
+/// Định dạng mốc thời gian đầy đủ `HH:MM dd/MM/yyyy` để hiện tooltip trên tin nhắn gộp cụm.
+fn format_full_ts(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    Local
+        .timestamp_millis_opt(ts_ms)
+        .single()
+        .map(|dt| dt.format("%H:%M %d/%m/%Y").to_string())
+        .unwrap_or_default()
 }
 
 fn format_ts(ts_ms: i64) -> String {

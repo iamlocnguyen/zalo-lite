@@ -235,8 +235,11 @@ fn render_friends_tab(
     ui.add_space(6.0);
 
     let q = state.search.trim().to_lowercase();
-    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-        let mut shown = 0usize;
+    egui::ScrollArea::vertical()
+        .id_salt("contacts_friends_scroll")
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            let mut shown = 0usize;
         for f in friends {
             if !q.is_empty() && !f.name.to_lowercase().contains(&q) && !f.thread_id.contains(&q) {
                 continue;
@@ -336,8 +339,11 @@ fn render_groups_tab(
     ui.separator();
     ui.add_space(6.0);
 
-    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-        if groups.is_empty() {
+    egui::ScrollArea::vertical()
+        .id_salt("contacts_groups_scroll")
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            if groups.is_empty() {
             ui.colored_label(theme::C_MUTED, "Chưa có nhóm trò chuyện nào.");
         }
         for g in groups {
@@ -388,9 +394,12 @@ fn render_requests_tab(
     ui.separator();
     ui.add_space(6.0);
 
-    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-        ui.label(egui::RichText::new(format!(
-            "Lời mời đã nhận ({})",
+    egui::ScrollArea::vertical()
+        .id_salt("contacts_requests_scroll")
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(format!(
+                "Lời mời đã nhận ({})",
             state.incoming_requests.len()
         )).strong());
         ui.add_space(4.0);
@@ -499,8 +508,11 @@ fn render_group_invites_tab(
         return;
     }
 
-    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-        for inv in &state.group_invites {
+    egui::ScrollArea::vertical()
+        .id_salt("contacts_group_invites_scroll")
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            for inv in &state.group_invites {
             theme::card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     theme::draw_avatar(ui, &inv.group_name, 34.0, true, None);
