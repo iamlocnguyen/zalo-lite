@@ -4,8 +4,6 @@
 
 **Ứng dụng nhắn tin Zalo siêu nhẹ cho Windows và macOS — Tiết kiệm RAM, khởi động nhanh, giao diện quen thuộc.**
 
-[**Xem tất cả phiên bản phát hành**](https://github.com/iamlocnguyen/zalo-lite/releases)
-
 </div>
 
 ---
