@@ -4,12 +4,12 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
     paths:
       - "native/**"
       - "packaging/**"
       - ".github/workflows/release.yml"
-  tags:
-    - "v*"
   workflow_dispatch:
 
 permissions:
@@ -126,8 +126,8 @@ jobs:
         shell: pwsh
         run: |
           $exe = "native/target/${{ matrix.target }}/release/ZaloLite.exe"
-          & $exe --self-check
-          if ($LASTEXITCODE -ne 0) { throw "Windows self-check failed with exit code $LASTEXITCODE" }
+          $p = Start-Process -FilePath $exe -ArgumentList "--self-check" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Windows self-check failed with exit code $($p.ExitCode)" }
           Copy-Item $exe (Join-Path $env:RUNNER_TEMP 'ZaloLite-${{ matrix.label }}.exe')
 
       - name: Build and package macOS app
@@ -264,7 +264,7 @@ jobs:
             --draft \
             --target "$GITHUB_SHA" \
             --title "Zalo Lite $v" \
-            --notes-file "$notes_file" \
+            --notes "$(cat "$notes_file")" \
             --generate-notes
 
           gh release edit "$tag" --draft=false --latest
