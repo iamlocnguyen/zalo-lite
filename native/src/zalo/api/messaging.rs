@@ -38,6 +38,7 @@ pub fn send_text_message(
         return Err(format!("Tin nhắn vượt quá {MAX_TEXT_CHARS} ký tự"));
     }
     let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let client_id = chrono::Utc::now().timestamp_millis();
 
     let mention_info = if is_group && !mentions.is_empty() {
@@ -63,10 +64,10 @@ pub fn send_text_message(
     params.insert("clientId".to_string(), json!(client_id));
     params.insert("ttl".to_string(), json!(0));
     if is_group {
-        params.insert("grid".to_string(), json!(thread_id));
+        params.insert("grid".to_string(), json!(target_id));
         params.insert("visibility".to_string(), json!(0));
     } else {
-        params.insert("toid".to_string(), json!(thread_id));
+        params.insert("toid".to_string(), json!(target_id));
         params.insert("imei".to_string(), json!(session.imei));
     }
     if let Some(ref mi) = mention_info {
@@ -137,6 +138,8 @@ pub fn upload_and_send_image(
         .unwrap_or((800, 600));
 
     let is_group = thread_type == 1;
+    // Resolve target ID before uploading chunks so missing Cloud `send2me_id` fails immediately.
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let file_base = session.service_url("file")?;
     let scope = if is_group { "group" } else { "message" };
     let type_param = if is_group { "11" } else { "2" };
@@ -152,7 +155,7 @@ pub fn upload_and_send_image(
             &format!("{file_base}/api/{scope}/photo_original/upload"),
             type_param,
             is_group,
-            thread_id,
+            target_id,
             &file_name,
             bytes.len(),
             total_chunk,
@@ -186,10 +189,10 @@ pub fn upload_and_send_image(
     send_params.insert("ttl".to_string(), json!(0));
     send_params.insert("jcp".to_string(), json!("{\"convertible\":\"jxl\"}"));
     if is_group {
-        send_params.insert("grid".to_string(), json!(thread_id));
+        send_params.insert("grid".to_string(), json!(target_id));
         send_params.insert("oriUrl".to_string(), json!(normal_url));
     } else {
-        send_params.insert("toid".to_string(), json!(thread_id));
+        send_params.insert("toid".to_string(), json!(target_id));
         send_params.insert("normalUrl".to_string(), json!(normal_url));
     }
 
@@ -229,6 +232,8 @@ pub fn upload_and_send_file_streaming(
         .to_ascii_lowercase();
 
     let is_group = thread_type == 1;
+    // Resolve target ID before chunked upload so missing Cloud `send2me_id` wastes zero bandwidth.
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let file_base = session.service_url("file")?;
     let scope = if is_group { "group" } else { "message" };
     let type_param = if is_group { "11" } else { "2" };
@@ -261,7 +266,7 @@ pub fn upload_and_send_file_streaming(
             &format!("{file_base}/api/{scope}/asyncfile/upload"),
             type_param,
             is_group,
-            thread_id,
+            target_id,
             &file_name,
             total_size,
             total_chunk,
@@ -302,9 +307,9 @@ pub fn upload_and_send_file_streaming(
     send_params.insert("zsource".to_string(), json!(-1));
     send_params.insert("ttl".to_string(), json!(0));
     if is_group {
-        send_params.insert("grid".to_string(), json!(thread_id));
+        send_params.insert("grid".to_string(), json!(target_id));
     } else {
-        send_params.insert("toid".to_string(), json!(thread_id));
+        send_params.insert("toid".to_string(), json!(target_id));
     }
 
     let send_url = format!("{file_base}/api/{scope}/asyncfile/msg");
@@ -403,13 +408,14 @@ pub fn add_reaction(
     .to_string();
 
     let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let mut params = serde_json::Map::new();
     params.insert("react_list".to_string(), json!([{ "message": inner_msg, "clientId": chrono::Utc::now().timestamp_millis() }]));
     if is_group {
-        params.insert("grid".to_string(), json!(thread_id));
+        params.insert("grid".to_string(), json!(target_id));
         params.insert("imei".to_string(), json!(session.imei));
     } else {
-        params.insert("toid".to_string(), json!(thread_id));
+        params.insert("toid".to_string(), json!(target_id));
     }
     let base = session.service_url("reaction")?;
     let url = if is_group { format!("{base}/api/group/reaction") } else { format!("{base}/api/message/reaction") };
@@ -427,16 +433,17 @@ pub fn undo_message(
     cli_msg_id: &str,
 ) -> Result<(), String> {
     let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let mut params = serde_json::Map::new();
     params.insert("msgId".to_string(), json!(msg_id));
     params.insert("clientId".to_string(), json!(chrono::Utc::now().timestamp_millis()));
     params.insert("cliMsgIdUndo".to_string(), json!(cli_msg_id));
     if is_group {
-        params.insert("grid".to_string(), json!(thread_id));
+        params.insert("grid".to_string(), json!(target_id));
         params.insert("visibility".to_string(), json!(0));
         params.insert("imei".to_string(), json!(session.imei));
     } else {
-        params.insert("toid".to_string(), json!(thread_id));
+        params.insert("toid".to_string(), json!(target_id));
     }
     let url = if is_group {
         format!("{}/api/group/undomsg", session.service_url("group")?)
@@ -450,10 +457,11 @@ pub fn undo_message(
 /// Sends typing indicator (`sendTypingEvent`).
 pub fn send_typing(agent: &ureq::Agent, session: &ZaloSession, thread_type: i32, thread_id: &str) -> Result<(), String> {
     let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let payload = if is_group {
-        json!({ "grid": thread_id, "imei": session.imei })
+        json!({ "grid": target_id, "imei": session.imei })
     } else {
-        json!({ "toid": thread_id, "destType": 3, "imei": session.imei })
+        json!({ "toid": target_id, "destType": 3, "imei": session.imei })
     };
     let url = if is_group {
         format!("{}/api/group/typing", session.service_url("group")?)
@@ -473,16 +481,17 @@ pub fn send_seen(
     meta: &StoredMessageMeta,
 ) -> Result<(), String> {
     let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let msg_infos = json!({
         "data": [{
             "cmi": meta.cli_msg_id,
             "gmi": meta.msg_id,
             "si": meta.sender_id,
-            "di": if is_group { thread_id } else { "0" },
+            "di": if is_group { target_id } else { "0" },
             "mt": if meta.msg_type.is_empty() { "webchat" } else { &meta.msg_type },
             "st": 0, "at": 0, "cmd": 0, "ts": 0,
         }],
-        if is_group { "grid" } else { "senderId" }: thread_id,
+        if is_group { "grid" } else { "senderId" }: target_id,
     });
     let payload = if is_group {
         json!({ "msgInfos": msg_infos.to_string(), "imei": session.imei })
@@ -545,6 +554,10 @@ pub fn forward_message(
         return Err("Chỉ có thể chuyển tiếp tới 1–5 hội thoại mỗi lần".to_string());
     }
     let is_group = dst_type == 1;
+    let resolved_ids: Vec<&str> = dst_ids
+        .iter()
+        .map(|id| session.resolve_wire_thread_id(dst_type, id))
+        .collect::<Result<Vec<_>, _>>()?;
     let url = if is_group {
         format!("{}/api/group/mforward", session.service_url("file")?)
     } else {
@@ -553,7 +566,7 @@ pub fn forward_message(
     let ts = chrono::Utc::now().timestamp_millis();
     let msg_info = json!({ "message": text }).to_string();
     let payload = if is_group {
-        let grids: Vec<Value> = dst_ids
+        let grids: Vec<Value> = resolved_ids
             .iter()
             .enumerate()
             .map(|(i, id)| json!({ "grid": id, "clientId": (ts + i as i64).to_string(), "ttl": 0 }))
@@ -565,7 +578,7 @@ pub fn forward_message(
             "imei": session.imei,
         })
     } else {
-        let toids: Vec<Value> = dst_ids
+        let toids: Vec<Value> = resolved_ids
             .iter()
             .enumerate()
             .map(|(i, id)| json!({ "toid": id, "clientId": (ts + i as i64).to_string(), "ttl": 0 }))
@@ -589,8 +602,9 @@ pub fn delete_message_remote(
     meta: &StoredMessageMeta,
 ) -> Result<(), String> {
     let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let mut params = serde_json::Map::new();
-    params.insert(if is_group { "grid" } else { "toid" }.to_string(), json!(thread_id));
+    params.insert(if is_group { "grid" } else { "toid" }.to_string(), json!(target_id));
     params.insert("cliMsgId".to_string(), json!(chrono::Utc::now().timestamp_millis()));
     params.insert(
         "msgs".to_string(),
@@ -598,7 +612,7 @@ pub fn delete_message_remote(
             "cliMsgId": meta.cli_msg_id,
             "globalMsgId": meta.msg_id,
             "ownerId": meta.sender_id,
-            "destId": thread_id,
+            "destId": target_id,
         }]),
     );
     params.insert("onlyMe".to_string(), json!(1));
@@ -623,6 +637,7 @@ pub fn delete_chat_remote(
     last_msg: &StoredMessageMeta,
 ) -> Result<(), String> {
     let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let ts_str = chrono::Utc::now().timestamp_millis().to_string();
     let conver = json!({
         "ownerId": last_msg.sender_id,
@@ -630,9 +645,9 @@ pub fn delete_chat_remote(
         "globalMsgId": last_msg.msg_id,
     });
     let payload = if is_group {
-        json!({ "grid": thread_id, "cliMsgId": ts_str, "conver": conver, "onlyMe": 1, "imei": session.imei })
+        json!({ "grid": target_id, "cliMsgId": ts_str, "conver": conver, "onlyMe": 1, "imei": session.imei })
     } else {
-        json!({ "toid": thread_id, "cliMsgId": ts_str, "conver": conver, "onlyMe": 1, "imei": session.imei })
+        json!({ "toid": target_id, "cliMsgId": ts_str, "conver": conver, "onlyMe": 1, "imei": session.imei })
     };
     let url = if is_group {
         format!("{}/api/group/deleteconver", session.service_url("group")?)
@@ -805,6 +820,7 @@ pub fn send_sticker(
     sticker: &StickerItem,
 ) -> Result<(), String> {
     let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let mut params = serde_json::Map::new();
     params.insert("stickerId".to_string(), json!(sticker.id));
     params.insert("cateId".to_string(), json!(sticker.cate_id));
@@ -813,9 +829,9 @@ pub fn send_sticker(
     params.insert("imei".to_string(), json!(session.imei));
     params.insert("zsource".to_string(), json!(101));
     if is_group {
-        params.insert("grid".to_string(), json!(thread_id));
+        params.insert("grid".to_string(), json!(target_id));
     } else {
-        params.insert("toid".to_string(), json!(thread_id));
+        params.insert("toid".to_string(), json!(target_id));
     }
     let url = if is_group {
         format!("{}/api/group/sticker", session.service_url("group")?)
@@ -837,6 +853,7 @@ pub fn send_card(
     if target_user_id.trim().is_empty() {
         return Err("Thiếu mã người dùng cho danh thiếp".to_string());
     }
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let qr_url_ep = format!("{}/api/friend/mget-qr", session.service_url("friend")?);
     let qr_data = call_zalo_api(agent, session, "POST", &qr_url_ep, &[], Some(&json!({ "fids": [target_user_id.trim()] })))?;
     let qr_url = qr_data.get(target_user_id.trim()).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -849,9 +866,9 @@ pub fn send_card(
     params.insert("msgInfo".to_string(), json!(json!({ "contactUid": target_user_id.trim(), "qrCodeUrl": qr_url }).to_string()));
     if is_group {
         params.insert("visibility".to_string(), json!(0));
-        params.insert("grid".to_string(), json!(thread_id));
+        params.insert("grid".to_string(), json!(target_id));
     } else {
-        params.insert("toId".to_string(), json!(thread_id));
+        params.insert("toId".to_string(), json!(target_id));
         params.insert("imei".to_string(), json!(session.imei));
     }
     let url = if is_group {
@@ -877,6 +894,7 @@ pub fn send_link(
         return Err("Liên kết phải bắt đầu bằng http:// hoặc https://".to_string());
     }
     let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let body_msg = if msg.trim().is_empty() {
         trimmed.to_string()
     } else if msg.contains(trimmed) {
@@ -896,10 +914,10 @@ pub fn send_link(
     params.insert("ttl".to_string(), json!(0));
     params.insert("clientId".to_string(), json!(chrono::Utc::now().timestamp_millis()));
     if is_group {
-        params.insert("grid".to_string(), json!(thread_id));
+        params.insert("grid".to_string(), json!(target_id));
         params.insert("imei".to_string(), json!(session.imei));
     } else {
-        params.insert("toid".to_string(), json!(thread_id));
+        params.insert("toid".to_string(), json!(target_id));
         params.insert("imei".to_string(), json!(session.imei));
     }
     let url = if is_group {

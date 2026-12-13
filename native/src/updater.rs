@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -36,32 +36,113 @@ const MAX_UPDATE_BYTES: u64 = 120 * 1024 * 1024;
 /// Maximum HTTP redirect hops followed when downloading manifest or binary assets.
 const MAX_REDIRECTS: usize = 8;
 
-/// Persisted auto-update user preferences stored in `<data_dir>/update_prefs.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Maximum automatic apply attempts for a single target version within [`APPLY_COOLDOWN_MS`]
+/// to prevent infinite restart/error loops when a folder is read-only or a release is broken.
+const MAX_APPLY_ATTEMPTS: u8 = 2;
+
+/// Cooldown window (24 hours) before retrying automatic apply for the same failed target version.
+const APPLY_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Serializes update checks/downloads so manual retries and the background scheduler never race on `.part` files.
+static UPDATE_CHECK_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Persisted mandatory-update state and anti-loop attempt journal stored in `<data_dir>/update_prefs.json`.
+///
+/// Legacy `auto_check` and `skipped_version` fields from older installs are ignored on load so
+/// outdated binaries can never bypass mandatory updates.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdatePreferences {
-    /// Whether the app checks for updates automatically in the background.
-    #[serde(default = "default_auto_check")]
-    pub auto_check: bool,
-    /// Unix epoch milliseconds of the most recent successful update check.
+    /// Unix epoch milliseconds of the most recent update check attempt.
     #[serde(default)]
     pub last_checked_ms: i64,
-    /// Optional version dismissed by the user via "Để sau" during this cycle.
+    /// Minimum required version discovered online (`> APP_VERSION`); keeps offline launches fail-closed.
     #[serde(default)]
-    pub skipped_version: String,
+    pub required_version: Option<String>,
+    /// Target version currently tracked by the anti-loop apply attempt counter.
+    #[serde(default)]
+    pub apply_attempt_version: Option<String>,
+    /// Number of automatic apply attempts made for `apply_attempt_version` within [`APPLY_COOLDOWN_MS`].
+    #[serde(default)]
+    pub apply_attempts: u8,
+    /// Unix epoch milliseconds of the most recent apply attempt.
+    #[serde(default)]
+    pub last_attempt_ms: i64,
+    /// Most recent download/verification/apply error shown on the blocking unsupported-version screen.
+    #[serde(default)]
+    pub last_apply_error: Option<String>,
 }
 
-impl Default for UpdatePreferences {
-    fn default() -> Self {
-        Self {
-            auto_check: true,
-            last_checked_ms: 0,
-            skipped_version: String::new(),
+impl UpdatePreferences {
+    /// Clears stale enforcement and retry state once the running binary reaches `required_version`.
+    ///
+    /// # Returns
+    /// `true` if any persisted field changed and should be saved back to disk.
+    pub fn normalize_for_current_version(&mut self, current_version: &str) -> bool {
+        let mut changed = false;
+        if let Some(ref req) = self.required_version.clone() {
+            let still_newer = version::is_newer_version(req, current_version).unwrap_or(false);
+            if !still_newer {
+                self.required_version = None;
+                self.clear_apply_errors();
+                changed = true;
+            }
+        }
+        if let Some(ref att_ver) = self.apply_attempt_version.clone() {
+            let still_newer = version::is_newer_version(att_ver, current_version).unwrap_or(false);
+            if !still_newer {
+                self.clear_apply_errors();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Returns `Some(required_version)` if an already-discovered version newer than `current_version`
+    /// is recorded on disk, ensuring offline launches cannot bypass a known update.
+    pub fn has_unsupported_floor(&self, current_version: &str) -> Option<String> {
+        let req = self.required_version.as_deref()?;
+        if version::is_newer_version(req, current_version).unwrap_or(false) {
+            Some(req.to_string())
+        } else {
+            None
         }
     }
-}
 
-fn default_auto_check() -> bool {
-    true
+    /// Returns `true` if automatic update apply is allowed for `target_version` under the 24h retry cap.
+    pub fn can_auto_apply(&self, target_version: &str, now_ms: i64) -> bool {
+        if self.apply_attempt_version.as_deref() != Some(target_version) {
+            return true;
+        }
+        let elapsed = now_ms.saturating_sub(self.last_attempt_ms);
+        if elapsed >= APPLY_COOLDOWN_MS {
+            return true;
+        }
+        self.apply_attempts < MAX_APPLY_ATTEMPTS
+    }
+
+    /// Increments the persisted attempt counter before launching `--apply-update` or `.dmg` replacement.
+    pub fn record_apply_attempt(&mut self, target_version: &str, now_ms: i64) {
+        let expired = now_ms.saturating_sub(self.last_attempt_ms) >= APPLY_COOLDOWN_MS;
+        if self.apply_attempt_version.as_deref() != Some(target_version) || expired {
+            self.apply_attempt_version = Some(target_version.to_string());
+            self.apply_attempts = 0;
+        }
+        self.apply_attempts = self.apply_attempts.saturating_add(1);
+        self.last_attempt_ms = now_ms;
+    }
+
+    /// Stores the latest error message for display on the blocking update screen.
+    pub fn record_apply_error(&mut self, err: &str) {
+        self.last_apply_error = Some(err.to_string());
+    }
+
+    /// Resets anti-loop retry counters (called when up-to-date or when user clicks "Thử lại").
+    pub fn clear_apply_errors(&mut self) {
+        self.apply_attempt_version = None;
+        self.apply_attempts = 0;
+        self.last_attempt_ms = 0;
+        self.last_apply_error = None;
+    }
 }
 
 /// Metadata for a single platform binary listed inside `latest.json`.
@@ -103,7 +184,22 @@ pub enum UpdateCheckOutcome {
     Ready(ReadyUpdate),
 }
 
-/// UI-facing auto-updater state displayed in the top banner and Settings -> System tab.
+/// Result of an enforced version check including persisted floor fallback when offline.
+#[derive(Debug, Clone)]
+pub enum EnforcedCheckOutcome {
+    UpToDate {
+        latest_version: String,
+    },
+    Ready(ReadyUpdate),
+    BlockedUnsupported {
+        required_version: String,
+        release_url: String,
+        error: String,
+    },
+    CheckError(String),
+}
+
+/// UI-facing auto-updater state displayed in the startup gate, top banner, and Settings -> System tab.
 #[derive(Debug, Clone, Default)]
 pub enum UpdateUiStatus {
     #[default]
@@ -115,6 +211,11 @@ pub enum UpdateUiStatus {
     Ready(ReadyUpdate),
     Applying {
         version: String,
+    },
+    BlockedUnsupported {
+        required_version: String,
+        release_url: String,
+        error: String,
     },
     UpToDate {
         checked_version: String,
@@ -257,40 +358,54 @@ pub fn is_valid_official_asset_url(raw_url: &str, expected_version: &str) -> boo
     validate_asset_url_with_policy(raw_url, &clean_ver, &OriginPolicy::GitHubOfficial).is_ok()
 }
 
-/// Checks `latest.json`, compares SemVer against `version::APP_VERSION`, and downloads/verifies
-/// the update binary into `<data_dir>/updates/<version>/` when a newer version is available.
-///
-/// # Arguments
-/// * `data_dir` - Application data directory (`%LOCALAPPDATA%\ZaloLite` or macOS equivalent).
-/// * `on_downloading` - Callback invoked with the target version string before download starts.
-///
-/// # Errors
-/// Returns a Vietnamese error message on network failure, invalid manifest, disallowed URL,
-/// size mismatch, or SHA-256 verification failure.
-pub fn check_and_stage_update<F>(
-    data_dir: &Path,
-    mut on_downloading: F,
-) -> Result<UpdateCheckOutcome, String>
-where
-    F: FnMut(&str),
-{
-    let (manifest_url, policy) = resolve_manifest_url_and_policy()?;
-    let agent = build_update_http_agent()?;
+/// Returns `true` when mandatory auto-update checks are active (all release builds, plus debug
+/// builds when `ZALO_LITE_UPDATE_MANIFEST_URL` is explicitly configured for local testing).
+pub fn is_auto_update_enforced() -> bool {
+    !cfg!(debug_assertions) || std::env::var_os(ENV_MANIFEST_OVERRIDE).is_some()
+}
 
-    let manifest_bytes = download_bytes_bounded(&agent, &manifest_url, MAX_MANIFEST_BYTES, &policy)?;
+/// Clears anti-loop apply attempt counters when the user explicitly clicks "Thử lại".
+pub fn reset_apply_attempts(data_dir: &Path) {
+    let mut prefs = load_preferences(data_dir);
+    prefs.clear_apply_errors();
+    let _ = save_preferences(data_dir, &prefs);
+}
+
+/// Resolves the official release page URL from a manifest, falling back to [`DEFAULT_RELEASES_URL`].
+fn safe_release_url(raw: &str) -> String {
+    if raw.starts_with("https://github.com/iamlocnguyen/zalo-lite/") {
+        raw.to_string()
+    } else {
+        DEFAULT_RELEASES_URL.to_string()
+    }
+}
+
+/// Fetches and validates `latest.json` using short startup-friendly timeouts (3s connect / 5s read).
+fn fetch_and_validate_manifest() -> Result<(LatestManifest, String, OriginPolicy), String> {
+    let (manifest_url, policy) = resolve_manifest_url_and_policy()?;
+    let probe_agent = build_manifest_probe_agent()?;
+    let manifest_bytes =
+        download_bytes_bounded(&probe_agent, &manifest_url, MAX_MANIFEST_BYTES, &policy)?;
     let manifest: LatestManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("Không đọc được thông tin bản cập nhật: {e}"))?;
 
     let (maj, min, pat) = version::parse_semver(&manifest.version)
         .ok_or_else(|| format!("Phiên bản cập nhật không hợp lệ: {}", manifest.version))?;
     let clean_ver = format!("{maj}.{min}.{pat}");
+    Ok((manifest, clean_ver, policy))
+}
 
-    if !version::is_newer_version(&clean_ver, version::APP_VERSION)? {
-        return Ok(UpdateCheckOutcome::UpToDate {
-            latest_version: clean_ver,
-        });
-    }
-
+/// Downloads and verifies the platform binary described by `manifest` into `<data_dir>/updates/<ver>/`.
+fn stage_manifest_asset<F>(
+    data_dir: &Path,
+    manifest: &LatestManifest,
+    clean_ver: &str,
+    policy: &OriginPolicy,
+    mut on_downloading: F,
+) -> Result<ReadyUpdate, String>
+where
+    F: FnMut(&str),
+{
     let platform_key = current_platform_key();
     let asset = manifest
         .assets
@@ -304,38 +419,140 @@ where
         ));
     }
     let expected_sha = normalize_sha256_hex(&asset.sha256)?;
-    validate_asset_url_with_policy(&asset.url, &clean_ver, &policy)?;
+    validate_asset_url_with_policy(&asset.url, clean_ver, policy)?;
 
-    let stage_folder = data_dir.join("updates").join(&clean_ver);
+    let stage_folder = data_dir.join("updates").join(clean_ver);
     fs::create_dir_all(&stage_folder)
         .map_err(|e| format!("Không tạo được thư mục tải cập nhật: {e}"))?;
     let staged_path = stage_folder.join(staged_filename());
 
     if !verify_existing_file(&staged_path, asset.size, &expected_sha) {
-        on_downloading(&clean_ver);
-        download_file_verified(&agent, &asset.url, asset.size, &expected_sha, &staged_path, &policy)?;
+        on_downloading(clean_ver);
+        let dl_agent = build_update_http_agent()?;
+        download_file_verified(&dl_agent, &asset.url, asset.size, &expected_sha, &staged_path, policy)?;
     }
-    prune_old_staged_updates(data_dir, &clean_ver);
+    prune_old_staged_updates(data_dir, clean_ver);
 
-    let release_url = if manifest.release_url.starts_with("https://github.com/iamlocnguyen/zalo-lite/") {
-        manifest.release_url
-    } else {
-        DEFAULT_RELEASES_URL.to_string()
-    };
-
-    Ok(UpdateCheckOutcome::Ready(ReadyUpdate {
-        version: clean_ver,
-        notes: manifest.notes,
-        release_url,
+    Ok(ReadyUpdate {
+        version: clean_ver.to_string(),
+        notes: manifest.notes.clone(),
+        release_url: safe_release_url(&manifest.release_url),
         staged_path,
         size: asset.size,
-    }))
+    })
+}
+
+/// Checks `latest.json`, compares SemVer against `version::APP_VERSION`, and downloads/verifies
+/// the update binary into `<data_dir>/updates/<version>/` when a newer version is available.
+///
+/// # Arguments
+/// * `data_dir` - Application data directory (`%LOCALAPPDATA%\ZaloLite` or macOS equivalent).
+/// * `on_downloading` - Callback invoked with the target version string before download starts.
+///
+/// # Errors
+/// Returns a Vietnamese error message on network failure, invalid manifest, disallowed URL,
+/// size mismatch, or SHA-256 verification failure.
+pub fn check_and_stage_update<F>(
+    data_dir: &Path,
+    on_downloading: F,
+) -> Result<UpdateCheckOutcome, String>
+where
+    F: FnMut(&str),
+{
+    let _guard = UPDATE_CHECK_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (manifest, clean_ver, policy) = fetch_and_validate_manifest()?;
+
+    if !version::is_newer_version(&clean_ver, version::APP_VERSION)? {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            latest_version: clean_ver,
+        });
+    }
+
+    let ready = stage_manifest_asset(data_dir, &manifest, &clean_ver, &policy, on_downloading)?;
+    Ok(UpdateCheckOutcome::Ready(ready))
+}
+
+/// Executes the enforced update policy check used by the GUI startup gate, 6h background poller,
+/// and `--sync-now`:
+/// - On network error: fails open if no `required_version > APP_VERSION` is persisted; fails closed
+///   with `BlockedUnsupported` if an unsupported floor was already recorded.
+/// - On `manifest.version <= APP_VERSION`: clears any persisted floor/retry state and returns `UpToDate`.
+/// - On `manifest.version > APP_VERSION`: persists `required_version` immediately, notifies the caller
+///   via `on_update_detected(ver)` before downloading, stages & verifies the binary, and returns
+///   `Ready` or `BlockedUnsupported` on download/verification failure.
+pub fn run_enforced_update_check<F>(data_dir: &Path, mut on_update_detected: F) -> EnforcedCheckOutcome
+where
+    F: FnMut(&str),
+{
+    let _guard = UPDATE_CHECK_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let mut prefs = load_preferences(data_dir);
+    if prefs.normalize_for_current_version(version::APP_VERSION) {
+        let _ = save_preferences(data_dir, &prefs);
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (manifest, clean_ver, policy) = match fetch_and_validate_manifest() {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(req_ver) = prefs.has_unsupported_floor(version::APP_VERSION) {
+                return EnforcedCheckOutcome::BlockedUnsupported {
+                    required_version: req_ver.clone(),
+                    release_url: DEFAULT_RELEASES_URL.to_string(),
+                    error: format!(
+                        "Phiên bản hiện tại (v{}) không còn được hỗ trợ. Cần cập nhật lên v{req_ver}, nhưng không thể kết nối máy chủ: {err}",
+                        version::APP_VERSION
+                    ),
+                };
+            }
+            return EnforcedCheckOutcome::CheckError(err);
+        }
+    };
+
+    let is_newer = match version::is_newer_version(&clean_ver, version::APP_VERSION) {
+        Ok(v) => v,
+        Err(err) => return EnforcedCheckOutcome::CheckError(err),
+    };
+
+    prefs.last_checked_ms = now_ms;
+    if !is_newer {
+        // Authoritative manifest confirms current version is supported (or a bad release was withdrawn).
+        prefs.required_version = None;
+        prefs.clear_apply_errors();
+        let _ = save_preferences(data_dir, &prefs);
+        return EnforcedCheckOutcome::UpToDate {
+            latest_version: clean_ver,
+        };
+    }
+
+    // Persist required_version as soon as the newer release is known so offline restarts stay blocked.
+    prefs.required_version = Some(clean_ver.clone());
+    let _ = save_preferences(data_dir, &prefs);
+    on_update_detected(&clean_ver);
+
+    let release_url = safe_release_url(&manifest.release_url);
+    match stage_manifest_asset(data_dir, &manifest, &clean_ver, &policy, |_| {}) {
+        Ok(ready) => EnforcedCheckOutcome::Ready(ready),
+        Err(err) => {
+            prefs.record_apply_error(&err);
+            let _ = save_preferences(data_dir, &prefs);
+            EnforcedCheckOutcome::BlockedUnsupported {
+                required_version: clean_ver,
+                release_url,
+                error: err,
+            }
+        }
+    }
 }
 
 /// Validates target write permissions, runs preflight checks on the staged binary, and launches
 /// the self-replacement process (Windows) or bundle updater (macOS).
 ///
-/// Never closes the running application if validation, `--self-check`, or spawn fails.
+/// Never closes the running application if validation, `--self-check --expect-version`, or spawn fails.
 pub fn prepare_and_launch_update(ready: &ReadyUpdate) -> Result<UpdateApplyOutcome, String> {
     if !ready.staged_path.is_file() {
         return Err("Tệp cập nhật đã tải không còn tồn tại. Vui lòng kiểm tra lại.".to_string());
@@ -346,7 +563,7 @@ pub fn prepare_and_launch_update(ready: &ReadyUpdate) -> Result<UpdateApplyOutco
         let target_exe = std::env::current_exe()
             .map_err(|e| format!("Không xác định được đường dẫn ứng dụng hiện tại: {e}"))?;
         preflight_writable_target(&target_exe)?;
-        run_staged_self_check(&ready.staged_path)?;
+        run_staged_self_check(&ready.staged_path, &ready.version)?;
 
         let staged_dir = ready
             .staged_path
@@ -431,6 +648,21 @@ fn resolve_manifest_url_and_policy() -> Result<(String, OriginPolicy), String> {
     }
 
     Err("URL manifest cập nhật ngoài vùng cho phép.".to_string())
+}
+
+/// Builds a short-timeout `ureq::Agent` for fetching `latest.json` during the startup gate
+/// so offline/bad networks fail over promptly without blocking binary downloads.
+fn build_manifest_probe_agent() -> Result<ureq::Agent, String> {
+    let tls = native_tls::TlsConnector::builder()
+        .build()
+        .map_err(|e| format!("Khởi tạo TLS kiểm tra cập nhật thất bại: {e}"))?;
+    Ok(ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(tls))
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(3))
+        .timeout_read(Duration::from_secs(5))
+        .timeout_write(Duration::from_secs(5))
+        .build())
 }
 
 /// Builds a blocking `ureq::Agent` using the OS TLS stack (`native-tls`) and manual redirects
@@ -753,14 +985,15 @@ fn preflight_writable_target(target_exe: &Path) -> Result<(), String> {
     }
 }
 
-/// Runs `<staged_exe> --self-check` with a bounded timeout before closing the live app
-/// to guarantee the downloaded binary is runnable on this machine and not corrupted/blocked.
+/// Runs `<staged_exe> --self-check --expect-version=<expected_version>` with a bounded timeout
+/// before closing the live app to guarantee the downloaded binary is runnable and matches version.
 #[cfg(windows)]
-fn run_staged_self_check(staged_exe: &Path) -> Result<(), String> {
+fn run_staged_self_check(staged_exe: &Path, expected_version: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut child = Command::new(staged_exe)
         .arg("--self-check")
+        .arg(format!("--expect-version={expected_version}"))
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -837,6 +1070,9 @@ fn apply_windows_update_and_relaunch(old_pid: u32, target_exe: &Path) -> Result<
         .arg("--cleanup-update")
         .arg(&current_staged)
         .current_dir(launch_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Đã cập nhật xong nhưng không tự mở lại được Zalo Lite: {e}"))?;
 

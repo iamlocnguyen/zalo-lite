@@ -46,6 +46,16 @@ impl BackendProcess {
         self.engine.mark_explicit_quit();
     }
 
+    /// Returns `true` while a `syncMessages` batch is actively running.
+    pub fn is_sync_in_flight(&self) -> bool {
+        self.engine.is_sync_in_flight()
+    }
+
+    /// Disconnects Zalo WebSocket and cancels background sync when an older app is blocked.
+    pub fn stop_for_unsupported_version(&self) {
+        self.engine.stop_for_unsupported_version();
+    }
+
     /// Releases idle SQLite page-cache memory when hiding the UI to System Tray.
     pub fn shrink_memory(&self) {
         self.engine.shrink_memory();
@@ -103,8 +113,21 @@ impl ApiClient {
         self.engine.trigger_resync()
     }
 
-    /// Runs Zalo's full E2EE `syncMessages` protocol (default 14 days) and commits batches to SQLite.
+    /// Runs Zalo's full A-Z E2EE `syncMessages` (`from_ms = 0`) + Cloud + group backfill into SQLite.
     /// Returns `(conversations, saved_new_messages, total_fetched_messages, batch_errors)`.
+    pub fn sync_all_messages(&self) -> Result<(usize, usize, usize, usize), String> {
+        let s = self.engine.sync_all_messages()?;
+        Ok((
+            s.conversations,
+            s.saved_new_messages,
+            s.total_fetched_messages,
+            s.batch_errors,
+        ))
+    }
+
+    /// Runs Zalo's standard E2EE `syncMessages` protocol (`days <= 0` syncs all A-Z) and commits to SQLite.
+    /// Returns `(conversations, saved_new_messages, total_fetched_messages, batch_errors)`.
+    #[allow(dead_code)]
     pub fn sync_recent_messages(&self, days: i32) -> Result<(usize, usize, usize, usize), String> {
         let s = self.engine.sync_recent_messages(days)?;
         Ok((

@@ -22,8 +22,10 @@ use crate::zalo::crypto::decode_ws_event_data;
 use crate::zalo::dpapi::data_dir;
 use crate::zalo::store::{ChatStore, IncomingMessage};
 
-/// Maximum pages fetched per `requestOldMessages` cycle to cover busy multi-hour backlogs safely.
-const MAX_OLD_MSG_PAGES: u32 = 40;
+/// Default max pages fetched per startup `requestOldMessages` cycle.
+const DEFAULT_OLD_MSG_PAGES: u32 = 40;
+/// Expanded page cap when the user triggers a full resync (`ws_force_resync`).
+const FULL_OLD_MSG_PAGES: u32 = 200;
 /// Timeout after which an unanswered `cmd 510/511` batch unlocks `in_flight` so future resyncs are not blocked.
 const RESYNC_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -429,6 +431,7 @@ pub fn spawn_zalo_ws_listener(
                     let mut resync_seq: u64 = 0;
                     let mut user_pages: u32 = 0;
                     let mut group_pages: u32 = 0;
+                    let mut active_old_msg_cap: u32 = DEFAULT_OLD_MSG_PAGES;
                     let mut user_in_flight = false;
                     let mut group_in_flight = false;
                     let mut last_ping = Instant::now();
@@ -505,9 +508,10 @@ pub fn spawn_zalo_ws_listener(
                                 backfill_due = false;
                                 backfill_deferred = true;
                             }
-                            if startup_backfill.swap(false, Ordering::AcqRel)
-                                || force_resync.swap(false, Ordering::AcqRel)
-                            {
+                            if force_resync.swap(false, Ordering::AcqRel) {
+                                backfill_deferred = true;
+                                active_old_msg_cap = FULL_OLD_MSG_PAGES;
+                            } else if startup_backfill.swap(false, Ordering::AcqRel) {
                                 backfill_deferred = true;
                             }
                         }
@@ -571,7 +575,7 @@ pub fn spawn_zalo_ws_listener(
                                             (&mut user_pages, &mut user_in_flight)
                                         };
                                         if let Some(cursor) = next_cursor {
-                                            if *page_counter < MAX_OLD_MSG_PAGES {
+                                            if *page_counter < active_old_msg_cap {
                                                 *page_counter += 1;
                                                 let req_id = format!("req_{resync_seq}");
                                                 resync_seq = resync_seq.wrapping_add(1);
@@ -589,7 +593,7 @@ pub fn spawn_zalo_ws_listener(
                                                 }
                                             } else {
                                                 ws_log_error(&format!(
-                                                    "cmd={cmd} reached page cap ({MAX_OLD_MSG_PAGES}) while more=1"
+                                                    "cmd={cmd} reached page cap ({active_old_msg_cap}) while more=1"
                                                 ));
                                                 *in_flight = false;
                                             }
@@ -1149,7 +1153,12 @@ fn process_ws_message_list(
             }
             continue;
         }
-        if let Some(inc) = normalize_ws_message(raw_msg, is_group, &session.uid) {
+        if let Some(inc) = normalize_ws_message_with_aliases(
+            raw_msg,
+            is_group,
+            &session.uid,
+            &session.self_aliases,
+        ) {
             let save_res = store
                 .lock()
                 .map_err(|_| "DB lock poisoned".to_string())
@@ -1177,7 +1186,19 @@ fn process_ws_message_list(
     (saved_count, skipped_count)
 }
 
-fn resolve_thread_id(raw: &Value, is_group: bool, own_uid: &str) -> String {
+fn is_self_id(id: &str, own_uid: &str, self_aliases: &[String]) -> bool {
+    let trimmed = id.trim();
+    trimmed == "0"
+        || (!own_uid.is_empty() && trimmed == own_uid)
+        || self_aliases.iter().any(|a| a == trimmed)
+}
+
+fn resolve_thread_id(
+    raw: &Value,
+    is_group: bool,
+    own_uid: &str,
+    self_aliases: &[String],
+) -> String {
     let uid_from = value_to_string(raw.get("uidFrom")).unwrap_or_default();
     let id_to = value_to_string(raw.get("idTo")).unwrap_or_default();
     if is_group {
@@ -1186,9 +1207,9 @@ fn resolve_thread_id(raw: &Value, is_group: bool, own_uid: &str) -> String {
         } else {
             uid_from
         }
-    } else if uid_from == "0" || uid_from == own_uid {
-        // Normalize self-sent "Cloud của tôi" echoes (`idTo` = "0", empty, or `own_uid`) to `own_uid`.
-        if id_to.is_empty() || id_to == "0" || id_to == own_uid {
+    } else if is_self_id(&uid_from, own_uid, self_aliases) {
+        // Normalize self-sent "Cloud của tôi" echoes (`idTo` = "0", empty, or own alias) to `own_uid`.
+        if id_to.is_empty() || is_self_id(&id_to, own_uid, self_aliases) {
             own_uid.to_string()
         } else {
             id_to
@@ -1200,10 +1221,25 @@ fn resolve_thread_id(raw: &Value, is_group: bool, own_uid: &str) -> String {
 
 /// Normalizes a raw Zalo WS message JSON object into `IncomingMessage`.
 pub fn normalize_ws_message(raw: &Value, is_group: bool, own_uid: &str) -> Option<IncomingMessage> {
-    let msg_id = value_to_string(raw.get("msgId"))?;
+    normalize_ws_message_with_aliases(raw, is_group, own_uid, &[])
+}
+
+/// Normalizes a raw Zalo WS message JSON object into `IncomingMessage`, recognizing any
+/// `send2me` self-aliases alongside `own_uid` so Cloud echoes consolidate into one thread.
+pub fn normalize_ws_message_with_aliases(
+    raw: &Value,
+    is_group: bool,
+    own_uid: &str,
+    self_aliases: &[String],
+) -> Option<IncomingMessage> {
+    let msg_id = value_to_string(raw.get("msgId"))
+        .filter(|s| !s.is_empty() && s != "0")
+        .or_else(|| {
+            value_to_string(raw.get("globalMsgId")).filter(|s| !s.is_empty() && s != "0")
+        })?;
     let cli_msg_id = value_to_string(raw.get("cliMsgId")).unwrap_or_default();
     let uid_from = value_to_string(raw.get("uidFrom")).unwrap_or_default();
-    let is_self = uid_from == "0" || uid_from == own_uid;
+    let is_self = is_self_id(&uid_from, own_uid, self_aliases);
     let sender_id = if is_self {
         own_uid.to_string()
     } else {
@@ -1214,7 +1250,7 @@ pub fn normalize_ws_message(raw: &Value, is_group: bool, own_uid: &str) -> Optio
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let thread_id = resolve_thread_id(raw, is_group, own_uid);
+    let thread_id = resolve_thread_id(raw, is_group, own_uid, self_aliases);
     if thread_id.is_empty() {
         return None;
     }
@@ -1267,6 +1303,7 @@ pub fn normalize_ws_message(raw: &Value, is_group: bool, own_uid: &str) -> Optio
         file_name,
         deleted: false,
         quote,
+        attachments: Vec::new(),
         msg_type,
         ttl,
         raw_json: "{}".to_string(),
@@ -1325,6 +1362,7 @@ fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
         file_name: inc.file_name.clone(),
         deleted: inc.deleted,
         quote: inc.quote.clone(),
+        attachments: inc.attachments.clone(),
         reactions: Vec::new(),
     }
 }

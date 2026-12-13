@@ -53,14 +53,13 @@ pub enum SettingsAction {
     AddQuickMessage(String, String),
     RemoveQuickMessage(i64),
     SyncContacts,
-    SyncRecent14Days,
+    SyncAllMessages,
     RefreshLabels,
     CreateDesktopShortcut,
     ToggleNotifSound(bool),
     ChangeTheme(ThemeMode),
     CheckForUpdates,
     ApplyReadyUpdate,
-    ToggleAutoUpdate(bool),
     OpenReleasesPage(String),
     Logout,
     QuitApp,
@@ -74,7 +73,6 @@ pub fn render_settings_modal(
     state: &mut SettingsModalState,
     quick_messages: &[QuickMessageItem],
     mute_notif_sound: bool,
-    auto_update_enabled: bool,
     update_status: &UpdateUiStatus,
 ) -> Vec<SettingsAction> {
     let mut actions = Vec::new();
@@ -409,8 +407,8 @@ pub fn render_settings_modal(
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if theme::primary_button(ui, p, "Đồng bộ 14 ngày từ điện thoại").clicked() {
-                            actions.push(SettingsAction::SyncRecent14Days);
+                        if theme::primary_button(ui, p, "Đồng bộ tất cả từ A-Z").clicked() {
+                            actions.push(SettingsAction::SyncAllMessages);
                         }
                         if theme::secondary_button(ui, p, "Đồng bộ danh bạ & nhóm").clicked() {
                             actions.push(SettingsAction::SyncContacts);
@@ -434,13 +432,13 @@ pub fn render_settings_modal(
                             .small()
                             .color(p.subtext),
                     );
-                    let mut auto_upd = auto_update_enabled;
-                    if ui
-                        .checkbox(&mut auto_upd, "Tự động kiểm tra bản cập nhật mới")
-                        .changed()
-                    {
-                        actions.push(SettingsAction::ToggleAutoUpdate(auto_upd));
-                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "Zalo Lite mặc định tự động cập nhật lên bản mới nhất. Các phiên bản cũ không còn được hỗ trợ.",
+                        )
+                        .small()
+                        .color(p.subtext),
+                    );
                     ui.add_space(4.0);
                     match update_status {
                         UpdateUiStatus::Idle => {
@@ -481,16 +479,13 @@ pub fn render_settings_modal(
                             }
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                if theme::primary_button(ui, p, "Cập nhật & khởi động lại").clicked() {
+                                if theme::primary_button(ui, p, "Cập nhật ngay").clicked() {
                                     actions.push(SettingsAction::ApplyReadyUpdate);
                                 }
                                 if theme::secondary_button(ui, p, "Trang phát hành").clicked() {
                                     actions.push(SettingsAction::OpenReleasesPage(
                                         ready.release_url.clone(),
                                     ));
-                                }
-                                if theme::secondary_button(ui, p, "Kiểm tra lại").clicked() {
-                                    actions.push(SettingsAction::CheckForUpdates);
                                 }
                             });
                         }
@@ -500,6 +495,31 @@ pub fn render_settings_modal(
                                     .small()
                                     .color(p.primary),
                             );
+                        }
+                        UpdateUiStatus::BlockedUnsupported {
+                            required_version,
+                            release_url,
+                            error,
+                        } => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Bản hiện tại không còn được hỗ trợ (cần v{required_version}): {error}"
+                                ))
+                                .small()
+                                .color(p.danger),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let label = format!("Cập nhật lên v{required_version}");
+                                if theme::primary_button(ui, p, &label).clicked() {
+                                    actions.push(SettingsAction::CheckForUpdates);
+                                }
+                                if theme::secondary_button(ui, p, "Mở trang Releases").clicked() {
+                                    actions.push(SettingsAction::OpenReleasesPage(
+                                        release_url.clone(),
+                                    ));
+                                }
+                            });
                         }
                         UpdateUiStatus::UpToDate { checked_version } => {
                             ui.horizontal_wrapped(|ui| {

@@ -93,6 +93,22 @@ pub struct ReactionCount {
     pub count: i32,
 }
 
+/// Single attachment item stored in `messages.attachments_json` for multi-photo/file messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentItem {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub thumb: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub text: String,
+}
+
 /// Normalized chat message.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +141,8 @@ pub struct ChatMessage {
     pub deleted: bool,
     #[serde(default)]
     pub quote: Option<QuoteInfo>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentItem>,
     #[serde(default)]
     pub reactions: Vec<ReactionCount>,
 }

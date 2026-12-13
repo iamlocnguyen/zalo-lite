@@ -440,9 +440,15 @@ impl ZaloEngine {
         self.sync_cancel.store(true, Ordering::Release);
     }
 
+    /// Runs Zalo's full A-Z E2EE `syncMessages` (`from_ms = 0`), plus Cloud & group server
+    /// history pagination (`/api/cm/getoldv2`) and extended WS `cmd 510` backfill.
+    pub fn sync_all_messages(&self) -> Result<SyncV2Summary, String> {
+        self.run_sync_since_ms(0, Duration::from_secs(120), false)
+    }
+
     /// Runs Zalo's standard E2EE `syncMessages` (`cmd 590/591/592` + `libzproto` WASM + `ruzstd` +
-    /// `/api/gid/decrypt`) for the last `days` calendar days, saving every batch into `chat.db`.
-    /// Never returns fake success when WS is offline or phone confirmation fails.
+    /// `/api/gid/decrypt`) for the last `days` calendar days (`<= 0` syncs all history A-Z), saving
+    /// every batch into `chat.db`. Never returns fake success when WS is offline or phone fails.
     pub fn sync_recent_messages(&self, days: i32) -> Result<SyncV2Summary, String> {
         self.run_sync_since_ms(sync::default_from_ms(days), Duration::from_secs(120), false)
     }
@@ -512,7 +518,7 @@ impl ZaloEngine {
         self.sync_cancel.store(false, Ordering::Release);
 
         let cache_dir = data_dir().join("zproto_cache");
-        let summary = sync::sync_messages_since_ms(
+        let mut summary = sync::sync_messages_since_ms(
             &self.http,
             &sess,
             &self.ws_hub,
@@ -535,9 +541,11 @@ impl ZaloEngine {
                     SyncProgressEvent::PhoneConfirmed if !quiet => {
                         Some("Điện thoại đã xác nhận! Đang chuẩn bị dữ liệu tin nhắn...".to_string())
                     }
-                    SyncProgressEvent::ConversationsFound(total) if !quiet => {
-                        Some(format!("Tìm thấy {total} hội thoại gần đây. Đang kéo tin nhắn..."))
-                    }
+                    SyncProgressEvent::ConversationsFound(total) if !quiet => Some(if from_ms <= 0 {
+                        format!("Tìm thấy {total} hội thoại từ đầu đến nay. Đang kéo toàn bộ tin nhắn...")
+                    } else {
+                        format!("Tìm thấy {total} hội thoại gần đây. Đang kéo tin nhắn...")
+                    }),
                     SyncProgressEvent::BatchProgress {
                         done_convs,
                         total_convs,
@@ -559,12 +567,71 @@ impl ZaloEngine {
         if !quiet || summary.saved_new_messages > 0 {
             let _ = self.sync_contacts();
         }
-        let _ = self.sync_cloud_messages();
+        if let Ok((_, cloud_saved)) = self.sync_cloud_messages() {
+            summary.saved_new_messages += cloud_saved;
+        }
+        if from_ms <= 0 && !quiet && !self.sync_cancel.load(Ordering::Relaxed) {
+            self.backfill_all_group_histories(&sess, &mut summary);
+        }
         if !quiet {
             self.ws_force_resync.store(true, Ordering::Release);
+            if let Ok(db) = self.store.lock() {
+                db.checkpoint_truncate();
+            }
         }
         self.emit_event(UiEvent::ContactsSynced);
         Ok(summary)
+    }
+
+    /// Paginates server-stored group histories (`/api/cm/getrecentv2` + `/api/cm/getoldv2`)
+    /// sequentially after a full A-Z sync to catch group messages beyond the phone `cmd 590` window.
+    fn backfill_all_group_histories(&self, sess: &ZaloSession, summary: &mut SyncV2Summary) {
+        let group_ids: Vec<String> = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|db| db.list_all_conversation_ids(&sess.uid).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(tt, tid)| if tt == 1 { Some(tid) } else { None })
+            .collect();
+        let total_groups = group_ids.len();
+        if total_groups == 0 {
+            return;
+        }
+
+        for (idx, gid) in group_ids.iter().enumerate() {
+            if self.sync_cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            self.emit_event(UiEvent::SyncProgress(Some(format!(
+                "Đang rà lịch sử nhóm trên server ({}/{total_groups})...",
+                idx + 1
+            ))));
+            let res = account::fetch_group_history_pages(&self.http, sess, gid, 15, |page| {
+                if self.sync_cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let max_ts = page.iter().map(|m| m.ts).max().unwrap_or(0);
+                let touches = [(1, gid.clone(), max_ts)];
+                let saved_now = self
+                    .store
+                    .lock()
+                    .ok()
+                    .and_then(|mut db| db.save_synced_batch(&sess.uid, &touches, page).ok())
+                    .unwrap_or(0);
+                summary.total_fetched_messages += page.len();
+                summary.saved_new_messages += saved_now;
+                if saved_now > 0 {
+                    self.emit_event(UiEvent::ContactsSynced);
+                }
+                // Stop paginating this group once an entire 50-msg page is already in SQLite.
+                saved_now > 0
+            });
+            if let Err(err) = res {
+                sync::session::ws_log_sync_err(&format!("[sync] group getoldv2 skipped gid={gid}: {err}"));
+            }
+        }
     }
 
     pub fn require_session(&self) -> Result<ZaloSession, String> {
@@ -692,6 +759,7 @@ impl ZaloEngine {
             file_name: String::new(),
             deleted: false,
             quote: quote_info.clone(),
+            attachments: Vec::new(),
             msg_type: "webchat".to_string(),
             ttl: 0,
             raw_json: "{}".to_string(),
@@ -715,6 +783,7 @@ impl ZaloEngine {
             file_name: String::new(),
             deleted: false,
             quote: quote_info,
+            attachments: Vec::new(),
             reactions: Vec::new(),
         };
         // Push immediately to egui so sent messages appear without reopening the app.
@@ -761,6 +830,7 @@ impl ZaloEngine {
             file_name: clean_name.clone(),
             deleted: false,
             quote: None,
+            attachments: Vec::new(),
             msg_type: "chat.photo".to_string(),
             ttl: 0,
             raw_json: "{}".to_string(),
@@ -784,6 +854,7 @@ impl ZaloEngine {
             file_name: clean_name,
             deleted: false,
             quote: None,
+            attachments: Vec::new(),
             reactions: Vec::new(),
         };
         self.emit_event(UiEvent::IncomingMessage {
@@ -840,6 +911,7 @@ impl ZaloEngine {
             file_name: clean_name.clone(),
             deleted: false,
             quote: None,
+            attachments: Vec::new(),
             msg_type: "share.file".to_string(),
             ttl: 0,
             raw_json: "{}".to_string(),
@@ -864,6 +936,7 @@ impl ZaloEngine {
                 file_name: clean_name.clone(),
                 deleted: false,
                 quote: None,
+                attachments: Vec::new(),
                 reactions: Vec::new(),
             },
             live: true,
@@ -960,7 +1033,7 @@ impl ZaloEngine {
 
     pub fn send_typing(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
         let sess = self.require_session()?;
-        if thread_type == 0 && thread_id.trim() == sess.uid {
+        if thread_type == 0 && sess.is_self_alias(thread_id) {
             return Ok(());
         }
         messaging::send_typing(&self.http, &sess, thread_type, thread_id)
@@ -1081,10 +1154,16 @@ impl ZaloEngine {
         let count = messaging::forward_message(&self.http, &sess, &meta.text, dst_type, dst_ids)?;
         let ts = chrono::Utc::now().timestamp_millis();
         for (idx, dst_id) in dst_ids.iter().enumerate() {
+            // Consolidate forwarded copies targeting any self alias (`send2me_id`) under local `own_uid`.
+            let local_dst = if dst_type == 0 && sess.is_self_alias(dst_id) {
+                sess.uid.clone()
+            } else {
+                dst_id.clone()
+            };
             let fwd_id = format!("fwd-{ts}-{idx}");
             let inc = IncomingMessage {
                 thread_type: dst_type,
-                thread_id: dst_id.clone(),
+                thread_id: local_dst.clone(),
                 msg_id: fwd_id.clone(),
                 cli_msg_id: format!("{ts}{idx}"),
                 sender_id: sess.uid.clone(),
@@ -1098,6 +1177,7 @@ impl ZaloEngine {
                 file_name: String::new(),
                 deleted: false,
                 quote: None,
+                attachments: Vec::new(),
                 msg_type: "webchat".to_string(),
                 ttl: 0,
                 raw_json: "{}".to_string(),
@@ -1108,7 +1188,7 @@ impl ZaloEngine {
             self.emit_event(UiEvent::IncomingMessage {
                 message: ChatMessage {
                     thread_type: dst_type,
-                    thread_id: dst_id.clone(),
+                    thread_id: local_dst,
                     msg_id: fwd_id,
                     sender_id: sess.uid.clone(),
                     sender_name: "Bạn".to_string(),
@@ -1121,6 +1201,7 @@ impl ZaloEngine {
                     file_name: String::new(),
                     deleted: false,
                     quote: None,
+                    attachments: Vec::new(),
                     reactions: Vec::new(),
                 },
                 live: true,
@@ -1155,6 +1236,7 @@ impl ZaloEngine {
             file_name: String::new(),
             deleted: false,
             quote: None,
+            attachments: Vec::new(),
             msg_type: "chat.sticker".to_string(),
             ttl: 0,
             raw_json: "{}".to_string(),
@@ -1179,6 +1261,7 @@ impl ZaloEngine {
                 file_name: String::new(),
                 deleted: false,
                 quote: None,
+                attachments: Vec::new(),
                 reactions: Vec::new(),
             },
             live: true,
@@ -1208,6 +1291,7 @@ impl ZaloEngine {
             file_name: String::new(),
             deleted: false,
             quote: None,
+            attachments: Vec::new(),
             msg_type: "chat.recommended".to_string(),
             ttl: 0,
             raw_json: "{}".to_string(),
@@ -1232,6 +1316,7 @@ impl ZaloEngine {
                 file_name: String::new(),
                 deleted: false,
                 quote: None,
+                attachments: Vec::new(),
                 reactions: Vec::new(),
             },
             live: true,
@@ -1265,6 +1350,7 @@ impl ZaloEngine {
             file_name: String::new(),
             deleted: false,
             quote: None,
+            attachments: Vec::new(),
             msg_type: "chat.recommended".to_string(),
             ttl: 0,
             raw_json: "{}".to_string(),
@@ -1289,6 +1375,7 @@ impl ZaloEngine {
                 file_name: String::new(),
                 deleted: false,
                 quote: None,
+                attachments: Vec::new(),
                 reactions: Vec::new(),
             },
             live: true,
@@ -1448,7 +1535,7 @@ impl ZaloEngine {
 
     pub fn remove_friend(&self, user_id: &str) -> Result<(), String> {
         let sess = self.require_session()?;
-        if user_id.trim() == sess.uid {
+        if sess.is_self_alias(user_id) {
             return Err("Không thể hủy kết bạn với Cloud của tôi.".to_string());
         }
         friends::remove_friend(&self.http, &sess, user_id)
@@ -1456,7 +1543,7 @@ impl ZaloEngine {
 
     pub fn set_block_user(&self, user_id: &str, blocked: bool) -> Result<(), String> {
         let sess = self.require_session()?;
-        if user_id.trim() == sess.uid {
+        if sess.is_self_alias(user_id) {
             return Err("Không thể chặn Cloud của tôi.".to_string());
         }
         friends::set_block_user(&self.http, &sess, user_id, blocked)
@@ -1464,7 +1551,7 @@ impl ZaloEngine {
 
     pub fn change_friend_alias(&self, user_id: &str, alias: &str) -> Result<(), String> {
         let sess = self.require_session()?;
-        if user_id.trim() == sess.uid {
+        if sess.is_self_alias(user_id) {
             return Err("Không thể đổi tên gợi nhớ cho Cloud của tôi.".to_string());
         }
         friends::change_friend_alias(&self.http, &sess, user_id, alias)?;
@@ -1555,6 +1642,24 @@ impl ZaloEngine {
             }
         }
         Ok((tid, count))
+    }
+
+    /// Returns `true` while an explicit or background message sync (`cmd 590`) is running.
+    pub fn is_sync_in_flight(&self) -> bool {
+        self.sync_in_flight.load(Ordering::Acquire)
+    }
+
+    /// Disconnects WebSocket and cancels active sync/QR flows when the current binary is blocked
+    /// as unsupported, keeping SQLite open in case a retry clears the block.
+    pub fn stop_for_unsupported_version(&self) {
+        self.sync_cancel.store(true, Ordering::Release);
+        self.qr_cancel.store(true, Ordering::Relaxed);
+        self.stop_ws();
+        self.emit_state(
+            "disconnected",
+            "Phiên bản hiện tại không còn được hỗ trợ. Vui lòng cập nhật.",
+            None,
+        );
     }
 
     /// Asks SQLite to release idle page-cache memory (e.g. when hidden to System Tray).

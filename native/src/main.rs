@@ -172,8 +172,8 @@ fn main() -> Result<(), String> {
 
     // Optional headless verification mode (`--self-check`) for Step 5 live checks (DPAPI, crypto, SQLite).
     if std::env::args().any(|a| a == "--self-check") {
-        run_self_check();
-        return Ok(());
+        let expect_ver = parse_expect_version_arg();
+        return run_self_check(expect_ver.as_deref());
     }
     if let Some(update_res) = updater::maybe_handle_cli_update_mode() {
         return update_res;
@@ -222,12 +222,6 @@ fn main() -> Result<(), String> {
 
         let (tx, rx) = mpsc::channel();
         let notify_state = Arc::new(Mutex::new(SharedNotifyState::default()));
-        spawn_ws_listener(
-            api.clone(),
-            tx.clone(),
-            ctx.clone(),
-            Arc::clone(&notify_state),
-        );
 
         ZaloLiteApp::new(
             backend_proc,
@@ -240,6 +234,74 @@ fn main() -> Result<(), String> {
             palette,
         )
     })
+}
+
+/// Parses optional `--expect-version=<X.Y.Z>` or `--expect-version <X.Y.Z>` CLI argument.
+fn parse_expect_version_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(rest) = arg.strip_prefix("--expect-version=") {
+            return Some(rest.trim().to_string());
+        }
+        if arg == "--expect-version" {
+            return args.next().map(|s| s.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Runs an enforced update check on a background worker thread and maps the outcome into `UiEvent::UpdateStatus`.
+///
+/// Returns `true` when the manifest was reached cleanly (`UpToDate` or `Ready`).
+fn emit_enforced_update_check(
+    data_dir: &std::path::Path,
+    tx: &Sender<UiEvent>,
+    ctx: &egui::Context,
+) -> bool {
+    let tx_dl = tx.clone();
+    let ctx_dl = ctx.clone();
+    let outcome = updater::run_enforced_update_check(data_dir, |ver| {
+        let _ = tx_dl.send(UiEvent::UpdateStatus(
+            updater::UpdateUiStatus::Downloading {
+                version: ver.to_string(),
+            },
+        ));
+        ctx_dl.request_repaint();
+    });
+    let (status, reached) = match outcome {
+        updater::EnforcedCheckOutcome::UpToDate { latest_version } => (
+            updater::UpdateUiStatus::UpToDate {
+                checked_version: latest_version,
+            },
+            true,
+        ),
+        updater::EnforcedCheckOutcome::Ready(ready) => (updater::UpdateUiStatus::Ready(ready), true),
+        updater::EnforcedCheckOutcome::BlockedUnsupported {
+            required_version,
+            release_url,
+            error,
+        } => {
+            append_error_log(
+                "updater",
+                &format!("blocked unsupported (need v{required_version}): {error}"),
+            );
+            (
+                updater::UpdateUiStatus::BlockedUnsupported {
+                    required_version,
+                    release_url,
+                    error,
+                },
+                false,
+            )
+        }
+        updater::EnforcedCheckOutcome::CheckError(err) => {
+            append_error_log("updater", &format!("enforced check failed: {err}"));
+            (updater::UpdateUiStatus::Error(err), false)
+        }
+    };
+    let _ = tx.send(UiEvent::UpdateStatus(status));
+    ctx.request_repaint();
+    reached
 }
 
 /// Loads Windows Segoe UI (fallback Arial/Tahoma) + Segoe UI Symbol for emojis without bundling unused egui default fonts.
@@ -298,6 +360,27 @@ struct PendingPasteImage {
     width: u32,
     height: u32,
     texture: Option<egui::TextureHandle>,
+}
+
+/// Startup & runtime mandatory-update enforcement state for Option A1.
+#[derive(Clone)]
+enum StartupGate {
+    /// Initial bounded wait (`<= 4s`) before connecting Zalo WS on launch.
+    Checking { deadline: Instant },
+    /// Current version is supported (or offline with no known newer floor); normal app is unlocked.
+    Cleared,
+    /// Newer version detected/staged; auto-updating immediately (`countdown_until = None`) or
+    /// after a brief 5s non-cancellable countdown while the user has the window open.
+    Enforcing {
+        target_version: String,
+        countdown_until: Option<Instant>,
+    },
+    /// Old version is unsupported and automatic update could not complete (e.g. read-only dir / retry cap).
+    BlockedUnsupported {
+        required_version: String,
+        release_url: String,
+        error: String,
+    },
 }
 
 struct ZaloLiteApp {
@@ -431,13 +514,16 @@ struct ZaloLiteApp {
     theme_mode: ThemeMode,
     palette: ThemePalette,
 
-    // Auto-updater state (background manifest check + banner + Settings -> System)
+    // Auto-updater state (startup gate + background 6h enforcement + Settings -> System)
+    backend_started: bool,
+    startup_gate: StartupGate,
+    pending_auto_apply: Option<updater::ReadyUpdate>,
     update_status: updater::UpdateUiStatus,
     update_prefs: updater::UpdatePreferences,
-    update_banner_dismissed: bool,
     update_in_flight: bool,
     update_apply_in_flight: bool,
     update_check_manual: bool,
+    update_online_verified: bool,
 }
 
 impl ZaloLiteApp {
@@ -508,64 +594,47 @@ impl ZaloLiteApp {
         };
 
         let update_data_dir = zalo::dpapi::data_dir();
-        let update_prefs = updater::load_preferences(&update_data_dir);
-        let auto_update_enabled = update_prefs.auto_check
-            && (!cfg!(debug_assertions)
-                || std::env::var_os("ZALO_LITE_UPDATE_MANIFEST_URL").is_some());
-        if auto_update_enabled {
+        let mut update_prefs = updater::load_preferences(&update_data_dir);
+        if update_prefs.normalize_for_current_version(version::APP_VERSION) {
+            let _ = updater::save_preferences(&update_data_dir, &update_prefs);
+        }
+        let enforce_updates = updater::is_auto_update_enforced();
+        let (startup_gate, initial_update_status, initial_in_flight) = if enforce_updates {
+            (
+                StartupGate::Checking {
+                    deadline: Instant::now() + Duration::from_secs(4),
+                },
+                updater::UpdateUiStatus::Checking,
+                true,
+            )
+        } else {
+            (StartupGate::Cleared, updater::UpdateUiStatus::Idle, false)
+        };
+
+        if enforce_updates {
             let upd_tx = tx.clone();
             let upd_ctx = egui_ctx.clone();
             thread::spawn(move || {
-                // Delay first check slightly so startup login/WS connect stays responsive,
-                // then poll every 6 hours while running in the foreground or tray.
-                thread::sleep(Duration::from_secs(10));
+                // Run immediate startup check before WS/session restore, then wake every 60s:
+                // retry every 5m if offline/failed, or every 6h once an online check succeeds.
+                let mut online_ok = emit_enforced_update_check(&update_data_dir, &upd_tx, &upd_ctx);
+                let mut last_attempt = Instant::now();
                 loop {
-                    let mut prefs = updater::load_preferences(&update_data_dir);
-                    if prefs.auto_check {
-                        let ctx_dl = upd_ctx.clone();
-                        let tx_dl = upd_tx.clone();
-                        let res = updater::check_and_stage_update(&update_data_dir, |ver| {
-                            let _ = tx_dl.send(UiEvent::UpdateStatus(
-                                updater::UpdateUiStatus::Downloading {
-                                    version: ver.to_string(),
-                                },
-                            ));
-                            ctx_dl.request_repaint();
-                        });
-                        match res {
-                            Ok(updater::UpdateCheckOutcome::Ready(ready)) => {
-                                prefs.last_checked_ms = chrono::Utc::now().timestamp_millis();
-                                let _ = updater::save_preferences(&update_data_dir, &prefs);
-                                let _ = upd_tx.send(UiEvent::UpdateStatus(
-                                    updater::UpdateUiStatus::Ready(ready),
-                                ));
-                                upd_ctx.request_repaint();
-                            }
-                            Ok(updater::UpdateCheckOutcome::UpToDate { latest_version }) => {
-                                prefs.last_checked_ms = chrono::Utc::now().timestamp_millis();
-                                let _ = updater::save_preferences(&update_data_dir, &prefs);
-                                let _ = upd_tx.send(UiEvent::UpdateStatus(
-                                    updater::UpdateUiStatus::UpToDate {
-                                        checked_version: latest_version,
-                                    },
-                                ));
-                                upd_ctx.request_repaint();
-                            }
-                            Err(err) => {
-                                append_error_log("updater", &format!("background check failed: {err}"));
-                                let _ = upd_tx.send(UiEvent::UpdateStatus(
-                                    updater::UpdateUiStatus::Error(err),
-                                ));
-                                upd_ctx.request_repaint();
-                            }
-                        }
+                    thread::sleep(Duration::from_secs(60));
+                    let interval = if online_ok {
+                        Duration::from_secs(6 * 3600)
+                    } else {
+                        Duration::from_secs(5 * 60)
+                    };
+                    if last_attempt.elapsed() >= interval {
+                        last_attempt = Instant::now();
+                        online_ok = emit_enforced_update_check(&update_data_dir, &upd_tx, &upd_ctx);
                     }
-                    thread::sleep(Duration::from_secs(6 * 3600));
                 }
             });
         }
 
-        Self {
+        let mut app = Self {
             _backend_proc: backend_proc,
             api,
             tx,
@@ -669,13 +738,20 @@ impl ZaloLiteApp {
             pressed_conv_row: None,
             theme_mode,
             palette,
-            update_status: updater::UpdateUiStatus::Idle,
+            backend_started: false,
+            startup_gate,
+            pending_auto_apply: None,
+            update_status: initial_update_status,
             update_prefs,
-            update_banner_dismissed: false,
-            update_in_flight: false,
+            update_in_flight: initial_in_flight,
             update_apply_in_flight: false,
             update_check_manual: false,
+            update_online_verified: false,
+        };
+        if !enforce_updates {
+            app.ensure_backend_started(&egui_ctx);
         }
+        app
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -825,34 +901,38 @@ impl ZaloLiteApp {
         });
     }
 
-    /// Triggers Zalo Web's standard `syncMessages` flow (`cmd 590/591/592` + E2EE `libzproto`)
-    /// for `days` days and displays a persistent progress banner + final summary toast.
-    fn start_sync_recent_messages(&mut self, ctx: &egui::Context, days: i32) {
+    /// Triggers Zalo Web's full A-Z `syncMessages` flow (`from_ms = 0`, `cmd 590/591/592` +
+    /// Cloud + group server history pagination) and displays persistent progress + summary toast.
+    fn start_sync_all_messages(&mut self, ctx: &egui::Context) {
         if self.sync_in_flight {
             self.toast("Đang đồng bộ tin nhắn từ điện thoại, vui lòng chờ...");
             return;
         }
         self.sync_in_flight = true;
-        self.sync_status_text = Some(format!(
-            "Đang chuẩn bị đồng bộ {days} ngày... Bấm Xác nhận trên điện thoại nếu được hỏi."
-        ));
-        self.spawn_task(ctx, move |api, tx| match api.sync_recent_messages(days) {
-            Ok((convs, saved_new, fetched, batch_errs)) => {
-                let suffix = if batch_errs > 0 {
-                    format!(" ({batch_errs} cụm lỗi)")
-                } else {
-                    String::new()
-                };
-                let _ = tx.send(UiEvent::SyncProgress(None));
-                let _ = tx.send(UiEvent::Toast(format!(
-                    "Đồng bộ xong {convs} hội thoại: +{saved_new} tin mới (đã rà {fetched} tin){suffix}."
-                )));
-                let _ = tx.send(UiEvent::ContactsSynced);
+        self.sync_status_text = Some(
+            "Đang chuẩn bị đồng bộ toàn bộ tin nhắn A-Z & Cloud... Bấm Xác nhận trên điện thoại nếu được hỏi."
+                .to_string(),
+        );
+        self.spawn_task(ctx, move |api, tx| {
+            match api.sync_all_messages() {
+                Ok((convs, saved_new, fetched, batch_errs)) => {
+                    let suffix = if batch_errs > 0 {
+                        format!(" (còn {batch_errs} cụm chưa đồng bộ đủ)")
+                    } else {
+                        String::new()
+                    };
+                    let _ = tx.send(UiEvent::SyncProgress(None));
+                    let _ = tx.send(UiEvent::Toast(format!(
+                        "Đồng bộ tất cả xong {convs} hội thoại: +{saved_new} tin mới (đã rà {fetched} tin){suffix}."
+                    )));
+                    let _ = tx.send(UiEvent::ContactsSynced);
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::SyncProgress(None));
+                    let _ = tx.send(UiEvent::Toast(format!("Đồng bộ thất bại: {e}")));
+                }
             }
-            Err(e) => {
-                let _ = tx.send(UiEvent::SyncProgress(None));
-                let _ = tx.send(UiEvent::Toast(format!("Đồng bộ thất bại: {e}")));
-            }
+            win_mem::trim_current_process();
         });
     }
 
@@ -971,68 +1051,77 @@ impl ZaloLiteApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    /// Starts an asynchronous update check (manual or scheduled) and stages any newer binary.
-    fn trigger_update_check(&mut self, ctx: &egui::Context, manual: bool) {
-        if self.update_in_flight || self.update_apply_in_flight {
+    /// Starts the in-process Zalo WebSocket/session restore listener once the startup version gate clears.
+    fn ensure_backend_started(&mut self, ctx: &egui::Context) {
+        if self.backend_started || !matches!(self.startup_gate, StartupGate::Cleared) {
             return;
         }
-        self.update_in_flight = true;
-        self.update_check_manual = manual;
-        if manual {
-            self.update_banner_dismissed = false;
-        }
-        self.update_status = updater::UpdateUiStatus::Checking;
-
-        let tx = self.tx.clone();
-        let ctx_bg = ctx.clone();
-        thread::spawn(move || {
-            let data_dir = zalo::dpapi::data_dir();
-            let tx_dl = tx.clone();
-            let ctx_dl = ctx_bg.clone();
-            let res = updater::check_and_stage_update(&data_dir, |ver| {
-                let _ = tx_dl.send(UiEvent::UpdateStatus(
-                    updater::UpdateUiStatus::Downloading {
-                        version: ver.to_string(),
-                    },
-                ));
-                ctx_dl.request_repaint();
-            });
-            let mut prefs = updater::load_preferences(&data_dir);
-            match res {
-                Ok(updater::UpdateCheckOutcome::Ready(ready)) => {
-                    prefs.last_checked_ms = chrono::Utc::now().timestamp_millis();
-                    let _ = updater::save_preferences(&data_dir, &prefs);
-                    let _ = tx.send(UiEvent::UpdateStatus(updater::UpdateUiStatus::Ready(ready)));
-                }
-                Ok(updater::UpdateCheckOutcome::UpToDate { latest_version }) => {
-                    prefs.last_checked_ms = chrono::Utc::now().timestamp_millis();
-                    let _ = updater::save_preferences(&data_dir, &prefs);
-                    let _ = tx.send(UiEvent::UpdateStatus(
-                        updater::UpdateUiStatus::UpToDate {
-                            checked_version: latest_version,
-                        },
-                    ));
-                }
-                Err(err) => {
-                    append_error_log("updater", &format!("manual check failed: {err}"));
-                    let _ = tx.send(UiEvent::UpdateStatus(updater::UpdateUiStatus::Error(err)));
-                }
-            }
-            ctx_bg.request_repaint();
-        });
+        self.backend_started = true;
+        spawn_ws_listener(
+            self.api.clone(),
+            self.tx.clone(),
+            ctx.clone(),
+            Arc::clone(&self.notify_state),
+        );
     }
 
-    /// Launches the staged updater binary (Windows `--apply-update` or macOS `.dmg` bundle swap)
-    /// on a background thread and triggers `exit_app_cleanly` once handoff succeeds.
-    fn trigger_apply_update(&mut self, ctx: &egui::Context) {
+    /// Returns `true` when active sync/file-picker work should finish before silent tray auto-apply.
+    fn is_busy_for_update(&self) -> bool {
+        self.sync_in_flight || self._backend_proc.is_sync_in_flight() || self.file_picker_open
+    }
+
+    /// Locks the UI into the non-dismissible unsupported-version screen and disconnects Zalo WS.
+    fn enter_blocked_unsupported(
+        &mut self,
+        required_version: String,
+        release_url: String,
+        error: String,
+    ) {
+        self.pending_auto_apply = None;
+        self.startup_gate = StartupGate::BlockedUnsupported {
+            required_version: required_version.clone(),
+            release_url: release_url.clone(),
+            error: error.clone(),
+        };
+        self.update_status = updater::UpdateUiStatus::BlockedUnsupported {
+            required_version,
+            release_url,
+            error,
+        };
+        if self.backend_started {
+            self._backend_proc.stop_for_unsupported_version();
+        }
+    }
+
+    /// Verifies anti-loop retry limits and launches the staged updater (`--apply-update` or `.dmg`).
+    fn begin_apply_ready(&mut self, ctx: &egui::Context, ready: updater::ReadyUpdate) {
         if self.update_apply_in_flight {
             return;
         }
-        let ready = match &self.update_status {
-            updater::UpdateUiStatus::Ready(r) => r.clone(),
-            _ => return,
-        };
+        let data_dir = zalo::dpapi::data_dir();
+        let mut prefs = updater::load_preferences(&data_dir);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if !prefs.can_auto_apply(&ready.version, now_ms) {
+            let err = prefs
+                .last_apply_error
+                .clone()
+                .unwrap_or_else(|| {
+                    "Đã thử tự động cập nhật nhiều lần nhưng thất bại. Vui lòng thử lại hoặc tải trực tiếp từ Releases."
+                        .to_string()
+                });
+            self.enter_blocked_unsupported(ready.version, ready.release_url, err);
+            return;
+        }
+
+        prefs.record_apply_attempt(&ready.version, now_ms);
+        let _ = updater::save_preferences(&data_dir, &prefs);
+        self.update_prefs = prefs;
+        self.pending_auto_apply = None;
         self.update_apply_in_flight = true;
+        self.startup_gate = StartupGate::Enforcing {
+            target_version: ready.version.clone(),
+            countdown_until: None,
+        };
         self.update_status = updater::UpdateUiStatus::Applying {
             version: ready.version.clone(),
         };
@@ -1046,15 +1135,67 @@ impl ZaloLiteApp {
         });
     }
 
-    /// Renders a slim top update banner whenever a verified release is staged and not dismissed.
-    fn render_update_banner(&mut self, ctx: &egui::Context) {
-        if self.update_banner_dismissed {
+    /// Starts an asynchronous enforced update check (manual or retry) and stages any newer binary.
+    fn trigger_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.update_in_flight || self.update_apply_in_flight {
             return;
         }
-        let (ver, applying) = match &self.update_status {
-            updater::UpdateUiStatus::Ready(r) => (r.version.clone(), false),
-            updater::UpdateUiStatus::Applying { version } => (version.clone(), true),
-            _ => return,
+        self.update_in_flight = true;
+        self.update_check_manual = manual;
+        self.update_status = updater::UpdateUiStatus::Checking;
+
+        let tx = self.tx.clone();
+        let ctx_bg = ctx.clone();
+        thread::spawn(move || {
+            let data_dir = zalo::dpapi::data_dir();
+            emit_enforced_update_check(&data_dir, &tx, &ctx_bg);
+        });
+    }
+
+    /// Resets anti-loop retry counters on explicit user "Thử lại" and re-runs the enforced update check.
+    fn retry_unsupported_update(&mut self, ctx: &egui::Context) {
+        let data_dir = zalo::dpapi::data_dir();
+        updater::reset_apply_attempts(&data_dir);
+        self.update_prefs = updater::load_preferences(&data_dir);
+        if let StartupGate::BlockedUnsupported {
+            ref required_version,
+            ..
+        } = self.startup_gate
+        {
+            self.startup_gate = StartupGate::Enforcing {
+                target_version: required_version.clone(),
+                countdown_until: None,
+            };
+        }
+        self.trigger_update_check(ctx, true);
+    }
+
+    /// Launches the staged updater binary (Windows `--apply-update` or macOS `.dmg` bundle swap)
+    /// on a background thread and triggers `exit_app_cleanly` once handoff succeeds.
+    fn trigger_apply_update(&mut self, ctx: &egui::Context) {
+        let ready = self.pending_auto_apply.clone().or_else(|| match &self.update_status {
+            updater::UpdateUiStatus::Ready(r) => Some(r.clone()),
+            _ => None,
+        });
+        if let Some(ready) = ready {
+            self.begin_apply_ready(ctx, ready);
+        }
+    }
+
+    /// Renders a non-cancellable top countdown banner when a newer update finishes staging while active.
+    fn render_update_banner(&mut self, ctx: &egui::Context) {
+        let (ver, countdown_secs, applying) = match &self.startup_gate {
+            StartupGate::Enforcing {
+                target_version,
+                countdown_until: Some(until),
+            } => {
+                let rem = until.saturating_duration_since(Instant::now()).as_secs().saturating_add(1);
+                (target_version.clone(), Some(rem), self.update_apply_in_flight)
+            }
+            _ => match &self.update_status {
+                updater::UpdateUiStatus::Applying { version } => (version.clone(), None, true),
+                _ => return,
+            },
         };
         let p = self.palette;
 
@@ -1069,27 +1210,202 @@ impl ZaloLiteApp {
                 ui.horizontal(|ui| {
                     let text = if applying {
                         format!("Đang cài đặt Zalo Lite v{ver} và khởi động lại...")
+                    } else if let Some(secs) = countdown_secs {
+                        format!(
+                            "Phiên bản hiện tại không còn được hỗ trợ — tự động cập nhật lên v{ver} sau {secs} giây..."
+                        )
                     } else {
-                        format!("Đã sẵn sàng bản cập nhật mới Zalo Lite v{ver}")
+                        format!("Đang chuẩn bị cập nhật lên Zalo Lite v{ver}...")
                     };
                     ui.label(egui::RichText::new(text).color(p.text).strong().small());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !applying {
-                            if theme::ghost_button(ui, &p, "Để sau").clicked() {
-                                self.update_banner_dismissed = true;
-                                self.update_prefs.skipped_version = ver.clone();
-                                let _ = updater::save_preferences(
-                                    &zalo::dpapi::data_dir(),
-                                    &self.update_prefs,
-                                );
-                            }
-                            if theme::primary_button(ui, &p, "Cập nhật & khởi động lại").clicked() {
-                                self.trigger_apply_update(ctx);
-                            }
+                        if !applying && theme::primary_button(ui, &p, "Cập nhật ngay").clicked() {
+                            self.trigger_apply_update(ctx);
                         }
                     });
                 });
             });
+    }
+
+    /// Renders the centered startup/enforced-update gate blocking older versions from running.
+    fn render_startup_gate_screen(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let status_line = match &self.update_status {
+            updater::UpdateUiStatus::Downloading { version } => {
+                format!("Phiên bản cũ không còn được hỗ trợ. Đang tải Zalo Lite v{version}...")
+            }
+            updater::UpdateUiStatus::Applying { version } => {
+                format!("Đang cài đặt Zalo Lite v{version} và khởi động lại...")
+            }
+            updater::UpdateUiStatus::Ready(r) => {
+                format!("Đang khởi chạy trình cập nhật Zalo Lite v{}...", r.version)
+            }
+            _ => match &self.startup_gate {
+                StartupGate::Enforcing { target_version, .. } => {
+                    format!("Đang tự động cập nhật lên Zalo Lite v{target_version}...")
+                }
+                _ => "Đang kiểm tra bản cập nhật mới nhất...".to_string(),
+            },
+        };
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(p.auth_bg))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(((ui.available_height() - 260.0) * 0.42).max(40.0));
+                    egui::Frame::NONE
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(14.0)
+                        .inner_margin(egui::Margin::symmetric(28, 24))
+                        .show(ui, |ui| {
+                            ui.set_max_width(440.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Zalo Lite")
+                                        .size(26.0)
+                                        .strong()
+                                        .color(p.primary),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Phiên bản hiện tại: v{}",
+                                        version::APP_VERSION
+                                    ))
+                                    .small()
+                                    .color(p.subtext),
+                                );
+                                ui.add_space(14.0);
+                                ui.spinner();
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(status_line)
+                                        .color(p.text)
+                                        .strong(),
+                                );
+                                ui.add_space(16.0);
+                                if theme::ghost_button(ui, &p, "Thoát hẳn").clicked() {
+                                    self.exit_app_cleanly(ctx);
+                                }
+                            });
+                        });
+                });
+            });
+    }
+
+    /// Renders the non-dismissible blocking screen when an older build cannot auto-apply an update.
+    fn render_blocked_unsupported_screen(
+        &mut self,
+        ctx: &egui::Context,
+        required_version: &str,
+        release_url: &str,
+        error: &str,
+    ) {
+        let p = self.palette;
+        let req_ver = required_version.to_string();
+        let rel_url = release_url.to_string();
+        let err_msg = error.to_string();
+        let mut retry_clicked = false;
+        let mut open_rel_clicked = false;
+        let mut quit_clicked = false;
+
+        let busy_updating = self.update_in_flight || self.update_apply_in_flight;
+        let busy_label = match &self.update_status {
+            updater::UpdateUiStatus::Downloading { version } => {
+                format!("Đang tải Zalo Lite v{version}...")
+            }
+            updater::UpdateUiStatus::Applying { version } => {
+                format!("Đang cài đặt Zalo Lite v{version} và khởi động lại...")
+            }
+            _ => format!("Đang cập nhật lên Zalo Lite v{req_ver}..."),
+        };
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(p.auth_bg))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(((ui.available_height() - 320.0) * 0.4).max(32.0));
+                    egui::Frame::NONE
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.danger))
+                        .corner_radius(14.0)
+                        .inner_margin(egui::Margin::symmetric(28, 24))
+                        .show(ui, |ui| {
+                            ui.set_max_width(480.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Phiên bản cũ không còn được hỗ trợ")
+                                        .size(19.0)
+                                        .strong()
+                                        .color(p.danger),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Bạn đang dùng Zalo Lite v{}. Vui lòng cập nhật lên phiên bản mới nhất v{req_ver} để đăng nhập và tiếp tục sử dụng.",
+                                        version::APP_VERSION
+                                    ))
+                                    .color(p.text),
+                                );
+                                ui.add_space(10.0);
+                                egui::Frame::NONE
+                                    .fill(p.danger_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, p.danger_border))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&err_msg)
+                                                .small()
+                                                .color(p.subtext),
+                                        );
+                                    });
+                                ui.add_space(16.0);
+                                if busy_updating {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new(&busy_label)
+                                                .color(p.primary)
+                                                .strong(),
+                                        );
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        let update_btn_label = if req_ver == "mới nhất" {
+                                            "Cập nhật ngay".to_string()
+                                        } else {
+                                            format!("Cập nhật lên v{req_ver}")
+                                        };
+                                        if theme::primary_button(ui, &p, &update_btn_label).clicked()
+                                        {
+                                            retry_clicked = true;
+                                        }
+                                        if theme::secondary_button(ui, &p, "Mở trang Releases")
+                                            .clicked()
+                                        {
+                                            open_rel_clicked = true;
+                                        }
+                                        if theme::danger_button(ui, &p, "Thoát hẳn").clicked() {
+                                            quit_clicked = true;
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                });
+            });
+
+        if retry_clicked {
+            self.retry_unsupported_update(ctx);
+        } else if open_rel_clicked {
+            if let Err(e) = updater::open_releases_page(&rel_url) {
+                self.toast(e);
+            }
+        } else if quit_clicked {
+            self.exit_app_cleanly(ctx);
+        }
     }
 
     fn reload_conversations(&self, ctx: &egui::Context) {
@@ -1829,6 +2145,9 @@ impl ZaloLiteApp {
                 UiEvent::SyncProgress(status_opt) => {
                     self.sync_in_flight = status_opt.is_some();
                     self.sync_status_text = status_opt;
+                    if !self.sync_in_flight {
+                        win_mem::trim_current_process();
+                    }
                 }
                 UiEvent::SharedMedia { kind, items } => {
                     if self.drawer.media_kind == kind {
@@ -1976,19 +2295,64 @@ impl ZaloLiteApp {
                         updater::UpdateUiStatus::Checking
                             | updater::UpdateUiStatus::Downloading { .. }
                     );
+                    self.update_prefs = updater::load_preferences(&zalo::dpapi::data_dir());
                     match status {
-                        updater::UpdateUiStatus::Ready(ref ready) => {
-                            if !self.update_check_manual
-                                && ready.version == self.update_prefs.skipped_version
-                            {
-                                self.update_banner_dismissed = true;
-                            } else {
-                                self.update_banner_dismissed = false;
+                        updater::UpdateUiStatus::Downloading { ref version } => {
+                            if matches!(
+                                self.startup_gate,
+                                StartupGate::Checking { .. } | StartupGate::BlockedUnsupported { .. }
+                            ) {
+                                self.startup_gate = StartupGate::Enforcing {
+                                    target_version: version.clone(),
+                                    countdown_until: None,
+                                };
                             }
                             self.update_status = status;
+                        }
+                        updater::UpdateUiStatus::Ready(ready) => {
+                            self.update_online_verified = true;
                             self.update_check_manual = false;
+                            self.update_status = updater::UpdateUiStatus::Ready(ready.clone());
+                            if matches!(
+                                self.startup_gate,
+                                StartupGate::Checking { .. }
+                                    | StartupGate::Enforcing {
+                                        countdown_until: None,
+                                        ..
+                                    }
+                                    | StartupGate::BlockedUnsupported { .. }
+                            ) {
+                                self.begin_apply_ready(ctx, ready);
+                            } else if self.hidden_to_tray {
+                                if !self.is_busy_for_update() {
+                                    self.begin_apply_ready(ctx, ready);
+                                } else {
+                                    self.pending_auto_apply = Some(ready);
+                                }
+                            } else {
+                                self.pending_auto_apply = Some(ready.clone());
+                                self.startup_gate = StartupGate::Enforcing {
+                                    target_version: ready.version,
+                                    countdown_until: Some(Instant::now() + Duration::from_secs(5)),
+                                };
+                            }
+                        }
+                        updater::UpdateUiStatus::BlockedUnsupported {
+                            required_version,
+                            release_url,
+                            error,
+                        } => {
+                            self.update_check_manual = false;
+                            self.enter_blocked_unsupported(required_version, release_url, error);
                         }
                         updater::UpdateUiStatus::UpToDate { .. } => {
+                            self.update_online_verified = true;
+                            let was_gated = !matches!(self.startup_gate, StartupGate::Cleared);
+                            self.startup_gate = StartupGate::Cleared;
+                            self.pending_auto_apply = None;
+                            if was_gated {
+                                self.ensure_backend_started(ctx);
+                            }
                             if self.update_check_manual {
                                 self.update_status = status;
                                 self.update_check_manual = false;
@@ -2001,7 +2365,33 @@ impl ZaloLiteApp {
                             }
                         }
                         updater::UpdateUiStatus::Error(ref err) => {
-                            if self.update_check_manual {
+                            if matches!(self.startup_gate, StartupGate::Checking { .. }) {
+                                if let Some(req_ver) =
+                                    self.update_prefs.has_unsupported_floor(version::APP_VERSION)
+                                {
+                                    self.enter_blocked_unsupported(
+                                        req_ver,
+                                        updater::DEFAULT_RELEASES_URL.to_string(),
+                                        err.clone(),
+                                    );
+                                } else {
+                                    self.startup_gate = StartupGate::Cleared;
+                                    self.ensure_backend_started(ctx);
+                                    self.update_status = updater::UpdateUiStatus::Idle;
+                                }
+                                self.update_check_manual = false;
+                            } else if matches!(self.startup_gate, StartupGate::Enforcing { .. }) {
+                                let req_ver = self
+                                    .update_prefs
+                                    .has_unsupported_floor(version::APP_VERSION)
+                                    .unwrap_or_else(|| "mới nhất".to_string());
+                                self.enter_blocked_unsupported(
+                                    req_ver,
+                                    updater::DEFAULT_RELEASES_URL.to_string(),
+                                    err.clone(),
+                                );
+                                self.update_check_manual = false;
+                            } else if self.update_check_manual {
                                 self.toast(format!("Kiểm tra cập nhật lỗi: {err}"));
                                 self.update_status = status;
                                 self.update_check_manual = false;
@@ -2020,18 +2410,36 @@ impl ZaloLiteApp {
                 }
                 UiEvent::UpdateApplyResult(res) => {
                     self.update_apply_in_flight = false;
+                    let data_dir = zalo::dpapi::data_dir();
+                    let mut prefs = updater::load_preferences(&data_dir);
+                    let target_ver = prefs
+                        .has_unsupported_floor(version::APP_VERSION)
+                        .or_else(|| prefs.apply_attempt_version.clone())
+                        .unwrap_or_else(|| "mới nhất".to_string());
                     match res {
                         Ok(updater::UpdateApplyOutcome::ExitAppNow) => {
                             self.exit_app_cleanly(ctx);
                             return;
                         }
                         Ok(updater::UpdateApplyOutcome::OpenedInstaller(msg)) => {
-                            self.toast(msg);
-                            self.update_status = updater::UpdateUiStatus::Idle;
+                            prefs.record_apply_error(&msg);
+                            let _ = updater::save_preferences(&data_dir, &prefs);
+                            self.update_prefs = prefs;
+                            self.enter_blocked_unsupported(
+                                target_ver,
+                                updater::DEFAULT_RELEASES_URL.to_string(),
+                                msg,
+                            );
                         }
                         Err(err) => {
-                            self.toast(err.clone());
-                            self.update_status = updater::UpdateUiStatus::Error(err);
+                            prefs.record_apply_error(&err);
+                            let _ = updater::save_preferences(&data_dir, &prefs);
+                            self.update_prefs = prefs;
+                            self.enter_blocked_unsupported(
+                                target_ver,
+                                updater::DEFAULT_RELEASES_URL.to_string(),
+                                err,
+                            );
                         }
                     }
                 }
@@ -2194,6 +2602,11 @@ impl ZaloLiteApp {
                                         if theme::primary_button(ui, &p, "Tạo mã QR đăng nhập")
                                             .clicked()
                                         {
+                                            if updater::is_auto_update_enforced()
+                                                && !self.update_online_verified
+                                            {
+                                                self.trigger_update_check(ctx, false);
+                                            }
                                             self.spawn_task(ctx, |api, tx| {
                                                 if let Err(e) = api.start_qr() {
                                                     let _ = tx.send(UiEvent::Toast(e));
@@ -2214,6 +2627,11 @@ impl ZaloLiteApp {
                                         && theme::primary_button(ui, &p, "Thử kết nối lại")
                                             .clicked()
                                     {
+                                        if updater::is_auto_update_enforced()
+                                            && !self.update_online_verified
+                                        {
+                                            self.trigger_update_check(ctx, false);
+                                        }
                                         self.spawn_task(ctx, |api, tx| {
                                             if let Err(e) = api.reconnect() {
                                                 let _ = tx.send(UiEvent::Toast(e));
@@ -2896,10 +3314,10 @@ impl ZaloLiteApp {
                                 let sync_lbl = if self.sync_in_flight {
                                     "Đang đồng bộ..."
                                 } else {
-                                    "Đồng bộ 14 ngày"
+                                    "Đồng bộ tất cả"
                                 };
                                 if theme::secondary_button(ui, &p, sync_lbl).clicked() {
-                                    self.start_sync_recent_messages(ctx, 14);
+                                    self.start_sync_all_messages(ctx);
                                 }
                             });
                             if theme::ghost_button(ui, &p, "Cập nhật danh bạ").clicked() {
@@ -4509,167 +4927,196 @@ impl ZaloLiteApp {
                                                         );
                                                     }
 
-                                                    // Inline image / sticker thumbnail via pinned visible + LRU cache
-                                                    let img_url = if !m.thumb.is_empty() {
-                                                        m.thumb.as_str()
-                                                    } else if m.kind == "image"
-                                                        || m.kind == "sticker"
-                                                    {
-                                                        m.url.as_str()
+                                                    // Render 1 or more attachments inside the bubble without splitting into fake rows.
+                                                    let single_slot = [(
+                                                        m.kind.as_str(),
+                                                        m.url.as_str(),
+                                                        m.thumb.as_str(),
+                                                        m.file_name.as_str(),
+                                                    )];
+                                                    let multi_slots: Vec<(&str, &str, &str, &str)> = if m.attachments.len() > 1 {
+                                                        m.attachments
+                                                            .iter()
+                                                            .map(|a| {
+                                                                (
+                                                                    a.kind.as_str(),
+                                                                    a.url.as_str(),
+                                                                    a.thumb.as_str(),
+                                                                    a.file_name.as_str(),
+                                                                )
+                                                            })
+                                                            .collect()
                                                     } else {
-                                                        ""
+                                                        Vec::new()
+                                                    };
+                                                    let slots: &[(&str, &str, &str, &str)] = if multi_slots.is_empty() {
+                                                        &single_slot
+                                                    } else {
+                                                        &multi_slots
                                                     };
 
-                                                    if (m.kind == "image" || m.kind == "sticker")
-                                                        && img_url.starts_with("https://")
-                                                    {
-                                                        self.visible_image_urls
-                                                            .insert(img_url.to_string());
-                                                        if let Some(tex) =
-                                                            self.image_cache.get(img_url)
+                                                    for &(att_kind, att_url, att_thumb, att_name) in slots {
+                                                        let img_url = if !att_thumb.is_empty() {
+                                                            att_thumb
+                                                        } else if att_kind == "image" || att_kind == "sticker" {
+                                                            att_url
+                                                        } else {
+                                                            ""
+                                                        };
+
+                                                        if (att_kind == "image" || att_kind == "sticker")
+                                                            && img_url.starts_with("https://")
                                                         {
-                                                            let raw = tex.size_vec2();
-                                                            let max_w = if m.kind == "sticker" {
-                                                                120.0
-                                                            } else {
-                                                                260.0
-                                                            };
-                                                            let scale = (max_w / raw.x.max(1.0))
-                                                                .min(240.0 / raw.y.max(1.0))
-                                                                .min(1.0);
-                                                            let sz = raw * scale;
-                                                            ui.add_space(4.0);
-                                                            let img_resp = ui.add(
-                                                                egui::Image::new((tex.id(), sz))
-                                                                    .corner_radius(8.0)
-                                                                    .sense(egui::Sense::click()),
-                                                            );
-                                                            if img_resp
-                                                                .on_hover_text(
-                                                                    if m.kind == "image" {
-                                                                        "Bấm để xem ảnh phóng to / Lưu về máy"
-                                                                    } else {
-                                                                        "Sticker"
-                                                                    },
-                                                                )
-                                                                .clicked()
-                                                                && m.kind == "image"
+                                                            self.visible_image_urls
+                                                                .insert(img_url.to_string());
+                                                            if let Some(tex) =
+                                                                self.image_cache.get(img_url)
                                                             {
-                                                                let full = if !m.url.is_empty() {
-                                                                    &m.url
+                                                                let raw = tex.size_vec2();
+                                                                let max_w = if att_kind == "sticker" {
+                                                                    120.0
                                                                 } else {
-                                                                    img_url
+                                                                    260.0
                                                                 };
-                                                                action_lightbox =
-                                                                    Some(full.to_string());
-                                                            }
-                                                        } else if self.is_image_failed_cooling(img_url)
-                                                        {
-                                                            ui.horizontal(|ui| {
+                                                                let scale = (max_w / raw.x.max(1.0))
+                                                                    .min(240.0 / raw.y.max(1.0))
+                                                                    .min(1.0);
+                                                                let sz = raw * scale;
+                                                                ui.add_space(4.0);
+                                                                let img_resp = ui.add(
+                                                                    egui::Image::new((tex.id(), sz))
+                                                                        .corner_radius(8.0)
+                                                                        .sense(egui::Sense::click()),
+                                                                );
+                                                                if img_resp
+                                                                    .on_hover_text(
+                                                                        if att_kind == "image" {
+                                                                            "Bấm để xem ảnh phóng to / Lưu về máy"
+                                                                        } else {
+                                                                            "Sticker"
+                                                                        },
+                                                                    )
+                                                                    .clicked()
+                                                                    && att_kind == "image"
+                                                                {
+                                                                    let full = if !att_url.is_empty() {
+                                                                        att_url
+                                                                    } else {
+                                                                        img_url
+                                                                    };
+                                                                    action_lightbox =
+                                                                        Some(full.to_string());
+                                                                }
+                                                            } else if self.is_image_failed_cooling(img_url)
+                                                            {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.colored_label(
+                                                                        p.muted,
+                                                                        egui::RichText::new(
+                                                                            "Không tải được ảnh",
+                                                                        )
+                                                                        .small(),
+                                                                    );
+                                                                    if theme::ghost_button(
+                                                                        ui, &p, "Thử lại",
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        retry_image_url =
+                                                                            Some(img_url.to_string());
+                                                                    }
+                                                                });
+                                                            } else {
+                                                                images_to_fetch
+                                                                    .push(img_url.to_string());
                                                                 ui.colored_label(
                                                                     p.muted,
                                                                     egui::RichText::new(
-                                                                        "Không tải được ảnh",
+                                                                        "Đang tải ảnh...",
                                                                     )
                                                                     .small(),
                                                                 );
-                                                                if theme::ghost_button(
-                                                                    ui, &p, "Thử lại",
-                                                                )
-                                                                .clicked()
-                                                                {
-                                                                    retry_image_url =
-                                                                        Some(img_url.to_string());
-                                                                }
-                                                            });
-                                                        } else {
-                                                            images_to_fetch
-                                                                .push(img_url.to_string());
+                                                            }
+                                                        }
+
+                                                        // Clean File / Link Card (no raw "Tệp:" hyperlink text)
+                                                        if !att_url.is_empty()
+                                                            && att_url.starts_with("https://")
+                                                            && att_kind != "sticker"
+                                                            && !(att_kind == "image"
+                                                                && self
+                                                                    .image_cache
+                                                                    .contains_key(img_url))
+                                                        {
+                                                            let lbl = if att_kind == "image" {
+                                                                "Mở ảnh gốc"
+                                                            } else if !att_name.is_empty() {
+                                                                att_name
+                                                            } else {
+                                                                "Mở tệp / liên kết"
+                                                            };
+                                                            ui.add_space(3.0);
+                                                            egui::Frame::NONE
+                                                                .fill(p.input_bg)
+                                                                .stroke(egui::Stroke::new(
+                                                                    1.0_f32,
+                                                                    p.border_soft,
+                                                                ))
+                                                                .corner_radius(6.0)
+                                                                .inner_margin(egui::Margin::symmetric(
+                                                                    8, 5,
+                                                                ))
+                                                                .show(ui, |ui| {
+                                                                    ui.horizontal(|ui| {
+                                                                        let (fr, _) = ui
+                                                                            .allocate_exact_size(
+                                                                                egui::vec2(16.0, 16.0),
+                                                                                egui::Sense::hover(),
+                                                                            );
+                                                                        icons::paint_icon(
+                                                                            ui.painter(),
+                                                                            fr.center(),
+                                                                            14.0,
+                                                                            Icon::File,
+                                                                            p.primary,
+                                                                        );
+                                                                        ui.hyperlink_to(
+                                                                            egui::RichText::new(lbl)
+                                                                                .small()
+                                                                                .strong(),
+                                                                            att_url,
+                                                                        );
+                                                                    });
+                                                                });
+                                                        } else if slots.len() == 1
+                                                            && m.text.is_empty()
+                                                            && !att_name.is_empty()
+                                                        {
+                                                            ui.colored_label(
+                                                                p.subtext,
+                                                                egui::RichText::new(att_name)
+                                                                    .small(),
+                                                            );
+                                                        } else if slots.len() == 1
+                                                            && m.text.is_empty()
+                                                            && !img_url.starts_with("https://")
+                                                            && !att_url.starts_with("https://")
+                                                        {
+                                                            let fallback_lbl = match att_kind {
+                                                                "sticker" => "[Sticker]",
+                                                                "video" => "[Video]",
+                                                                "voice" => "[Tin nhắn thoại]",
+                                                                "card" => "[Danh thiếp]",
+                                                                "image" => "[Hình ảnh]",
+                                                                _ => "[Tin nhắn]",
+                                                            };
                                                             ui.colored_label(
                                                                 p.muted,
-                                                                egui::RichText::new(
-                                                                    "Đang tải ảnh...",
-                                                                )
-                                                                .small(),
+                                                                egui::RichText::new(fallback_lbl)
+                                                                    .small()
+                                                                    .italics(),
                                                             );
                                                         }
-                                                    }
-
-                                                    // Clean File / Link Card (no raw "Tệp:" hyperlink text)
-                                                    if !m.url.is_empty()
-                                                        && m.url.starts_with("https://")
-                                                        && m.kind != "sticker"
-                                                        && !(m.kind == "image"
-                                                            && self
-                                                                .image_cache
-                                                                .contains_key(img_url))
-                                                    {
-                                                        let lbl = if m.kind == "image" {
-                                                            "Mở ảnh gốc"
-                                                        } else if !m.file_name.is_empty() {
-                                                            m.file_name.as_str()
-                                                        } else {
-                                                            "Mở tệp / liên kết"
-                                                        };
-                                                        ui.add_space(3.0);
-                                                        egui::Frame::NONE
-                                                            .fill(p.input_bg)
-                                                            .stroke(egui::Stroke::new(
-                                                                1.0_f32,
-                                                                p.border_soft,
-                                                            ))
-                                                            .corner_radius(6.0)
-                                                            .inner_margin(egui::Margin::symmetric(
-                                                                8, 5,
-                                                            ))
-                                                            .show(ui, |ui| {
-                                                                ui.horizontal(|ui| {
-                                                                    let (fr, _) = ui
-                                                                        .allocate_exact_size(
-                                                                            egui::vec2(16.0, 16.0),
-                                                                            egui::Sense::hover(),
-                                                                        );
-                                                                    icons::paint_icon(
-                                                                        ui.painter(),
-                                                                        fr.center(),
-                                                                        14.0,
-                                                                        Icon::File,
-                                                                        p.primary,
-                                                                    );
-                                                                    ui.hyperlink_to(
-                                                                        egui::RichText::new(lbl)
-                                                                            .small()
-                                                                            .strong(),
-                                                                        &m.url,
-                                                                    );
-                                                                });
-                                                            });
-                                                    } else if m.text.is_empty()
-                                                        && !m.file_name.is_empty()
-                                                    {
-                                                        ui.colored_label(
-                                                            p.subtext,
-                                                            egui::RichText::new(&m.file_name)
-                                                                .small(),
-                                                        );
-                                                    } else if m.text.is_empty()
-                                                        && !img_url.starts_with("https://")
-                                                        && !m.url.starts_with("https://")
-                                                    {
-                                                        let fallback_lbl = match m.kind.as_str() {
-                                                            "sticker" => "[Sticker]",
-                                                            "video" => "[Video]",
-                                                            "voice" => "[Tin nhắn thoại]",
-                                                            "card" => "[Danh thiếp]",
-                                                            "image" => "[Hình ảnh]",
-                                                            _ => "[Tin nhắn]",
-                                                        };
-                                                        ui.colored_label(
-                                                            p.muted,
-                                                            egui::RichText::new(fallback_lbl)
-                                                                .small()
-                                                                .italics(),
-                                                        );
                                                     }
 
                                                     if !m.reactions.is_empty() {
@@ -6388,7 +6835,6 @@ impl ZaloLiteApp {
             &mut self.settings_modal,
             &self.quick_messages,
             self.mute_notif_sound,
-            self.update_prefs.auto_check,
             &self.update_status,
         );
         for action in actions {
@@ -6474,8 +6920,8 @@ impl ZaloLiteApp {
                         }
                     });
                 }
-                SettingsAction::SyncRecent14Days => {
-                    self.start_sync_recent_messages(ctx, 14);
+                SettingsAction::SyncAllMessages => {
+                    self.start_sync_all_messages(ctx);
                 }
                 SettingsAction::RefreshLabels => {
                     self.spawn_task(ctx, |api, tx| match api.get_labels() {
@@ -6526,24 +6972,14 @@ impl ZaloLiteApp {
                     }
                 }
                 SettingsAction::CheckForUpdates => {
-                    self.trigger_update_check(ctx, true);
+                    if matches!(self.startup_gate, StartupGate::BlockedUnsupported { .. }) {
+                        self.retry_unsupported_update(ctx);
+                    } else {
+                        self.trigger_update_check(ctx, true);
+                    }
                 }
                 SettingsAction::ApplyReadyUpdate => {
                     self.trigger_apply_update(ctx);
-                }
-                SettingsAction::ToggleAutoUpdate(enabled) => {
-                    self.update_prefs.auto_check = enabled;
-                    if let Err(e) =
-                        updater::save_preferences(&zalo::dpapi::data_dir(), &self.update_prefs)
-                    {
-                        self.toast(e);
-                    } else {
-                        self.toast(if enabled {
-                            "Đã bật tự động kiểm tra cập nhật."
-                        } else {
-                            "Đã tắt tự động kiểm tra cập nhật."
-                        });
-                    }
                 }
                 SettingsAction::OpenReleasesPage(url) => {
                     if let Err(e) = updater::open_releases_page(&url) {
@@ -6794,6 +7230,9 @@ impl SwApp for ZaloLiteApp {
     /// Reloads conversations and the active chat from SQLite if caches were evicted while hidden,
     /// skipping the default latest-slice reload when an explicit message jump is already in flight.
     fn on_restored_from_tray(&mut self, ctx: &egui::Context) {
+        if !self.backend_started || !matches!(self.startup_gate, StartupGate::Cleared) {
+            return;
+        }
         self.reload_conversations(ctx);
         if self.messages.is_empty() && self.in_flight_msg_gen != Some(self.nav_gen) {
             if let Some((tt, tid, _)) = self.active_thread.clone() {
@@ -6884,9 +7323,78 @@ impl SwApp for ZaloLiteApp {
             return;
         }
 
-        // Skip expensive UI layout while hidden in System Tray (tray commands above still wake us).
+        // Skip expensive UI layout while hidden in System Tray, but still apply any staged
+        // mandatory update automatically once active sync/picker work completes.
         if self.hidden_to_tray {
+            if let Some(ready) = self.pending_auto_apply.clone() {
+                if !self.is_busy_for_update() {
+                    self.begin_apply_ready(ctx, ready);
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+            }
             return;
+        }
+
+        // Enforce mandatory startup & unsupported-version gates before rendering Auth/Chat UI.
+        match self.startup_gate.clone() {
+            StartupGate::Checking { deadline } => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let prefs = updater::load_preferences(&zalo::dpapi::data_dir());
+                    if let Some(req_ver) = prefs.has_unsupported_floor(version::APP_VERSION) {
+                        self.enter_blocked_unsupported(
+                            req_ver,
+                            updater::DEFAULT_RELEASES_URL.to_string(),
+                            "Phiên bản hiện tại không còn được hỗ trợ. Không thể kết nối máy chủ cập nhật."
+                                .to_string(),
+                        );
+                    } else {
+                        self.startup_gate = StartupGate::Cleared;
+                        self.ensure_backend_started(ctx);
+                    }
+                } else {
+                    ctx.request_repaint_after(deadline - now);
+                    self.render_startup_gate_screen(ctx);
+                    return;
+                }
+            }
+            StartupGate::Enforcing {
+                countdown_until: None,
+                ..
+            } => {
+                self.render_startup_gate_screen(ctx);
+                return;
+            }
+            StartupGate::Enforcing {
+                countdown_until: Some(until),
+                ..
+            } => {
+                let now = Instant::now();
+                if now >= until {
+                    if let Some(ready) = self.pending_auto_apply.take() {
+                        self.begin_apply_ready(ctx, ready);
+                        self.render_startup_gate_screen(ctx);
+                        return;
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+            }
+            StartupGate::BlockedUnsupported {
+                required_version,
+                release_url,
+                error,
+            } => {
+                self.render_blocked_unsupported_screen(
+                    ctx,
+                    &required_version,
+                    &release_url,
+                    &error,
+                );
+                return;
+            }
+            StartupGate::Cleared => {}
         }
 
         let new_focused = ctx.input(|i| i.viewport().focused == Some(true));
@@ -7158,7 +7666,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 /// Headless diagnostic check invoked via `--self-check` to verify crypto vectors,
 /// Win32 DPAPI compatibility with existing `session.enc`, SSRF allowlist, and SQLite WAL copy.
-fn run_self_check() {
+fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
     use std::collections::BTreeMap;
     let enc = zalo::crypto::ParamsEncryptor::with_zcid_ext(
         30,
@@ -7218,6 +7726,7 @@ fn run_self_check() {
                         file_name: String::new(),
                         deleted: false,
                         quote: None,
+                        attachments: Vec::new(),
                         msg_type: "1".to_string(),
                         ttl: 0,
                         raw_json: "{}".to_string(),
@@ -7277,6 +7786,7 @@ fn run_self_check() {
                         file_name: String::new(),
                         deleted: false,
                         quote: None,
+                        attachments: Vec::new(),
                         msg_type: "1".to_string(),
                         ttl: 0,
                         raw_json: "{}".to_string(),
@@ -7443,12 +7953,100 @@ fn run_self_check() {
                         )
                         .map(|m| m.is_self && m.thread_id == "friend_99")
                         .unwrap_or(false);
+                    let mut m_multi = base_media.clone();
+                    m_multi.msg_id = "__sc_multi__".into();
+                    m_multi.thread_type = 0;
+                    m_multi.thread_id = "__sc_bulk_505__".into();
+                    m_multi.ts = 1_765_600_999_000;
+                    m_multi.kind = "image".into();
+                    m_multi.url = "https://f1.zdn.vn/a1.jpg".into();
+                    m_multi.attachments = vec![
+                        models::AttachmentItem {
+                            kind: "image".into(),
+                            url: "https://f1.zdn.vn/a1.jpg".into(),
+                            thumb: "https://f1.zdn.vn/a1_t.jpg".into(),
+                            file_name: "a1.jpg".into(),
+                            text: String::new(),
+                        },
+                        models::AttachmentItem {
+                            kind: "file".into(),
+                            url: "https://f1.zdn.vn/doc2.pdf".into(),
+                            thumb: String::new(),
+                            file_name: "doc2.pdf".into(),
+                            text: String::new(),
+                        },
+                    ];
+                    let _ = store.save_synced_batch(
+                        cloud_acc,
+                        &[(0, "__sc_bulk_505__".into(), 1_765_600_999_000)],
+                        &[m_multi],
+                    );
+                    // Re-saving same msg_id with <=1 attachment must NOT shrink existing 2-item attachments_json.
+                    let mut m_shrink = base_media.clone();
+                    m_shrink.msg_id = "__sc_multi__".into();
+                    m_shrink.thread_type = 0;
+                    m_shrink.thread_id = "__sc_bulk_505__".into();
+                    m_shrink.ts = 1_765_600_999_000;
+                    m_shrink.kind = "image".into();
+                    m_shrink.url = "https://f1.zdn.vn/a1.jpg".into();
+                    let _ = store.save_synced_batch(
+                        cloud_acc,
+                        &[(0, "__sc_bulk_505__".into(), 1_765_600_999_000)],
+                        &[m_shrink],
+                    );
+                    let multi_attach_ok = store
+                        .get_messages(cloud_acc, 0, "__sc_bulk_505__", None, Some(20))
+                        .map(|(msgs, _)| {
+                            msgs.iter()
+                                .find(|m| m.msg_id == "__sc_multi__")
+                                .map(|m| m.attachments.len() == 2 && m.attachments[1].file_name == "doc2.pdf")
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    let sync_az_ok = zalo::sync::default_from_ms(0) == 0
+                        && zalo::sync::default_from_ms(-3) == 0
+                        && zalo::sync::default_from_ms(14) > 0
+                        && zalo::sync::default_from_ms(999) > 0
+                        && cloud_list.len() >= 506
+                        && store
+                            .list_all_conversation_ids(cloud_acc)
+                            .map(|ids| ids.len() >= 506)
+                            .unwrap_or(false)
+                        && zalo::ws::normalize_ws_message(
+                            &serde_json::json!({
+                                "globalMsgId": "777001",
+                                "uidFrom": "friend_1",
+                                "idTo": "0",
+                                "ts": 1765600001000_i64,
+                                "content": "global fallback",
+                                "msgType": "webchat"
+                            }),
+                            false,
+                            cloud_acc,
+                        )
+                        .map(|m| m.msg_id == "777001")
+                            .unwrap_or(false)
+                        && zalo::ws::normalize_ws_message(
+                            &serde_json::json!({
+                                "msgId": "0",
+                                "globalMsgId": "0",
+                                "uidFrom": "friend_1",
+                                "idTo": "0",
+                                "ts": 1765600001000_i64,
+                                "content": "invalid id"
+                            }),
+                            false,
+                            cloud_acc,
+                        )
+                        .is_none();
                     let self_cloud_ok = cloud_bad_rejected
                         && cloud_created
                         && cloud_name_ok
                         && cloud_peer_ok
                         && cloud_isolated
-                        && ws_self_cloud_ok;
+                        && ws_self_cloud_ok
+                        && multi_attach_ok
+                        && sync_az_ok;
                     store.checkpoint_truncate();
                     let _ = std::fs::remove_file(&tmp_db);
                     if first_ins == 1
@@ -7463,7 +8061,7 @@ fn run_self_check() {
                         "OPEN_AND_SYNC_BATCH_OK".to_string()
                     } else {
                         format!(
-                            "BATCH_ASSERT_ERR({first_ins},{dup_ins},{unread_zero},{latest_ts_ok},{resume_marker_ok},{media_plural_ok},{around_ok},cloud=({cloud_bad_rejected},{cloud_created},{cloud_name_ok},{cloud_peer_ok},{cloud_isolated},{ws_self_cloud_ok}))"
+                            "BATCH_ASSERT_ERR({first_ins},{dup_ins},{unread_zero},{latest_ts_ok},{resume_marker_ok},{media_plural_ok},{around_ok},cloud=({cloud_bad_rejected},{cloud_created},{cloud_name_ok},{cloud_peer_ok},{cloud_isolated},{ws_self_cloud_ok},{multi_attach_ok},{sync_az_ok}))"
                         )
                     }
                 }
@@ -7577,6 +8175,33 @@ fn run_self_check() {
         "https://github.com/iamlocnguyen/zalo-lite/releases/download/v0.3.1/ZaloLite-windows-x64.exe",
         "0.3.2",
     );
+    let legacy_prefs: updater::UpdatePreferences = serde_json::from_str(
+        r#"{"auto_check": false, "skipped_version": "9.9.9", "last_checked_ms": 123, "required_version": "0.10.0"}"#,
+    )
+    .unwrap_or_default();
+    let mut norm_prefs = legacy_prefs.clone();
+    let policy_floor_ok = legacy_prefs.has_unsupported_floor("0.3.2").as_deref() == Some("0.10.0")
+        && legacy_prefs.has_unsupported_floor("0.10.0").is_none()
+        && norm_prefs.normalize_for_current_version("0.10.0")
+        && norm_prefs.required_version.is_none();
+    let mut loop_prefs = updater::UpdatePreferences::default();
+    let now_ms = 1_700_000_000_000_i64;
+    let c1 = loop_prefs.can_auto_apply("0.4.0", now_ms);
+    loop_prefs.record_apply_attempt("0.4.0", now_ms);
+    let c2 = loop_prefs.can_auto_apply("0.4.0", now_ms + 1_000);
+    loop_prefs.record_apply_attempt("0.4.0", now_ms + 1_000);
+    let c3_blocked = !loop_prefs.can_auto_apply("0.4.0", now_ms + 2_000);
+    let c4_new_ver = loop_prefs.can_auto_apply("0.4.1", now_ms + 2_000);
+    let c5_after_24h = loop_prefs.can_auto_apply("0.4.0", now_ms + 25 * 3600 * 1000);
+    let update_policy_ok = policy_floor_ok && c1 && c2 && c3_blocked && c4_new_ver && c5_after_24h;
+
+    let expect_version_ok = match expect_version {
+        Some(expected) => match (version::parse_semver(expected), version::parse_semver(version::APP_VERSION)) {
+            (Some(e), Some(a)) => e == a,
+            _ => false,
+        },
+        None => true,
+    };
 
     let report = serde_json::json!({
         "appVersion": version::APP_VERSION,
@@ -7605,15 +8230,62 @@ fn run_self_check() {
         "updateUrlOfficialOk": upd_url_official_ok,
         "updateUrlBlockedEvil": upd_url_blocked_evil,
         "updateUrlBlockedWrongVer": upd_url_blocked_wrong_ver,
+        "updatePolicyOk": update_policy_ok,
+        "expectVersionOk": expect_version_ok,
     });
     let out_path = std::env::temp_dir().join("zalo-lite-selfcheck.json");
     let _ = std::fs::write(&out_path, report.to_string());
     println!("{report}");
+    if !expect_version_ok {
+        return Err(format!(
+            "Phiên bản thực tế (v{}) không khớp --expect-version ({}).",
+            version::APP_VERSION,
+            expect_version.unwrap_or("")
+        ));
+    }
+    Ok(())
 }
 
 /// Headless CLI entry (`--sync-now`) that connects using saved DPAPI session, runs real
 /// `syncMessages` (14 days), waits up to 25s for phone response / confirmation, and writes JSON telemetry.
 fn run_sync_now_cli() {
+    if updater::is_auto_update_enforced() {
+        let data_dir = zalo::dpapi::data_dir();
+        match updater::run_enforced_update_check(&data_dir, |_| {}) {
+            updater::EnforcedCheckOutcome::Ready(ready) => {
+                let _ = std::fs::write(
+                    std::env::temp_dir().join("zalo-lite-syncnow.json"),
+                    serde_json::json!({
+                        "ok": false,
+                        "stage": "update_required",
+                        "requiredVersion": ready.version,
+                        "error": "Phiên bản hiện tại không còn được hỗ trợ; vui lòng mở app để tự động cập nhật."
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            updater::EnforcedCheckOutcome::BlockedUnsupported {
+                required_version,
+                error,
+                ..
+            } => {
+                let _ = std::fs::write(
+                    std::env::temp_dir().join("zalo-lite-syncnow.json"),
+                    serde_json::json!({
+                        "ok": false,
+                        "stage": "update_required",
+                        "requiredVersion": required_version,
+                        "error": error
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            updater::EnforcedCheckOutcome::UpToDate { .. }
+            | updater::EnforcedCheckOutcome::CheckError(_) => {}
+        }
+    }
     let engine = match zalo::engine::ZaloEngine::new() {
         Ok(e) => e,
         Err(e) => {
@@ -7660,7 +8332,7 @@ fn run_sync_now_cli() {
     let result = if !online || !engine.is_ws_ready() {
         Err("WS không sẵn sàng sau 20s".to_string())
     } else {
-        engine.sync_recent_messages(14).map(|s| {
+        engine.sync_all_messages().map(|s| {
             serde_json::json!({
                 "conversations": s.conversations,
                 "fetched": s.total_fetched_messages,

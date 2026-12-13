@@ -236,6 +236,10 @@ fn path_matches(req_path: &str, cookie_path: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct ZaloSession {
     pub uid: String,
+    /// Dedicated target ID returned by `getLoginInfo` (`send2me_id`) for sending to `"Cloud của tôi"`.
+    pub send2me_id: Option<String>,
+    /// Known ID aliases for the logged-in user (e.g. `uid` and optional `send2me_id` for My Cloud).
+    pub self_aliases: Vec<String>,
     pub imei: String,
     pub user_agent: String,
     pub language: String,
@@ -251,7 +255,49 @@ pub struct ZaloSession {
     pub max_file_size_mb: usize,
 }
 
+/// Checks whether `id` matches `"0"`, `own_uid`, or any discovered `send2me` alias.
+pub fn is_self_id_with_aliases(id: &str, own_uid: &str, self_aliases: &[String]) -> bool {
+    let trimmed = id.trim();
+    trimmed == "0"
+        || (!own_uid.is_empty() && trimmed == own_uid)
+        || self_aliases.iter().any(|a| !a.is_empty() && a == trimmed)
+}
+
 impl ZaloSession {
+    /// Returns `true` when `id` matches `"0"`, `self.uid`, or any discovered `send2me` alias.
+    pub fn is_self_alias(&self, id: &str) -> bool {
+        is_self_id_with_aliases(id, &self.uid, &self.self_aliases)
+    }
+
+    /// Resolves the remote wire recipient ID (`toid` / `toId` / `grid`) for messaging APIs.
+    ///
+    /// Personal `"Cloud của tôi"` is stored in SQLite under `thread_type == 0, thread_id == uid`,
+    /// but Zalo's 1-on-1 endpoints reject `toid == uid` with error `114` and require `send2me_id`.
+    /// Rejects empty `thread_id` and fails explicitly if `send2me_id` is absent instead of
+    /// falling back to `uid`.
+    pub fn resolve_wire_thread_id<'a>(
+        &'a self,
+        thread_type: i32,
+        thread_id: &'a str,
+    ) -> Result<&'a str, String> {
+        let trimmed = thread_id.trim();
+        if trimmed.is_empty() {
+            return Err("Thiếu mã hội thoại đích".to_string());
+        }
+        if thread_type == 0 && self.is_self_alias(trimmed) {
+            return self
+                .send2me_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && *id != "0" && *id != self.uid)
+                .ok_or_else(|| {
+                    "Tài khoản chưa có send2me_id cho Cloud của tôi (hãy thử đăng xuất rồi đăng nhập lại)"
+                        .to_string()
+                });
+        }
+        Ok(trimmed)
+    }
+
     /// Looks up the first base URL for a service key inside `zpw_service_map_v3` (e.g. `"chat"`, `"group"`, `"profile"`, `"file"`, `"reaction"`).
     pub fn service_url(&self, key: &str) -> Result<String, String> {
         self.service_map
@@ -449,8 +495,23 @@ pub fn login_with_cookie(agent: &ureq::Agent, saved: &SavedSession) -> Result<Za
         .ok_or_else(|| "getLoginInfo decrypted payload missing 'data'".to_string())?;
 
     let uid = value_to_string(login_info.get("uid"))
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "getLoginInfo missing uid (session expired)".to_string())?;
+    let send2me_id = value_to_string(
+        login_info
+            .get("send2me_id")
+            .or_else(|| login_info.get("send2meId")),
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty() && s != "0" && s != &uid);
+    if send2me_id.is_none() {
+        auth_log_error("getLoginInfo response does not contain a distinct send2me_id");
+    }
+    let mut self_aliases = vec![uid.clone()];
+    if let Some(ref s2m) = send2me_id {
+        self_aliases.push(s2m.clone());
+    }
     let secret_key = login_info
         .get("zpw_enk")
         .and_then(|v| v.as_str())
@@ -529,6 +590,8 @@ pub fn login_with_cookie(agent: &ureq::Agent, saved: &SavedSession) -> Result<Za
 
     Ok(ZaloSession {
         uid,
+        send2me_id,
+        self_aliases,
         imei: saved.imei.clone(),
         user_agent: saved.user_agent.clone(),
         language,
@@ -843,5 +906,72 @@ pub fn value_to_string(v: Option<&Value>) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session(send2me_id: Option<&str>) -> ZaloSession {
+        let uid = "111222333".to_string();
+        let mut self_aliases = vec![uid.clone()];
+        if let Some(s2m) = send2me_id.filter(|s| !s.trim().is_empty() && *s != "0" && *s != uid) {
+            self_aliases.push(s2m.trim().to_string());
+        }
+        ZaloSession {
+            uid,
+            send2me_id: send2me_id.map(|s| s.to_string()),
+            self_aliases,
+            imei: "imei".to_string(),
+            user_agent: "ua".to_string(),
+            language: "vi".to_string(),
+            api_type: DEFAULT_API_TYPE,
+            api_version: DEFAULT_API_VERSION,
+            secret_key: String::new(),
+            cookies: CookieJar::default(),
+            ws_urls: Vec::new(),
+            service_map: Value::Null,
+            ping_interval_ms: 20_000,
+            phonebook_ver: 0,
+            chunk_size_file: 512 * 1024,
+            max_file_size_mb: 25,
+        }
+    }
+
+    #[test]
+    fn resolve_wire_thread_id_routes_cloud_to_send2me_and_rejects_missing() {
+        let with_cloud = test_session(Some("999888777"));
+        assert_eq!(
+            with_cloud.resolve_wire_thread_id(0, "111222333").unwrap(),
+            "999888777"
+        );
+        assert_eq!(
+            with_cloud.resolve_wire_thread_id(0, "999888777").unwrap(),
+            "999888777"
+        );
+        assert_eq!(
+            with_cloud.resolve_wire_thread_id(0, "0").unwrap(),
+            "999888777"
+        );
+        assert_eq!(
+            with_cloud.resolve_wire_thread_id(0, "555666777").unwrap(),
+            "555666777"
+        );
+        // Group thread_type=1 must never rewrite grid to send2me_id even on ID collision.
+        assert_eq!(
+            with_cloud.resolve_wire_thread_id(1, "111222333").unwrap(),
+            "111222333"
+        );
+
+        for bad in [None, Some(""), Some("   "), Some("0"), Some("111222333")] {
+            let missing = test_session(bad);
+            assert!(missing.resolve_wire_thread_id(0, "111222333").is_err());
+            assert_eq!(
+                missing.resolve_wire_thread_id(0, "555666777").unwrap(),
+                "555666777"
+            );
+        }
+        assert!(with_cloud.resolve_wire_thread_id(0, "   ").is_err());
     }
 }

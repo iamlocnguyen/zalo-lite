@@ -1,11 +1,13 @@
 //! Account, Privacy Settings, Labels, Quick Messages, and Cloud Sync Zalo APIs.
+use std::collections::HashSet;
+
 use serde_json::{json, Value};
 
 use crate::models::{LabelItem, OwnProfile, PrivacySettings, QuickMessageItem};
 use crate::zalo::api::call_zalo_api;
 use crate::zalo::auth::{value_to_string, ZaloSession};
 use crate::zalo::store::IncomingMessage;
-use crate::zalo::ws::normalize_ws_message;
+use crate::zalo::ws::normalize_ws_message_with_aliases;
 
 /// Fetches the logged-in user's full profile (`fetchAccountInfo`).
 pub fn fetch_own_profile(agent: &ureq::Agent, session: &ZaloSession) -> Result<OwnProfile, String> {
@@ -270,11 +272,103 @@ pub fn fetch_cloud_messages(
         .and_then(|v| v.as_array());
     if let Some(arr) = arr_opt {
         for raw in arr {
-            if let Some(mut inc) = normalize_ws_message(raw, false, &session.uid) {
+            if let Some(mut inc) = normalize_ws_message_with_aliases(raw, false, &session.uid, &session.self_aliases) {
                 inc.thread_id = session.uid.clone();
                 msgs.push(inc);
             }
         }
     }
     Ok((session.uid.clone(), msgs))
+}
+
+/// Paginates server-stored message history for a group via `group_cloud_message/api/cm/getrecentv2`
+/// and `/api/cm/getoldv2` (`nretry=0`), stopping cleanly on empty pages, stalled/cyclic cursors,
+/// `hasMore == false`, `max_pages`, or when `on_page` returns `false` (e.g. a page yielded no new rows).
+pub fn fetch_group_history_pages(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_id: &str,
+    max_pages: usize,
+    mut on_page: impl FnMut(&[IncomingMessage]) -> bool,
+) -> Result<(), String> {
+    let gid = group_id.trim();
+    if gid.is_empty() || gid == "0" {
+        return Err("group_id không hợp lệ cho fetch_group_history_pages".to_string());
+    }
+    if max_pages == 0 {
+        return Ok(());
+    }
+    let base = session.service_url("group_cloud_message")?;
+    let mut cursor = "0".to_string();
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+
+    for page_idx in 0..max_pages {
+        let ep = if page_idx == 0 {
+            "api/cm/getrecentv2"
+        } else {
+            "api/cm/getoldv2"
+        };
+        let url = format!("{base}/{ep}");
+        let payload = json!({
+            "groupId": gid,
+            "globalMsgId": cursor,
+            "count": 50,
+            "msgIds": [],
+            "imei": session.imei,
+            "src": -1,
+        });
+        // `nretry=0` is mandatory for `group_cloud_message` endpoints to prevent Zalo error 604.
+        let data = call_zalo_api(agent, session, "GET", &url, &[("nretry", "0")], Some(&payload))?;
+        let arr_opt = data
+            .get("groupMsgs")
+            .or_else(|| data.get("msgs"))
+            .or_else(|| data.get("messages"))
+            .and_then(|v| v.as_array());
+        let Some(arr) = arr_opt else {
+            break;
+        };
+        if arr.is_empty() {
+            break;
+        }
+
+        let mut msgs = Vec::with_capacity(arr.len());
+        for raw in arr {
+            if let Some(mut inc) =
+                normalize_ws_message_with_aliases(raw, true, &session.uid, &session.self_aliases)
+            {
+                inc.thread_id = gid.to_string();
+                msgs.push(inc);
+            }
+        }
+        if msgs.is_empty() || !on_page(&msgs) {
+            break;
+        }
+
+        let has_more = data
+            .get("hasMore")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if !has_more {
+            break;
+        }
+
+        let next_cursor = value_to_string(data.get("lastMsgId"))
+            .or_else(|| value_to_string(data.get("lastGlobalMsgId")))
+            .filter(|s| !s.is_empty() && s != "0")
+            .or_else(|| {
+                msgs.iter()
+                    .map(|m| m.msg_id.clone())
+                    .filter(|s| !s.is_empty() && s != "0")
+                    .min_by_key(|s| (s.len(), s.clone()))
+            });
+        let Some(next) = next_cursor else {
+            break;
+        };
+        if !seen_cursors.insert(next.clone()) || next == cursor {
+            break;
+        }
+        cursor = next;
+    }
+
+    Ok(())
 }

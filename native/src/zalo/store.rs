@@ -9,7 +9,8 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::models::{
-    ChatMessage, Conversation, GroupMember, QuoteInfo, ReactionCount, SearchResult, SharedMediaItem,
+    AttachmentItem, ChatMessage, Conversation, GroupMember, QuoteInfo, ReactionCount, SearchResult,
+    SharedMediaItem,
 };
 
 const DEFAULT_PAGE_LIMIT: i64 = 50;
@@ -39,7 +40,7 @@ pub struct ConversationSeed {
 }
 
 /// Full message record ready to be inserted into SQLite.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IncomingMessage {
     pub thread_type: i32,
     pub thread_id: String,
@@ -56,6 +57,7 @@ pub struct IncomingMessage {
     pub file_name: String,
     pub deleted: bool,
     pub quote: Option<QuoteInfo>,
+    pub attachments: Vec<AttachmentItem>,
     pub msg_type: String,
     pub ttl: i64,
     pub raw_json: String,
@@ -209,6 +211,14 @@ impl ChatStore {
             self.conn
                 .execute("ALTER TABLE messages ADD COLUMN ttl INTEGER NOT NULL DEFAULT 0", [])
                 .map_err(|e| format!("Migrate messages.ttl failed: {e}"))?;
+        }
+        if !msg_cols.contains("attachments_json") {
+            self.conn
+                .execute(
+                    "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+                    [],
+                )
+                .map_err(|e| format!("Migrate messages.attachments_json failed: {e}"))?;
         }
 
         let conv_cols = self.table_columns("conversations")?;
@@ -654,6 +664,11 @@ fn insert_message_in_tx(
         .as_ref()
         .and_then(|q| serde_json::to_string(q).ok())
         .unwrap_or_default();
+    let attachments_json = if msg.attachments.is_empty() {
+        "[]".to_string()
+    } else {
+        serde_json::to_string(&msg.attachments).unwrap_or_else(|_| "[]".to_string())
+    };
     let raw_preview = build_preview(&msg.kind, &msg.text, &msg.file_name);
     let preview = format_conversation_preview(
         msg.thread_type,
@@ -666,8 +681,9 @@ fn insert_message_in_tx(
         .execute(
             "INSERT OR IGNORE INTO messages
                 (account_id, thread_type, thread_id, msg_id, cli_msg_id, sender_id, sender_name,
-                 ts, is_self, kind, text, url, thumb, file_name, deleted, raw_json, quote_json, msg_type, ttl)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                 ts, is_self, kind, text, url, thumb, file_name, deleted, raw_json, quote_json,
+                 msg_type, ttl, attachments_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 account_id,
                 msg.thread_type,
@@ -688,10 +704,31 @@ fn insert_message_in_tx(
                 quote_json,
                 msg.msg_type,
                 msg.ttl,
+                attachments_json,
             ],
         )
         .map_err(|e| format!("Insert message failed: {e}"))?
         > 0;
+
+    if !inserted && msg.attachments.len() > 1 {
+        // Upgrade older single-attachment rows without reviving deleted messages or inflating unread counts.
+        let new_len = msg.attachments.len() as i64;
+        let _ = tx.execute(
+            "UPDATE messages
+             SET attachments_json = ?5
+             WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND msg_id = ?4
+               AND deleted = 0
+               AND (CASE WHEN json_valid(attachments_json) THEN json_array_length(attachments_json) ELSE 0 END) < ?6",
+            params![
+                account_id,
+                msg.thread_type,
+                msg.thread_id,
+                msg.msg_id,
+                attachments_json,
+                new_len
+            ],
+        );
+    }
 
     if inserted {
         let unread_delta = if count_unread && !msg.is_self { 1 } else { 0 };
@@ -769,7 +806,7 @@ impl ChatStore {
                  WHERE account_id = ?1
                    AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
                  ORDER BY pinned DESC, last_message_ts DESC, name ASC
-                 LIMIT 500",
+                 LIMIT 5000",
             )
             .map_err(|e| format!("Prepare list_conversations failed: {e}"))?;
 
@@ -835,6 +872,28 @@ impl ChatStore {
         Ok(out)
     }
 
+    /// Returns all `(thread_type, thread_id)` pairs stored for `account_id` without a row cap
+    /// so full-sync passes can backfill every group and thread.
+    pub fn list_all_conversation_ids(&self, account_id: &str) -> Result<Vec<(i32, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT thread_type, thread_id
+                 FROM conversations
+                 WHERE account_id = ?1
+                 ORDER BY last_message_ts DESC",
+            )
+            .map_err(|e| format!("Prepare list_all_conversation_ids failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![account_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| format!("Query list_all_conversation_ids failed: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| format!("Read conv id row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
     /// Fetches cursor-paginated messages (`before_ts`, `limit` clamped 1..=100) in chronological order,
     /// plus batched reaction counts (zero N+1 queries).
     pub fn get_messages(
@@ -854,10 +913,10 @@ impl ChatStore {
                 .conn
                 .prepare(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
-                            kind, text, url, thumb, file_name, deleted, quote_json
+                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json
                      FROM messages
                      WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND ts < ?4
-                     ORDER BY ts DESC, msg_id DESC
+                     ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC
                      LIMIT ?5",
                 )
                 .map_err(|e| format!("Prepare get_messages(cursor) failed: {e}"))?;
@@ -872,10 +931,10 @@ impl ChatStore {
                 .conn
                 .prepare(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
-                            kind, text, url, thumb, file_name, deleted, quote_json
+                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json
                      FROM messages
                      WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
-                     ORDER BY ts DESC, msg_id DESC
+                     ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC
                      LIMIT ?4",
                 )
                 .map_err(|e| format!("Prepare get_messages failed: {e}"))?;
@@ -942,10 +1001,10 @@ impl ChatStore {
                 .conn
                 .prepare(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
-                            kind, text, url, thumb, file_name, deleted, quote_json
+                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json
                      FROM messages
                      WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND ts <= ?4
-                     ORDER BY ts DESC, msg_id DESC
+                     ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC
                      LIMIT ?5",
                 )
                 .map_err(|e| format!("Prepare get_messages_around(older) failed: {e}"))?;
@@ -971,10 +1030,10 @@ impl ChatStore {
                 .conn
                 .prepare(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
-                            kind, text, url, thumb, file_name, deleted, quote_json
+                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json
                      FROM messages
                      WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND ts > ?4
-                     ORDER BY ts ASC, msg_id ASC
+                     ORDER BY ts ASC, length(msg_id) ASC, msg_id ASC
                      LIMIT ?5",
                 )
                 .map_err(|e| format!("Prepare get_messages_around(newer) failed: {e}"))?;
@@ -1469,6 +1528,12 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     } else {
         serde_json::from_str::<QuoteInfo>(&quote_raw).ok()
     };
+    let attach_raw: String = row.get(14).unwrap_or_default();
+    let attachments = if attach_raw.trim().is_empty() || attach_raw == "[]" {
+        Vec::new()
+    } else {
+        serde_json::from_str::<Vec<AttachmentItem>>(&attach_raw).unwrap_or_default()
+    };
     Ok(ChatMessage {
         thread_type: row.get(0)?,
         thread_id: row.get(1)?,
@@ -1484,6 +1549,7 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         file_name: row.get(11)?,
         deleted: row.get::<_, i64>(12).unwrap_or(0) != 0,
         quote,
+        attachments,
         reactions: Vec::new(),
     })
 }
