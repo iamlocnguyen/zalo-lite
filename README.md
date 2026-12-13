@@ -44,9 +44,3 @@
 
 - **Windows:** Tải trực tiếp file `.exe` và mở để chạy ngay không cần cài đặt. Nếu Windows SmartScreen hỏi xác nhận, chọn **More info** rồi bấm **Run anyway**.
 - **macOS:** Mở file `.dmg` và kéo **Zalo Lite.app** vào thư mục **Applications**. Vì bản phát hành miễn phí chưa ký chứng chỉ Apple Developer, ở lần mở đầu tiên hãy **chuột phải vào ứng dụng → Open (Mở)** (hoặc cho phép trong **System Settings → Privacy & Security → Open Anyway**).
-
----
-
-## Lưu ý sử dụng
-
-Zalo Lite là ứng dụng độc lập giao tiếp qua giao thức không chính thức, không thuộc VNG/Zalo. Việc sử dụng ứng dụng bên thứ ba có thể vi phạm Điều khoản sử dụng của Zalo và tiềm ẩn rủi ro yêu cầu xác minh hoặc khóa tài khoản. Khuyến nghị thử nghiệm trên tài khoản phụ trước khi sử dụng thường xuyên.
