@@ -6,6 +6,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
 const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
@@ -40,6 +41,18 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn DragQueryFileW(hdrop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+}
+
+/// Fast non-locking probe returning `true` when the Windows clipboard holds an image
+/// (`CF_DIB` or `CF_HDROP`) and contains no plain Unicode text (`CF_UNICODETEXT`),
+/// preventing duplicate image triggers on normal text `Ctrl+V`.
+pub fn clipboard_has_image_no_text() -> bool {
+    unsafe {
+        let has_img = IsClipboardFormatAvailable(CF_DIB) != 0
+            || IsClipboardFormatAvailable(CF_HDROP) != 0;
+        let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
+        has_img && !has_text
+    }
 }
 
 /// Reads an image from the Windows clipboard (`CF_DIB` screenshot/bitmap or `CF_HDROP`

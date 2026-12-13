@@ -636,11 +636,20 @@ impl ZaloEngine {
             quote_meta.as_ref(),
         )?;
         let ts = chrono::Utc::now().timestamp_millis();
-        let quote_info = quote_meta.map(|q| QuoteInfo {
-            msg_id: q.msg_id,
-            sender_id: q.sender_id,
-            sender_name: String::new(),
-            text: q.text,
+        let quote_info = quote_meta.map(|q| {
+            let q_name = if q.is_self || q.sender_id == sess.uid {
+                "Bạn".to_string()
+            } else if !q.sender_name.trim().is_empty() {
+                q.sender_name
+            } else {
+                q.sender_id.clone()
+            };
+            QuoteInfo {
+                msg_id: q.msg_id,
+                sender_id: q.sender_id,
+                sender_name: q_name,
+                text: q.text,
+            }
         });
         let inc = IncomingMessage {
             thread_type,

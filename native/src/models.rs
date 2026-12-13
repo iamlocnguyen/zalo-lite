@@ -513,5 +513,7 @@ pub enum UiEvent {
     },
     PhoneFound(FoundUser),
     ContactsSynced,
+    UpdateStatus(crate::updater::UpdateUiStatus),
+    UpdateApplyResult(Result<crate::updater::UpdateApplyOutcome, String>),
     Toast(String),
 }

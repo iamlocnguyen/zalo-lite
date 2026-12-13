@@ -5,6 +5,44 @@ use crate::models::{BoardItem, PollOptionItem, ReminderItem};
 use crate::zalo::api::call_zalo_api;
 use crate::zalo::auth::{value_to_string, ZaloSession};
 
+/// Calls a board/reminder GET endpoint and falls back gracefully on Zalo's `error (-1)`
+/// (trying `objectData`-wrapped params once when `try_wrap_object_data` is true, and returning
+/// `Value::Null` when the group has no board/reminder shard initialized).
+fn call_board_get_graceful(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    url: &str,
+    payload: &Value,
+    try_wrap_object_data: bool,
+    tag: &str,
+    target_id: &str,
+) -> Result<Value, String> {
+    match call_zalo_api(agent, session, "GET", url, &[], Some(payload)) {
+        Ok(d) => Ok(d),
+        Err(first_err) if first_err.contains("error (-1)") => {
+            let final_err = if try_wrap_object_data {
+                let wrapped = json!({ "objectData": payload.to_string() });
+                match call_zalo_api(agent, session, "GET", url, &[], Some(&wrapped)) {
+                    Ok(d) => return Ok(d),
+                    Err(second_err) => second_err,
+                }
+            } else {
+                first_err
+            };
+            crate::append_error_log(
+                "board",
+                &format!("{tag}(-1) target={target_id}: {final_err}"),
+            );
+            if final_err.contains("error (-1)") {
+                Ok(Value::Null)
+            } else {
+                Err(final_err)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Lists pinned notes & polls on a group board (`getListBoard`).
 pub fn get_group_board(
     agent: &ureq::Agent,
@@ -21,7 +59,15 @@ pub fn get_group_board(
         "last_type": 0,
         "imei": session.imei,
     });
-    let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    let data = call_board_get_graceful(
+        agent,
+        session,
+        &url,
+        &payload,
+        true,
+        "get_group_board",
+        group_id,
+    )?;
     let mut out = Vec::new();
     if let Some(arr) = data.get("items").and_then(|v| v.as_array()) {
         for item in arr {
@@ -192,7 +238,15 @@ pub fn get_reminders(
     } else {
         json!({ "objectData": json!({ "uid": thread_id, "board_type": 1, "page": 1, "count": 20, "last_id": 0, "last_type": 0 }).to_string() })
     };
-    let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    let data = call_board_get_graceful(
+        agent,
+        session,
+        &url,
+        &payload,
+        false,
+        "get_reminders",
+        thread_id,
+    )?;
     let parsed = match &data {
         Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
         v => v.clone(),

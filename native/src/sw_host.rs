@@ -12,8 +12,9 @@ use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use egui_winit::ActionRequested;
 use softbuffer::{Context as SoftContext, Surface as SoftSurface};
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 /// Returns `true` while Windows IME/TSF has an active preedit composition or committed
@@ -109,6 +110,9 @@ where
         queued_egui_events: VecDeque::new(),
         ime_composing: false,
         ime_commit_this_frame: false,
+        modifiers: ModifiersState::empty(),
+        window_focused: true,
+        pending_image_paste: false,
         init_error: None,
     };
 
@@ -120,6 +124,25 @@ where
         return Err(err);
     }
     Ok(())
+}
+
+/// Returns `true` when `event` is a non-repeating Paste keyboard chord (`Ctrl+V` on Windows,
+/// `Cmd+V` on macOS, `Shift+Insert`, or `Paste` media key) without `Alt`/`AltGr`.
+fn is_paste_chord(event: &KeyEvent, modifiers: ModifiersState) -> bool {
+    if event.state != ElementState::Pressed || event.repeat || modifiers.alt_key() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    let cmd_only = modifiers.super_key() && !modifiers.control_key();
+    #[cfg(not(target_os = "macos"))]
+    let cmd_only = modifiers.control_key() && !modifiers.super_key();
+
+    match event.logical_key.as_ref() {
+        Key::Named(NamedKey::Paste) => true,
+        Key::Named(NamedKey::Insert) => modifiers.shift_key() && !modifiers.control_key() && !modifiers.super_key(),
+        Key::Character(c) if c.is_ascii() => cmd_only && c.eq_ignore_ascii_case("v"),
+        _ => cmd_only && event.physical_key == PhysicalKey::Code(KeyCode::KeyV),
+    }
 }
 
 fn install_repaint_callback(egui_ctx: &egui::Context, proxy: EventLoopProxy<HostEvent>) {
@@ -154,6 +177,9 @@ struct SoftwareHost<A: SwApp> {
     queued_egui_events: VecDeque<egui::Event>,
     ime_composing: bool,
     ime_commit_this_frame: bool,
+    modifiers: ModifiersState,
+    window_focused: bool,
+    pending_image_paste: bool,
     init_error: Option<String>,
 }
 
@@ -256,8 +282,10 @@ impl<A: SwApp> SoftwareHost<A> {
             .insert(ViewportId::ROOT, self.vp_info.clone());
 
         let ime_busy = self.ime_composing || self.ime_commit_this_frame;
+        let image_paste = std::mem::take(&mut self.pending_image_paste);
         self.egui_ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("sw_host_ime_busy"), ime_busy);
+            d.insert_temp(egui::Id::new("sw_host_paste_action"), image_paste);
         });
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
@@ -306,14 +334,12 @@ impl<A: SwApp> SoftwareHost<A> {
                     ActionRequested::Cut => self.queued_egui_events.push_back(egui::Event::Cut),
                     ActionRequested::Copy => self.queued_egui_events.push_back(egui::Event::Copy),
                     ActionRequested::Paste => {
-                        self.egui_ctx.data_mut(|d| {
-                            d.insert_temp(egui::Id::new("sw_host_paste_action"), true);
-                        });
-                        if let Some(txt) = state.clipboard_text() {
-                            if !txt.is_empty() {
-                                self.queued_egui_events
-                                    .push_back(egui::Event::Paste(txt.replace("\r\n", "\n")));
-                            }
+                        let text = state.clipboard_text().filter(|t| !t.is_empty());
+                        if let Some(txt) = text {
+                            self.queued_egui_events
+                                .push_back(egui::Event::Paste(txt.replace("\r\n", "\n")));
+                        } else if crate::win_clip::clipboard_has_image_no_text() {
+                            self.pending_image_paste = true;
                         }
                         win.request_redraw();
                     }
@@ -427,6 +453,19 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
             }
         };
 
+        // Center the initial window inside the monitor's usable work area so the bottom
+        // composer never starts clipped beneath the OS taskbar on 1080p / 125% DPI displays.
+        if let Some(mon) = win.current_monitor() {
+            let mon_pos = mon.position();
+            let mon_size = mon.size();
+            let outer = win.outer_size();
+            let taskbar_margin = (56.0 * win.scale_factor()).round() as i32;
+            let usable_h = (mon_size.height as i32 - taskbar_margin).max(320);
+            let x = mon_pos.x + ((mon_size.width as i32 - outer.width as i32) / 2).max(0);
+            let y = mon_pos.y + ((usable_h - outer.height as i32) / 2).max(0);
+            win.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+
         let sb_ctx = match SoftContext::new(Arc::clone(&win)) {
             Ok(c) => c,
             Err(e) => {
@@ -499,6 +538,9 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
             }
             other => {
                 match &other {
+                    WindowEvent::ModifiersChanged(mods) => {
+                        self.modifiers = mods.state();
+                    }
                     WindowEvent::Ime(ime) => match ime {
                         winit::event::Ime::Preedit(txt, _) => {
                             self.ime_composing = !txt.is_empty();
@@ -513,15 +555,42 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
                         }
                         _ => {}
                     },
-                    WindowEvent::Focused(false) => {
-                        self.ime_composing = false;
-                        self.ime_commit_this_frame = false;
+                    WindowEvent::Focused(focused) => {
+                        self.window_focused = *focused;
+                        if !focused {
+                            self.ime_composing = false;
+                            self.ime_commit_this_frame = false;
+                            self.modifiers = ModifiersState::empty();
+                        }
                     }
                     _ => {}
                 }
+                let is_paste = self.window_focused
+                    && matches!(
+                        &other,
+                        WindowEvent::KeyboardInput {
+                            event,
+                            is_synthetic: false,
+                            ..
+                        } if is_paste_chord(event, self.modifiers)
+                    );
                 if let Some(state) = self.egui_state.as_mut() {
+                    let before_events = state.egui_input().events.len();
                     let resp = state.on_window_event(&win, &other);
-                    if resp.repaint {
+                    let mut need_redraw = resp.repaint;
+                    if is_paste {
+                        // Why: egui-winit swallows Ctrl+V without pushing Key::V or Event::Paste
+                        // when the clipboard contains only an image (no text); detect that gap
+                        // immediately and signal image paste only if no text Event::Paste was emitted.
+                        let text_pasted = state.egui_input().events[before_events..]
+                            .iter()
+                            .any(|e| matches!(e, egui::Event::Paste(_)));
+                        if !text_pasted && crate::win_clip::clipboard_has_image_no_text() {
+                            self.pending_image_paste = true;
+                            need_redraw = true;
+                        }
+                    }
+                    if need_redraw {
                         win.request_redraw();
                     }
                 }

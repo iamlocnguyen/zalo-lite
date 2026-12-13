@@ -11,6 +11,8 @@ mod backend;
 mod models;
 mod sw_host;
 mod ui;
+mod updater;
+mod version;
 #[cfg(windows)]
 mod win_clip;
 #[cfg(target_os = "macos")]
@@ -178,9 +180,15 @@ fn main() -> Result<(), String> {
         run_self_check();
         return Ok(());
     }
+    if let Some(update_res) = updater::maybe_handle_cli_update_mode() {
+        return update_res;
+    }
     if std::env::args().any(|a| a == "--sync-now") {
         run_sync_now_cli();
         return Ok(());
+    }
+    if std::env::args().any(|a| a == "--check-update") {
+        return run_update_check_cli();
     }
 
     // Enforce single-instance before initializing engine so a 2nd launch immediately
@@ -206,7 +214,7 @@ fn main() -> Result<(), String> {
             width: 64,
             height: 64,
         }))
-        .with_inner_size([1120.0, 720.0])
+        .with_inner_size([1080.0, 680.0])
         .with_min_inner_size([840.0, 520.0]);
 
     sw_host::run_software_app(viewport, move |ctx| {
@@ -255,14 +263,22 @@ fn configure_vietnamese_fonts(ctx: &egui::Context) {
                 .insert("win_vn".to_owned(), egui::FontData::from_owned(bytes).into());
             let mut prop = vec!["win_vn".to_owned()];
             let mut mono = vec!["win_vn".to_owned()];
-            // Why: segoeui.ttf has 0 emoji/symbol glyphs; seguisym.ttf (2.5 MB) avoids tofu boxes
-            // for common Unicode emojis without loading the 13 MB COLRv1 seguiemj.ttf.
+            // Why: segoeui.ttf has 0 emoji/symbol glyphs; seguisym.ttf (2.5 MB) covers geometric
+            // symbols and seguiemj.ttf (outline glyf table in ab_glyph) avoids tofu boxes for
+            // Unicode emojis like 🛒/🍀/🤍 while keeping total app RAM well under 200 MB.
             if let Ok(sym_bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
                 fonts
                     .font_data
                     .insert("win_sym".to_owned(), egui::FontData::from_owned(sym_bytes).into());
                 prop.push("win_sym".to_owned());
                 mono.push("win_sym".to_owned());
+            }
+            if let Ok(emj_bytes) = std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf") {
+                fonts
+                    .font_data
+                    .insert("win_emj".to_owned(), egui::FontData::from_owned(emj_bytes).into());
+                prop.push("win_emj".to_owned());
+                mono.push("win_emj".to_owned());
             }
             fonts.families.insert(egui::FontFamily::Proportional, prop);
             fonts.families.insert(egui::FontFamily::Monospace, mono);
@@ -421,6 +437,17 @@ struct ZaloLiteApp {
     active_reaction_picker: Option<String>,
     show_emoji_popover: bool,
     focus_composer_next_frame: bool,
+    /// Tracks which sidebar conversation row `(thread_type, thread_id)` received the primary
+    /// mouse press so releasing inside the same row still switches chats despite minor drift.
+    pressed_conv_row: Option<(i32, String)>,
+
+    // Auto-updater state (background manifest check + banner + Settings -> System)
+    update_status: updater::UpdateUiStatus,
+    update_prefs: updater::UpdatePreferences,
+    update_banner_dismissed: bool,
+    update_in_flight: bool,
+    update_apply_in_flight: bool,
+    update_check_manual: bool,
 }
 
 impl ZaloLiteApp {
@@ -487,6 +514,64 @@ impl ZaloLiteApp {
             Some((handle, rx_cmd)) => (Some(handle), Some(rx_cmd)),
             None => (None, None),
         };
+
+        let update_data_dir = zalo::dpapi::data_dir();
+        let update_prefs = updater::load_preferences(&update_data_dir);
+        let auto_update_enabled = update_prefs.auto_check
+            && (!cfg!(debug_assertions)
+                || std::env::var_os("ZALO_LITE_UPDATE_MANIFEST_URL").is_some());
+        if auto_update_enabled {
+            let upd_tx = tx.clone();
+            let upd_ctx = egui_ctx.clone();
+            thread::spawn(move || {
+                // Delay first check slightly so startup login/WS connect stays responsive,
+                // then poll every 6 hours while running in the foreground or tray.
+                thread::sleep(Duration::from_secs(10));
+                loop {
+                    let mut prefs = updater::load_preferences(&update_data_dir);
+                    if prefs.auto_check {
+                        let ctx_dl = upd_ctx.clone();
+                        let tx_dl = upd_tx.clone();
+                        let res = updater::check_and_stage_update(&update_data_dir, |ver| {
+                            let _ = tx_dl.send(UiEvent::UpdateStatus(
+                                updater::UpdateUiStatus::Downloading {
+                                    version: ver.to_string(),
+                                },
+                            ));
+                            ctx_dl.request_repaint();
+                        });
+                        match res {
+                            Ok(updater::UpdateCheckOutcome::Ready(ready)) => {
+                                prefs.last_checked_ms = chrono::Utc::now().timestamp_millis();
+                                let _ = updater::save_preferences(&update_data_dir, &prefs);
+                                let _ = upd_tx.send(UiEvent::UpdateStatus(
+                                    updater::UpdateUiStatus::Ready(ready),
+                                ));
+                                upd_ctx.request_repaint();
+                            }
+                            Ok(updater::UpdateCheckOutcome::UpToDate { latest_version }) => {
+                                prefs.last_checked_ms = chrono::Utc::now().timestamp_millis();
+                                let _ = updater::save_preferences(&update_data_dir, &prefs);
+                                let _ = upd_tx.send(UiEvent::UpdateStatus(
+                                    updater::UpdateUiStatus::UpToDate {
+                                        checked_version: latest_version,
+                                    },
+                                ));
+                                upd_ctx.request_repaint();
+                            }
+                            Err(err) => {
+                                append_error_log("updater", &format!("background check failed: {err}"));
+                                let _ = upd_tx.send(UiEvent::UpdateStatus(
+                                    updater::UpdateUiStatus::Error(err),
+                                ));
+                                upd_ctx.request_repaint();
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_secs(6 * 3600));
+                }
+            });
+        }
 
         Self {
             _backend_proc: backend_proc,
@@ -584,6 +669,13 @@ impl ZaloLiteApp {
             active_reaction_picker: None,
             show_emoji_popover: false,
             focus_composer_next_frame: false,
+            pressed_conv_row: None,
+            update_status: updater::UpdateUiStatus::Idle,
+            update_prefs,
+            update_banner_dismissed: false,
+            update_in_flight: false,
+            update_apply_in_flight: false,
+            update_check_manual: false,
         }
     }
 
@@ -592,7 +684,7 @@ impl ZaloLiteApp {
         self.toast_until = Some(Instant::now() + Duration::from_millis(3400));
     }
 
-    fn is_any_modal_open(&self) -> bool {
+    fn is_non_lightbox_modal_open(&self) -> bool {
         self.show_phone_modal
             || self.forward_msg_id.is_some()
             || self.show_sticker_modal
@@ -602,8 +694,62 @@ impl ZaloLiteApp {
             || self.settings_modal.open
             || self.create_group.open
             || self.friends_modal.open
-            || self.lightbox.url.is_some()
             || self.pending_confirm.is_some()
+    }
+
+    fn is_any_modal_open(&self) -> bool {
+        self.is_non_lightbox_modal_open() || self.lightbox.url.is_some()
+    }
+
+    /// Renders a translucent full-viewport click-blocking backdrop behind open modals so
+    /// pointer clicks cannot pass through to the chat feed, sidebar, or nav rail underneath.
+    fn render_modal_backdrop(&self, ctx: &egui::Context) {
+        if !self.is_non_lightbox_modal_open() {
+            return;
+        }
+        let screen = ctx.input(|i| i.viewport_rect());
+        egui::Area::new(egui::Id::new("zalo_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let _ = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter()
+                    .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(115));
+            });
+    }
+
+    /// Handles `Escape` on the top-most modal layer so stacked modals close one at a time
+    /// without leaking the keystroke to the underlying chat workspace.
+    fn handle_top_modal_escape(&mut self, ctx: &egui::Context) {
+        if !self.is_non_lightbox_modal_open() || self.lightbox.url.is_some() {
+            return;
+        }
+        // Only consume Escape here for modals that are either top-most confirm or inline modals;
+        // Settings/CreateGroup/Friends handle their own Escape when on top.
+        let top_is_handled_elsewhere = self.pending_confirm.is_none()
+            && (self.settings_modal.open || self.create_group.open || self.friends_modal.open);
+        if top_is_handled_elsewhere {
+            return;
+        }
+        if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            return;
+        }
+        if self.pending_confirm.take().is_some() {
+            return;
+        }
+        if self.show_link_modal {
+            self.show_link_modal = false;
+        } else if self.show_card_modal {
+            self.show_card_modal = false;
+        } else if self.show_poll_modal {
+            self.show_poll_modal = false;
+        } else if self.show_sticker_modal {
+            self.show_sticker_modal = false;
+        } else if self.forward_msg_id.is_some() {
+            self.forward_msg_id = None;
+        } else if self.show_phone_modal {
+            self.show_phone_modal = false;
+        }
     }
 
     /// Clears all in-memory user/session UI buffers on logout so a subsequent account
@@ -635,6 +781,7 @@ impl ZaloLiteApp {
         self.sync_status_text = None;
         self.sync_in_flight = false;
         self.selected_label_id = None;
+        self.pressed_conv_row = None;
         self.msg_search_results.clear();
         self.show_msg_search = false;
         self.contacts = ContactsState::default();
@@ -809,6 +956,126 @@ impl ZaloLiteApp {
         self._backend_proc.shutdown();
         SHUTDOWN_COMPLETE.store(true, Ordering::Release);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Starts an asynchronous update check (manual or scheduled) and stages any newer binary.
+    fn trigger_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.update_in_flight || self.update_apply_in_flight {
+            return;
+        }
+        self.update_in_flight = true;
+        self.update_check_manual = manual;
+        if manual {
+            self.update_banner_dismissed = false;
+        }
+        self.update_status = updater::UpdateUiStatus::Checking;
+
+        let tx = self.tx.clone();
+        let ctx_bg = ctx.clone();
+        thread::spawn(move || {
+            let data_dir = zalo::dpapi::data_dir();
+            let tx_dl = tx.clone();
+            let ctx_dl = ctx_bg.clone();
+            let res = updater::check_and_stage_update(&data_dir, |ver| {
+                let _ = tx_dl.send(UiEvent::UpdateStatus(
+                    updater::UpdateUiStatus::Downloading {
+                        version: ver.to_string(),
+                    },
+                ));
+                ctx_dl.request_repaint();
+            });
+            let mut prefs = updater::load_preferences(&data_dir);
+            match res {
+                Ok(updater::UpdateCheckOutcome::Ready(ready)) => {
+                    prefs.last_checked_ms = chrono::Utc::now().timestamp_millis();
+                    let _ = updater::save_preferences(&data_dir, &prefs);
+                    let _ = tx.send(UiEvent::UpdateStatus(updater::UpdateUiStatus::Ready(ready)));
+                }
+                Ok(updater::UpdateCheckOutcome::UpToDate { latest_version }) => {
+                    prefs.last_checked_ms = chrono::Utc::now().timestamp_millis();
+                    let _ = updater::save_preferences(&data_dir, &prefs);
+                    let _ = tx.send(UiEvent::UpdateStatus(
+                        updater::UpdateUiStatus::UpToDate {
+                            checked_version: latest_version,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    append_error_log("updater", &format!("manual check failed: {err}"));
+                    let _ = tx.send(UiEvent::UpdateStatus(updater::UpdateUiStatus::Error(err)));
+                }
+            }
+            ctx_bg.request_repaint();
+        });
+    }
+
+    /// Launches the staged updater binary (Windows `--apply-update` or macOS `.dmg` bundle swap)
+    /// on a background thread and triggers `exit_app_cleanly` once handoff succeeds.
+    fn trigger_apply_update(&mut self, ctx: &egui::Context) {
+        if self.update_apply_in_flight {
+            return;
+        }
+        let ready = match &self.update_status {
+            updater::UpdateUiStatus::Ready(r) => r.clone(),
+            _ => return,
+        };
+        self.update_apply_in_flight = true;
+        self.update_status = updater::UpdateUiStatus::Applying {
+            version: ready.version.clone(),
+        };
+
+        let tx = self.tx.clone();
+        let ctx_bg = ctx.clone();
+        thread::spawn(move || {
+            let res = updater::prepare_and_launch_update(&ready);
+            let _ = tx.send(UiEvent::UpdateApplyResult(res));
+            ctx_bg.request_repaint();
+        });
+    }
+
+    /// Renders a slim top update banner whenever a verified release is staged and not dismissed.
+    fn render_update_banner(&mut self, ctx: &egui::Context) {
+        if self.update_banner_dismissed {
+            return;
+        }
+        let (ver, applying) = match &self.update_status {
+            updater::UpdateUiStatus::Ready(r) => (r.version.clone(), false),
+            updater::UpdateUiStatus::Applying { version } => (version.clone(), true),
+            _ => return,
+        };
+
+        egui::TopBottomPanel::top("update_banner")
+            .frame(
+                egui::Frame::NONE
+                    .fill(C_PRIMARY_SOFT)
+                    .stroke(egui::Stroke::new(1.0_f32, C_PRIMARY))
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let text = if applying {
+                        format!("Đang cài đặt Zalo Lite v{ver} và khởi động lại...")
+                    } else {
+                        format!("Đã sẵn sàng bản cập nhật mới Zalo Lite v{ver}")
+                    };
+                    ui.label(egui::RichText::new(text).color(C_TEXT).strong().small());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !applying {
+                            if theme::ghost_button(ui, "Để sau").clicked() {
+                                self.update_banner_dismissed = true;
+                                self.update_prefs.skipped_version = ver.clone();
+                                let _ = updater::save_preferences(
+                                    &zalo::dpapi::data_dir(),
+                                    &self.update_prefs,
+                                );
+                            }
+                            if primary_button(ui, "Cập nhật & khởi động lại").clicked() {
+                                self.trigger_apply_update(ctx);
+                            }
+                        }
+                    });
+                });
+            });
     }
 
     fn reload_conversations(&self, ctx: &egui::Context) {
@@ -1141,7 +1408,12 @@ impl ZaloLiteApp {
                 UiEvent::Undo { global_msg_id } => {
                     if let Some(m) = self.messages.iter_mut().find(|m| m.msg_id == global_msg_id) {
                         m.deleted = true;
+                        m.text = "Tin nhắn đã được thu hồi".to_string();
+                        m.url.clear();
+                        m.thumb.clear();
                     }
+                    // Refresh sidebar preview immediately when a recalled message was the latest one.
+                    self.reload_conversations(ctx);
                 }
                 UiEvent::DeletedLocal { msg_id } => {
                     self.messages.retain(|m| m.msg_id != msg_id);
@@ -1495,6 +1767,71 @@ impl ZaloLiteApp {
                                     });
                                 }
                             });
+                        }
+                    }
+                }
+                UiEvent::UpdateStatus(status) => {
+                    self.update_in_flight = matches!(
+                        status,
+                        updater::UpdateUiStatus::Checking
+                            | updater::UpdateUiStatus::Downloading { .. }
+                    );
+                    match status {
+                        updater::UpdateUiStatus::Ready(ref ready) => {
+                            if !self.update_check_manual
+                                && ready.version == self.update_prefs.skipped_version
+                            {
+                                self.update_banner_dismissed = true;
+                            } else {
+                                self.update_banner_dismissed = false;
+                            }
+                            self.update_status = status;
+                            self.update_check_manual = false;
+                        }
+                        updater::UpdateUiStatus::UpToDate { .. } => {
+                            if self.update_check_manual {
+                                self.update_status = status;
+                                self.update_check_manual = false;
+                            } else if !matches!(
+                                self.update_status,
+                                updater::UpdateUiStatus::Ready(_)
+                                    | updater::UpdateUiStatus::Applying { .. }
+                            ) {
+                                self.update_status = updater::UpdateUiStatus::Idle;
+                            }
+                        }
+                        updater::UpdateUiStatus::Error(ref err) => {
+                            if self.update_check_manual {
+                                self.toast(format!("Kiểm tra cập nhật lỗi: {err}"));
+                                self.update_status = status;
+                                self.update_check_manual = false;
+                            } else if !matches!(
+                                self.update_status,
+                                updater::UpdateUiStatus::Ready(_)
+                                    | updater::UpdateUiStatus::Applying { .. }
+                            ) {
+                                self.update_status = updater::UpdateUiStatus::Idle;
+                            }
+                        }
+                        other => {
+                            self.update_status = other;
+                        }
+                    }
+                }
+                UiEvent::UpdateApplyResult(res) => {
+                    self.update_apply_in_flight = false;
+                    match res {
+                        Ok(updater::UpdateApplyOutcome::ExitAppNow) => {
+                            self.exit_app_cleanly(ctx);
+                            return;
+                        }
+                        Ok(updater::UpdateApplyOutcome::OpenedInstaller(msg)) => {
+                            self.toast(msg);
+                            self.update_status = updater::UpdateUiStatus::Idle;
+                        }
+                        Err(err) => {
+                            self.toast(err.clone());
+                            self.update_status = updater::UpdateUiStatus::Error(err);
                         }
                     }
                 }
@@ -1939,6 +2276,27 @@ impl ZaloLiteApp {
                 let total_h = ui.available_height();
                 let list_height = (total_h - footer_h).max(120.0);
                 let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                let (primary_pressed, primary_released, primary_down, interact_pos) =
+                    ctx.input(|i| {
+                        (
+                            i.pointer.primary_pressed(),
+                            i.pointer.primary_released(),
+                            i.pointer.primary_down(),
+                            i.pointer.interact_pos(),
+                        )
+                    });
+                let modal_or_popup_open =
+                    self.is_any_modal_open() || egui::Popup::is_any_open(ctx);
+                let prev_pressed_row = if modal_or_popup_open {
+                    None
+                } else {
+                    self.pressed_conv_row.clone()
+                };
+                let mut next_pressed_row = if primary_pressed || modal_or_popup_open {
+                    None
+                } else {
+                    prev_pressed_row.clone()
+                };
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(sidebar_inner_w, list_height),
@@ -1947,6 +2305,12 @@ impl ZaloLiteApp {
                         ui.set_max_width(sidebar_inner_w);
                         egui::ScrollArea::vertical()
                             .id_salt("conv_list_scroll")
+                            // Why: allow only mouse wheel and scrollbar scrolling on sidebar rows so slight
+                            // pointer movement during a click is not hijacked into a scroll drag.
+                            .scroll_source(
+                                egui::containers::scroll_area::ScrollSource::MOUSE_WHEEL
+                                    | egui::containers::scroll_area::ScrollSource::SCROLL_BAR,
+                            )
                             .max_width(sidebar_inner_w)
                             .auto_shrink([false; 2])
                             .show(ui, |ui| {
@@ -1991,222 +2355,252 @@ impl ZaloLiteApp {
                                         .map(|(t, id, _)| *t == c.thread_type && *id == c.thread_id)
                                         .unwrap_or(false);
 
-                                    let (row_rect, row_resp) = ui.allocate_exact_size(
-                                        egui::vec2(row_w, 60.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let hovered = pointer_pos.map_or(false, |p| row_rect.contains(p))
-                                        && ui.is_enabled();
-                                    let bg = if is_active {
-                                        C_PRIMARY_SOFT
-                                    } else if hovered {
-                                        C_ELEVATED
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    };
-                                    if bg != egui::Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(row_rect, 10.0, bg);
-                                    }
-                                    if is_active {
-                                        let bar = egui::Rect::from_min_size(
-                                            egui::pos2(row_rect.left(), row_rect.center().y - 13.0),
-                                            egui::vec2(3.0, 26.0),
+                                    // Why: key each row by `(thread_type, thread_id)` so live list
+                                    // reorders or badge updates never shift `potential_click_id`.
+                                    ui.push_id((c.thread_type, &c.thread_id), |ui| {
+                                        let (row_rect, row_resp) = ui.allocate_exact_size(
+                                            egui::vec2(row_w, 60.0),
+                                            egui::Sense::click(),
                                         );
-                                        ui.painter().rect_filled(bar, 2.0, C_NAV_BLUE);
-                                    }
+                                        let hit_rect = row_rect.intersect(ui.clip_rect());
+                                        let hovered = pointer_pos
+                                            .is_some_and(|p| hit_rect.contains(p))
+                                            && ui.is_enabled();
+                                        let bg = if is_active {
+                                            C_PRIMARY_SOFT
+                                        } else if hovered {
+                                            C_ELEVATED
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        };
+                                        if bg != egui::Color32::TRANSPARENT {
+                                            ui.painter().rect_filled(row_rect, 10.0, bg);
+                                        }
+                                        if is_active {
+                                            let bar = egui::Rect::from_min_size(
+                                                egui::pos2(row_rect.left(), row_rect.center().y - 13.0),
+                                                egui::vec2(3.0, 26.0),
+                                            );
+                                            ui.painter().rect_filled(bar, 2.0, C_NAV_BLUE);
+                                        }
 
-                                    let inner = row_rect.shrink2(egui::vec2(8.0, 8.0));
-                                    ui.allocate_new_ui(
-                                        egui::UiBuilder::new().max_rect(inner),
-                                        |ui| {
-                                            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-                                            ui.spacing_mut().interact_size.y = 18.0;
-                                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                                            ui.horizontal(|ui| {
-                                                theme::draw_avatar(
-                                                    ui,
-                                                    &c.name,
-                                                    40.0,
-                                                    c.thread_type == 1,
-                                                    None,
-                                                );
-                                                let text_col_w = ui.available_width().max(60.0);
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(text_col_w, inner.height()),
-                                                    egui::Layout::top_down(egui::Align::Min),
-                                                    |ui| {
-                                                        ui.set_max_width(text_col_w);
-                                                        let ts_txt = format_ts(c.last_message_ts);
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(text_col_w, 20.0),
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.colored_label(
-                                                                    if c.unread_count > 0 {
-                                                                        C_PRIMARY
-                                                                    } else {
-                                                                        C_MUTED
-                                                                    },
-                                                                    egui::RichText::new(ts_txt)
-                                                                        .size(11.0),
-                                                                );
-                                                                ui.with_layout(
-                                                                    egui::Layout::left_to_right(
-                                                                        egui::Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.set_max_width(
-                                                                            ui.available_width(),
-                                                                        );
-                                                                        if c.pinned {
-                                                                            let (pr, _) = ui
-                                                                                .allocate_exact_size(
-                                                                                    egui::vec2(
-                                                                                        12.0, 12.0,
-                                                                                    ),
-                                                                                    egui::Sense::hover(),
-                                                                                );
-                                                                            icons::paint_icon(
-                                                                                ui.painter(),
-                                                                                pr.center(),
-                                                                                11.0,
-                                                                                Icon::Pin,
-                                                                                C_PRIMARY,
-                                                                            );
-                                                                        }
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                egui::RichText::new(
-                                                                                    &c.name,
-                                                                                )
-                                                                                .strong()
-                                                                                .size(13.6)
-                                                                                .color(C_TEXT),
-                                                                            )
-                                                                            .truncate(),
-                                                                        );
-                                                                    },
-                                                                );
-                                                            },
-                                                        );
-
-                                                        ui.allocate_ui_with_layout(
-                                                            egui::vec2(text_col_w, 18.0),
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                if c.unread_count > 0 {
-                                                                    let badge =
-                                                                        if c.unread_count > 99 {
-                                                                            "99+".to_string()
+                                        let inner = row_rect.shrink2(egui::vec2(8.0, 8.0));
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new().max_rect(inner),
+                                            |ui| {
+                                                ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+                                                ui.spacing_mut().interact_size.y = 18.0;
+                                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                                                ui.horizontal(|ui| {
+                                                    theme::draw_avatar(
+                                                        ui,
+                                                        &c.name,
+                                                        40.0,
+                                                        c.thread_type == 1,
+                                                        None,
+                                                    );
+                                                    let text_col_w = ui.available_width().max(60.0);
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(text_col_w, inner.height()),
+                                                        egui::Layout::top_down(egui::Align::Min),
+                                                        |ui| {
+                                                            ui.set_max_width(text_col_w);
+                                                            let ts_txt = format_ts(c.last_message_ts);
+                                                            ui.allocate_ui_with_layout(
+                                                                egui::vec2(text_col_w, 20.0),
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.colored_label(
+                                                                        if c.unread_count > 0 {
+                                                                            C_PRIMARY
                                                                         } else {
-                                                                            c.unread_count
-                                                                                .to_string()
-                                                                        };
-                                                                    theme::badge_pill(
-                                                                        ui,
-                                                                        &badge,
-                                                                        if c.muted {
                                                                             C_MUTED
-                                                                        } else {
-                                                                            C_BADGE
+                                                                        },
+                                                                        egui::RichText::new(ts_txt)
+                                                                            .size(11.0),
+                                                                    );
+                                                                    ui.with_layout(
+                                                                        egui::Layout::left_to_right(
+                                                                            egui::Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            ui.set_max_width(
+                                                                                ui.available_width(),
+                                                                            );
+                                                                            if c.pinned {
+                                                                                let (pr, _) = ui
+                                                                                    .allocate_exact_size(
+                                                                                        egui::vec2(
+                                                                                            12.0, 12.0,
+                                                                                        ),
+                                                                                        egui::Sense::hover(),
+                                                                                    );
+                                                                                icons::paint_icon(
+                                                                                    ui.painter(),
+                                                                                    pr.center(),
+                                                                                    11.0,
+                                                                                    Icon::Pin,
+                                                                                    C_PRIMARY,
+                                                                                );
+                                                                            }
+                                                                            // Why: suppress elided tooltips so an `Order::Tooltip`
+                                                                            // layer cannot cover the pointer and eat row clicks.
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    egui::RichText::new(
+                                                                                        &c.name,
+                                                                                    )
+                                                                                    .strong()
+                                                                                    .size(13.6)
+                                                                                    .color(C_TEXT),
+                                                                                )
+                                                                                .truncate()
+                                                                                .show_tooltip_when_elided(false),
+                                                                            );
                                                                         },
                                                                     );
-                                                                }
-                                                                if c.muted {
-                                                                    let (mr, _) = ui
-                                                                        .allocate_exact_size(
-                                                                            egui::vec2(13.0, 13.0),
-                                                                            egui::Sense::hover(),
-                                                                        );
-                                                                    icons::paint_icon(
-                                                                        ui.painter(),
-                                                                        mr.center(),
-                                                                        11.0,
-                                                                        Icon::Mute,
-                                                                        C_MUTED,
-                                                                    );
-                                                                }
-                                                                ui.with_layout(
-                                                                    egui::Layout::left_to_right(
-                                                                        egui::Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.set_max_width(
-                                                                            ui.available_width(),
-                                                                        );
-                                                                        let preview_txt = if c
-                                                                            .last_message_preview
-                                                                            .is_empty()
-                                                                        {
-                                                                            "Chưa có tin nhắn"
-                                                                        } else {
-                                                                            c.last_message_preview
-                                                                                .as_str()
-                                                                        };
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                egui::RichText::new(
-                                                                                    preview_txt,
-                                                                                )
-                                                                                .size(12.2)
-                                                                                .color(
-                                                                                    if c.unread_count
-                                                                                        > 0
-                                                                                    {
-                                                                                        C_TEXT
-                                                                                    } else {
-                                                                                        C_SUBTEXT
-                                                                                    },
-                                                                                ),
-                                                                            )
-                                                                            .truncate(),
-                                                                        );
-                                                                    },
-                                                                );
-                                                            },
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                        },
-                                    );
+                                                                },
+                                                            );
 
-                                    if hovered {
-                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if row_resp.clicked() {
-                                        clicked_conv = Some((
-                                            c.thread_type,
-                                            c.thread_id.clone(),
-                                            c.name.clone(),
-                                        ));
-                                    }
-                                    row_resp.context_menu(|ui| {
-                                        let pin_lbl = if c.pinned { "Bỏ ghim hội thoại" } else { "Ghim hội thoại" };
-                                        if ui.button(pin_lbl).clicked() {
-                                            sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "pin", !c.pinned));
-                                            ui.close_menu();
+                                                            ui.allocate_ui_with_layout(
+                                                                egui::vec2(text_col_w, 18.0),
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    if c.unread_count > 0 {
+                                                                        let badge =
+                                                                            if c.unread_count > 99 {
+                                                                                "99+".to_string()
+                                                                            } else {
+                                                                                c.unread_count
+                                                                                    .to_string()
+                                                                            };
+                                                                        theme::badge_pill(
+                                                                            ui,
+                                                                            &badge,
+                                                                            if c.muted {
+                                                                                C_MUTED
+                                                                            } else {
+                                                                                C_BADGE
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                    if c.muted {
+                                                                        let (mr, _) = ui
+                                                                            .allocate_exact_size(
+                                                                                egui::vec2(13.0, 13.0),
+                                                                                egui::Sense::hover(),
+                                                                            );
+                                                                        icons::paint_icon(
+                                                                            ui.painter(),
+                                                                            mr.center(),
+                                                                            11.0,
+                                                                            Icon::Mute,
+                                                                            C_MUTED,
+                                                                        );
+                                                                    }
+                                                                    ui.with_layout(
+                                                                        egui::Layout::left_to_right(
+                                                                            egui::Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            ui.set_max_width(
+                                                                                ui.available_width(),
+                                                                            );
+                                                                            let preview_txt = if c
+                                                                                .last_message_preview
+                                                                                .is_empty()
+                                                                            {
+                                                                                "Chưa có tin nhắn"
+                                                                            } else {
+                                                                                c.last_message_preview
+                                                                                    .as_str()
+                                                                            };
+                                                                            ui.add(
+                                                                                egui::Label::new(
+                                                                                    egui::RichText::new(
+                                                                                        preview_txt,
+                                                                                    )
+                                                                                    .size(12.2)
+                                                                                    .color(
+                                                                                        if c.unread_count
+                                                                                            > 0
+                                                                                        {
+                                                                                            C_TEXT
+                                                                                        } else {
+                                                                                            C_SUBTEXT
+                                                                                        },
+                                                                                    ),
+                                                                                )
+                                                                                .truncate()
+                                                                                .show_tooltip_when_elided(false),
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                            },
+                                        );
+
+                                        if hovered {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                         }
-                                        let mute_lbl = if c.muted { "Bật thông báo" } else { "Tắt thông báo" };
-                                        if ui.button(mute_lbl).clicked() {
-                                            sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "mute", !c.muted));
-                                            ui.close_menu();
+                                        let pointer_in_row =
+                                            interact_pos.is_some_and(|p| hit_rect.contains(p));
+                                        if !modal_or_popup_open
+                                            && ui.is_enabled()
+                                            && primary_pressed
+                                            && pointer_in_row
+                                        {
+                                            next_pressed_row =
+                                                Some((c.thread_type, c.thread_id.clone()));
                                         }
-                                        if ui.button("Đánh dấu chưa đọc").clicked() {
-                                            sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "unread", true));
-                                            ui.close_menu();
+                                        // Why: fallback press->release inside `hit_rect` recovers clicks
+                                        // where slight touchpad/mouse drift (>6 px) or hold (>0.8 s)
+                                        // causes `egui::Response::clicked()` to return false.
+                                        let released_in_pressed_row = !modal_or_popup_open
+                                            && ui.is_enabled()
+                                            && primary_released
+                                            && pointer_in_row
+                                            && prev_pressed_row.as_ref().is_some_and(|(tt, id)| {
+                                                *tt == c.thread_type && id == &c.thread_id
+                                            });
+                                        if row_resp.clicked() || released_in_pressed_row {
+                                            clicked_conv = Some((
+                                                c.thread_type,
+                                                c.thread_id.clone(),
+                                                c.name.clone(),
+                                            ));
                                         }
-                                        let arch_lbl = if c.archived { "Bỏ lưu trữ" } else { "Lưu trữ hội thoại" };
-                                        if ui.button(arch_lbl).clicked() {
-                                            sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "archive", !c.archived));
-                                            ui.close_menu();
-                                        }
+                                        row_resp.context_menu(|ui| {
+                                            let pin_lbl = if c.pinned { "Bỏ ghim hội thoại" } else { "Ghim hội thoại" };
+                                            if ui.button(pin_lbl).clicked() {
+                                                sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "pin", !c.pinned));
+                                                ui.close_menu();
+                                            }
+                                            let mute_lbl = if c.muted { "Bật thông báo" } else { "Tắt thông báo" };
+                                            if ui.button(mute_lbl).clicked() {
+                                                sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "mute", !c.muted));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Đánh dấu chưa đọc").clicked() {
+                                                sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "unread", true));
+                                                ui.close_menu();
+                                            }
+                                            let arch_lbl = if c.archived { "Bỏ lưu trữ" } else { "Lưu trữ hội thoại" };
+                                            if ui.button(arch_lbl).clicked() {
+                                                sidebar_ctx_action = Some((c.thread_type, c.thread_id.clone(), "archive", !c.archived));
+                                                ui.close_menu();
+                                            }
+                                        });
+                                        ui.add_space(2.0);
                                     });
-                                    ui.add_space(2.0);
                                 }
 
                                 if !shown_any {
@@ -2222,6 +2616,12 @@ impl ZaloLiteApp {
                             });
                     },
                 );
+
+                self.pressed_conv_row = if primary_released || !primary_down || modal_or_popup_open {
+                    None
+                } else {
+                    next_pressed_row
+                };
 
                 // Dedicated bottom sync footer (shows persistent sync progress + Cancel when active)
                 ui.allocate_ui_with_layout(
@@ -5636,6 +6036,8 @@ impl ZaloLiteApp {
             &mut self.settings_modal,
             &self.quick_messages,
             self.mute_notif_sound,
+            self.update_prefs.auto_check,
+            &self.update_status,
         );
         for action in actions {
             match action {
@@ -5760,6 +6162,31 @@ impl ZaloLiteApp {
                     } else {
                         "Đã bật âm báo tin nhắn mới."
                     });
+                }
+                SettingsAction::CheckForUpdates => {
+                    self.trigger_update_check(ctx, true);
+                }
+                SettingsAction::ApplyReadyUpdate => {
+                    self.trigger_apply_update(ctx);
+                }
+                SettingsAction::ToggleAutoUpdate(enabled) => {
+                    self.update_prefs.auto_check = enabled;
+                    if let Err(e) =
+                        updater::save_preferences(&zalo::dpapi::data_dir(), &self.update_prefs)
+                    {
+                        self.toast(e);
+                    } else {
+                        self.toast(if enabled {
+                            "Đã bật tự động kiểm tra cập nhật."
+                        } else {
+                            "Đã tắt tự động kiểm tra cập nhật."
+                        });
+                    }
+                }
+                SettingsAction::OpenReleasesPage(url) => {
+                    if let Err(e) = updater::open_releases_page(&url) {
+                        self.toast(e);
+                    }
                 }
                 SettingsAction::Logout => {
                     self.pending_confirm = Some(PendingConfirm {
@@ -6106,8 +6533,10 @@ impl SwApp for ZaloLiteApp {
         }
 
         if self.state.account.is_none() {
+            self.render_update_banner(ctx);
             self.render_auth_screen(ctx);
         } else {
+            self.render_update_banner(ctx);
             self.render_nav_rail_panel(ctx);
             match self.active_nav {
                 ActiveNav::Messages => {
@@ -6119,6 +6548,8 @@ impl SwApp for ZaloLiteApp {
                     self.render_contacts_panel(ctx);
                 }
             }
+            self.render_modal_backdrop(ctx);
+            self.handle_top_modal_escape(ctx);
             self.render_modals(ctx);
             self.render_phase1_modals(ctx);
             self.render_settings_modal_panel(ctx);
@@ -6584,8 +7015,24 @@ fn run_self_check() {
         .send_request(590, 0, serde_json::json!({}), Duration::from_millis(50))
         .is_err();
     let clip_probe_ok = win_clip::read_clipboard_image().is_ok();
+    let upd_semver_ok = version::is_newer_version("0.3.2", "0.3.1").unwrap_or(false)
+        && !version::is_newer_version("0.3.1", "0.3.1").unwrap_or(true)
+        && version::parse_semver("0.3.1+1").is_none();
+    let upd_url_official_ok = updater::is_valid_official_asset_url(
+        "https://github.com/iamlocnguyen/zalo-lite/releases/download/v0.3.2/ZaloLite-windows-x64.exe",
+        "0.3.2",
+    );
+    let upd_url_blocked_evil = !updater::is_valid_official_asset_url(
+        "https://evil.com/ZaloLite-windows-x64.exe",
+        "0.3.2",
+    );
+    let upd_url_blocked_wrong_ver = !updater::is_valid_official_asset_url(
+        "https://github.com/iamlocnguyen/zalo-lite/releases/download/v0.3.1/ZaloLite-windows-x64.exe",
+        "0.3.2",
+    );
 
     let report = serde_json::json!({
+        "appVersion": version::APP_VERSION,
         "zcid": enc.zcid,
         "encryptKey": enc.encrypt_key,
         "encB64": enc_b64,
@@ -6607,6 +7054,10 @@ fn run_self_check() {
         "protoTruncRejected": proto_trunc_rejected,
         "offlineRpcRejected": offline_rpc_rejected,
         "clipboardProbeOk": clip_probe_ok,
+        "updateSemverOk": upd_semver_ok,
+        "updateUrlOfficialOk": upd_url_official_ok,
+        "updateUrlBlockedEvil": upd_url_blocked_evil,
+        "updateUrlBlockedWrongVer": upd_url_blocked_wrong_ver,
     });
     let out_path = std::env::temp_dir().join("zalo-lite-selfcheck.json");
     let _ = std::fs::write(&out_path, report.to_string());
@@ -6687,4 +7138,49 @@ fn run_sync_now_cli() {
         report.to_string(),
     );
     engine.shutdown();
+}
+
+/// Headless CLI entry (`--check-update`) that runs `updater::check_and_stage_update` against
+/// `DEFAULT_MANIFEST_URL` (or loopback `ZALO_LITE_UPDATE_MANIFEST_URL`) and writes JSON telemetry.
+fn run_update_check_cli() -> Result<(), String> {
+    let data_dir = zalo::dpapi::data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let out_path = data_dir.join("update-check-result.json");
+    match updater::check_and_stage_update(&data_dir, |_| {}) {
+        Ok(updater::UpdateCheckOutcome::Ready(ready)) => {
+            let report = serde_json::json!({
+                "ok": true,
+                "status": "ready",
+                "currentVersion": version::APP_VERSION,
+                "version": ready.version,
+                "size": ready.size,
+                "stagedPath": ready.staged_path.to_string_lossy(),
+            });
+            let _ = std::fs::write(&out_path, report.to_string());
+            println!("{report}");
+            Ok(())
+        }
+        Ok(updater::UpdateCheckOutcome::UpToDate { latest_version }) => {
+            let report = serde_json::json!({
+                "ok": true,
+                "status": "up_to_date",
+                "currentVersion": version::APP_VERSION,
+                "latestVersion": latest_version,
+            });
+            let _ = std::fs::write(&out_path, report.to_string());
+            println!("{report}");
+            Ok(())
+        }
+        Err(err) => {
+            let report = serde_json::json!({
+                "ok": false,
+                "status": "error",
+                "currentVersion": version::APP_VERSION,
+                "error": err,
+            });
+            let _ = std::fs::write(&out_path, report.to_string());
+            println!("{report}");
+            Err(err)
+        }
+    }
 }

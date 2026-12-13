@@ -2,6 +2,8 @@
 //! Releases the My QR `TextureHandle` immediately on close to keep RAM strictly under 200 MB.
 use crate::models::{OwnProfile, PrivacySettings, QuickMessageItem};
 use crate::ui::theme;
+use crate::updater::UpdateUiStatus;
+use crate::version;
 use egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,10 @@ pub enum SettingsAction {
     RefreshLabels,
     CreateDesktopShortcut,
     ToggleNotifSound(bool),
+    CheckForUpdates,
+    ApplyReadyUpdate,
+    ToggleAutoUpdate(bool),
+    OpenReleasesPage(String),
     Logout,
     QuitApp,
 }
@@ -65,6 +71,8 @@ pub fn render_settings_modal(
     state: &mut SettingsModalState,
     quick_messages: &[QuickMessageItem],
     mute_notif_sound: bool,
+    auto_update_enabled: bool,
+    update_status: &UpdateUiStatus,
 ) -> Vec<SettingsAction> {
     let mut actions = Vec::new();
     if !state.open {
@@ -394,6 +402,118 @@ pub fn render_settings_modal(
                             actions.push(SettingsAction::CreateDesktopShortcut);
                         }
                     });
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Cập nhật ứng dụng")
+                            .strong()
+                            .color(theme::C_TEXT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!("Phiên bản hiện tại: v{}", version::APP_VERSION))
+                            .small()
+                            .color(theme::C_SUBTEXT),
+                    );
+                    let mut auto_upd = auto_update_enabled;
+                    if ui
+                        .checkbox(&mut auto_upd, "Tự động kiểm tra bản cập nhật mới")
+                        .changed()
+                    {
+                        actions.push(SettingsAction::ToggleAutoUpdate(auto_upd));
+                    }
+                    ui.add_space(4.0);
+                    match update_status {
+                        UpdateUiStatus::Idle => {
+                            if theme::secondary_button(ui, "Kiểm tra cập nhật").clicked() {
+                                actions.push(SettingsAction::CheckForUpdates);
+                            }
+                        }
+                        UpdateUiStatus::Checking => {
+                            ui.label(
+                                egui::RichText::new("Đang kiểm tra bản cập nhật...")
+                                    .small()
+                                    .color(theme::C_SUBTEXT),
+                            );
+                        }
+                        UpdateUiStatus::Downloading { version: ver } => {
+                            ui.label(
+                                egui::RichText::new(format!("Đang tải Zalo Lite v{ver}..."))
+                                    .small()
+                                    .color(theme::C_PRIMARY),
+                            );
+                        }
+                        UpdateUiStatus::Ready(ready) => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Đã tải sẵn Zalo Lite v{} ({:.1} MB)",
+                                    ready.version,
+                                    ready.size as f64 / (1024.0 * 1024.0)
+                                ))
+                                .small()
+                                .color(theme::C_ONLINE),
+                            );
+                            if !ready.notes.trim().is_empty() {
+                                ui.label(
+                                    egui::RichText::new(ready.notes.trim())
+                                        .small()
+                                        .color(theme::C_SUBTEXT),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if theme::primary_button(ui, "Cập nhật & khởi động lại").clicked() {
+                                    actions.push(SettingsAction::ApplyReadyUpdate);
+                                }
+                                if theme::secondary_button(ui, "Trang phát hành").clicked() {
+                                    actions.push(SettingsAction::OpenReleasesPage(
+                                        ready.release_url.clone(),
+                                    ));
+                                }
+                                if theme::secondary_button(ui, "Kiểm tra lại").clicked() {
+                                    actions.push(SettingsAction::CheckForUpdates);
+                                }
+                            });
+                        }
+                        UpdateUiStatus::Applying { version: ver } => {
+                            ui.label(
+                                egui::RichText::new(format!("Đang cài đặt Zalo Lite v{ver}..."))
+                                    .small()
+                                    .color(theme::C_PRIMARY),
+                            );
+                        }
+                        UpdateUiStatus::UpToDate { checked_version } => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Bạn đang dùng phiên bản mới nhất (v{checked_version})."
+                                    ))
+                                    .small()
+                                    .color(theme::C_ONLINE),
+                                );
+                                if theme::secondary_button(ui, "Kiểm tra lại").clicked() {
+                                    actions.push(SettingsAction::CheckForUpdates);
+                                }
+                            });
+                        }
+                        UpdateUiStatus::Error(err) => {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .small()
+                                    .color(theme::C_DANGER),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if theme::secondary_button(ui, "Thử kiểm tra lại").clicked() {
+                                    actions.push(SettingsAction::CheckForUpdates);
+                                }
+                                if theme::secondary_button(ui, "Mở trang Releases").clicked() {
+                                    actions.push(SettingsAction::OpenReleasesPage(
+                                        crate::updater::DEFAULT_RELEASES_URL.to_string(),
+                                    ));
+                                }
+                            });
+                        }
+                    }
                     ui.add_space(10.0);
                     ui.separator();
                     ui.add_space(8.0);

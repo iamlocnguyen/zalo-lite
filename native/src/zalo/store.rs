@@ -21,6 +21,7 @@ pub struct StoredMessageMeta {
     pub msg_id: String,
     pub cli_msg_id: String,
     pub sender_id: String,
+    pub sender_name: String,
     pub is_self: bool,
     pub ts: i64,
     pub msg_type: String,
@@ -231,6 +232,19 @@ impl ChatStore {
                 .execute("ALTER TABLE conversations ADD COLUMN auto_delete_ms INTEGER NOT NULL DEFAULT 0", [])
                 .map_err(|e| format!("Migrate conversations.auto_delete_ms failed: {e}"))?;
         }
+        // Normalize any legacy self-reactions saved with `user_id = '0'` or `''` into `account_id`
+        // so single reactions never render as duplicate counts.
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO message_reactions (account_id, msg_id, user_id, icon, updated_at)
+             SELECT account_id, msg_id, account_id, icon, updated_at
+             FROM message_reactions
+             WHERE user_id = '0' OR user_id = ''",
+            [],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM message_reactions WHERE user_id = '0' OR user_id = ''",
+            [],
+        );
         Ok(())
     }
 
@@ -599,8 +613,40 @@ fn insert_message_in_tx(
     count_unread: bool,
     now: i64,
 ) -> Result<bool, String> {
-    let quote_json = msg
-        .quote
+    let resolved_quote = msg.quote.as_ref().map(|q| {
+        if !q.sender_name.trim().is_empty() {
+            return q.clone();
+        }
+        let mut fixed = q.clone();
+        if fixed.sender_id == account_id || fixed.sender_id == "0" {
+            fixed.sender_name = "Bạn".to_string();
+            return fixed;
+        }
+        let looked_up: Option<String> = tx
+            .query_row(
+                "SELECT sender_name FROM messages WHERE account_id = ?1 AND msg_id = ?2 AND sender_name != '' LIMIT 1",
+                params![account_id, fixed.msg_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .or_else(|| {
+                tx.query_row(
+                    "SELECT display_name FROM group_members WHERE account_id = ?1 AND user_id = ?2 AND display_name != '' LIMIT 1",
+                    params![account_id, fixed.sender_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+        if let Some(name) = looked_up {
+            fixed.sender_name = name;
+        }
+        fixed
+    });
+    let quote_json = resolved_quote
         .as_ref()
         .and_then(|q| serde_json::to_string(q).ok())
         .unwrap_or_default();
@@ -950,7 +996,7 @@ impl ChatStore {
     pub fn get_message_by_id(&self, account_id: &str, msg_id: &str) -> Result<Option<StoredMessageMeta>, String> {
         self.conn
             .query_row(
-                "SELECT msg_id, cli_msg_id, sender_id, is_self, ts, msg_type, text, ttl
+                "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, text, ttl
                  FROM messages WHERE account_id = ?1 AND msg_id = ?2 LIMIT 1",
                 params![account_id, msg_id],
                 |row| {
@@ -958,11 +1004,12 @@ impl ChatStore {
                         msg_id: row.get(0)?,
                         cli_msg_id: row.get(1)?,
                         sender_id: row.get(2)?,
-                        is_self: row.get::<_, i64>(3).unwrap_or(0) != 0,
-                        ts: row.get(4)?,
-                        msg_type: row.get(5).unwrap_or_default(),
-                        text: row.get(6).unwrap_or_default(),
-                        ttl: row.get(7).unwrap_or(0),
+                        sender_name: row.get(3).unwrap_or_default(),
+                        is_self: row.get::<_, i64>(4).unwrap_or(0) != 0,
+                        ts: row.get(5)?,
+                        msg_type: row.get(6).unwrap_or_default(),
+                        text: row.get(7).unwrap_or_default(),
+                        ttl: row.get(8).unwrap_or(0),
                     })
                 },
             )
@@ -979,7 +1026,7 @@ impl ChatStore {
     ) -> Result<Option<StoredMessageMeta>, String> {
         self.conn
             .query_row(
-                "SELECT msg_id, cli_msg_id, sender_id, is_self, ts, msg_type, text, ttl
+                "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, text, ttl
                  FROM messages
                  WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
                  ORDER BY ts DESC LIMIT 1",
@@ -989,11 +1036,12 @@ impl ChatStore {
                         msg_id: row.get(0)?,
                         cli_msg_id: row.get(1)?,
                         sender_id: row.get(2)?,
-                        is_self: row.get::<_, i64>(3).unwrap_or(0) != 0,
-                        ts: row.get(4)?,
-                        msg_type: row.get(5).unwrap_or_default(),
-                        text: row.get(6).unwrap_or_default(),
-                        ttl: row.get(7).unwrap_or(0),
+                        sender_name: row.get(3).unwrap_or_default(),
+                        is_self: row.get::<_, i64>(4).unwrap_or(0) != 0,
+                        ts: row.get(5)?,
+                        msg_type: row.get(6).unwrap_or_default(),
+                        text: row.get(7).unwrap_or_default(),
+                        ttl: row.get(8).unwrap_or(0),
                     })
                 },
             )
@@ -1001,7 +1049,8 @@ impl ChatStore {
             .map_err(|e| format!("get_latest_message failed: {e}"))
     }
 
-    /// Marks a message as recalled (`deleted = 1`).
+    /// Marks a message as recalled (`deleted = 1`) and refreshes the conversation's sidebar
+    /// `last_message_preview` when the recalled message is the latest message in its thread.
     pub fn mark_message_deleted(&self, account_id: &str, msg_id: &str) -> Result<(), String> {
         self.conn
             .execute(
@@ -1010,6 +1059,50 @@ impl ChatStore {
                 params![account_id, msg_id],
             )
             .map_err(|e| format!("mark_message_deleted failed: {e}"))?;
+
+        if let Ok(Some((thread_type, thread_id, sender_name, is_self))) = self
+            .conn
+            .query_row(
+                "SELECT thread_type, thread_id, sender_name, is_self
+                 FROM messages WHERE account_id = ?1 AND msg_id = ?2 LIMIT 1",
+                params![account_id, msg_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i32>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2).unwrap_or_default(),
+                        row.get::<_, i64>(3).unwrap_or(0) != 0,
+                    ))
+                },
+            )
+            .optional()
+        {
+            let latest_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT msg_id FROM messages
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                     ORDER BY ts DESC LIMIT 1",
+                    params![account_id, thread_type, &thread_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if latest_id.as_deref() == Some(msg_id) {
+                let preview = format_conversation_preview(
+                    thread_type,
+                    is_self,
+                    &sender_name,
+                    "Tin nhắn đã được thu hồi",
+                );
+                let _ = self.conn.execute(
+                    "UPDATE conversations SET last_message_preview = ?1
+                     WHERE account_id = ?2 AND thread_type = ?3 AND thread_id = ?4",
+                    params![preview, account_id, thread_type, thread_id],
+                );
+            }
+        }
         Ok(())
     }
 

@@ -35,6 +35,7 @@ const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 const WAIT_OBJECT_0: u32 = 0x0000_0000;
 const WAIT_ABANDONED: u32 = 0x0000_0080;
 const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const SYNCHRONIZE: u32 = 0x0010_0000;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const MB_OK: u32 = 0x0000_0000;
 const MB_ICONWARNING: u32 = 0x0000_0030;
@@ -42,6 +43,7 @@ const SW_SHOW: i32 = 5;
 const SW_RESTORE: i32 = 9;
 
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\ZaloLiteNativeSingleInstanceMutex";
+const UPDATING_MUTEX: &str = "Local\\ZaloLiteUpdating";
 const TRAY_CLASS_NAME: &str = "ZaloLiteTrayWindowClass";
 const TRAY_WINDOW_TITLE: &str = "Zalo Lite Tray";
 const MAIN_WINDOW_TITLE: &str = "Zalo Lite";
@@ -123,6 +125,11 @@ extern "system" {
     fn CreateMutexW(
         lp_mutex_attributes: *const c_void,
         b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn OpenMutexW(
+        dw_desired_access: u32,
+        b_inherit_handle: i32,
         lp_name: *const u16,
     ) -> *mut c_void;
     fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
@@ -237,10 +244,43 @@ pub enum SingleInstanceResult {
     ActivatedExisting,
 }
 
+/// Acquires the `Local\ZaloLiteUpdating` mutex while `--apply-update` is replacing the
+/// executable so user shortcut clicks during the brief swap window exit silently.
+pub fn acquire_updating_guard() -> SingleInstanceGuard {
+    let mutex_name = to_wide(UPDATING_MUTEX);
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return SingleInstanceGuard {
+            handle_raw: 0,
+            owned: false,
+        };
+    }
+    let wait = unsafe { WaitForSingleObject(handle, 5000) };
+    SingleInstanceGuard {
+        handle_raw: handle as usize,
+        owned: wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED,
+    }
+}
+
+/// Returns `true` if the staged updater is currently holding `Local\ZaloLiteUpdating`.
+fn is_update_in_progress() -> bool {
+    let mutex_name = to_wide(UPDATING_MUTEX);
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        false
+    } else {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        true
+    }
+}
+
 /// Enforces single-instance execution per Windows user session before spawning the backend or GUI.
 ///
 /// - Uses `CreateMutexW` + `WaitForSingleObject` (`WAIT_OBJECT_0` / `WAIT_ABANDONED`) so mutex
 ///   ownership is genuinely verified rather than relying solely on `ERROR_ALREADY_EXISTS`.
+/// - Exits silently if `Local\ZaloLiteUpdating` is active so self-replacement isn't interrupted.
 /// - When `WAIT_TIMEOUT` indicates another live owner, retries briefly:
 ///   1. Wakes `"Zalo Lite Tray"` via `WM_ACTIVATE_EXISTING` if available.
 ///   2. Re-checks mutex ownership each step so an exiting old process hands off cleanly.
@@ -249,6 +289,9 @@ pub enum SingleInstanceResult {
 ///   4. Never spawns a competing second instance while the mutex is still held; notifies the user
 ///      if the old process is stuck with no tray or main window.
 pub fn acquire_or_activate_existing() -> SingleInstanceResult {
+    if is_update_in_progress() {
+        return SingleInstanceResult::ActivatedExisting;
+    }
     let mutex_name = to_wide(SINGLE_INSTANCE_MUTEX);
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
     if handle.is_null() {

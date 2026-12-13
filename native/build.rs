@@ -8,9 +8,19 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=ZALO_LITE_VERSION");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+
+    let raw_version = env::var("ZALO_LITE_VERSION")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| env::var("CARGO_PKG_VERSION").ok())
+        .unwrap_or_else(|| "0.3.1".to_string());
+    let (maj, min, pat) = parse_win_semver(&raw_version);
+    let ver_comma = format!("{maj},{min},{pat},0");
+    let ver_dot = format!("{maj}.{min}.{pat}.0");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     let ico_path = out_dir.join("zalo.ico");
@@ -26,8 +36,8 @@ fn main() {
     let rc_content = format!(
         r#"1 ICON "{ico_escaped}"
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION {ver_comma}
+PRODUCTVERSION {ver_comma}
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -37,10 +47,10 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Zalo Lite"
       VALUE "FileDescription", "Zalo Lite"
-      VALUE "FileVersion", "0.2.0.0"
+      VALUE "FileVersion", "{ver_dot}"
       VALUE "InternalName", "Zalo Lite"
       VALUE "ProductName", "Zalo Lite"
-      VALUE "ProductVersion", "0.2.0.0"
+      VALUE "ProductVersion", "{ver_dot}"
     END
   END
   BLOCK "VarFileInfo"
@@ -228,4 +238,15 @@ fn build_zalo_ico(size: u32) -> Vec<u8> {
     out.extend_from_slice(&xor_pixels);
     out.extend_from_slice(&and_mask);
     out
+}
+
+/// Parses `X.Y.Z` into numeric `(major, minor, patch)` parts for Windows `VERSIONINFO`.
+fn parse_win_semver(raw: &str) -> (u16, u16, u16) {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
 }

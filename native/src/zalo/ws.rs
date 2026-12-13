@@ -984,7 +984,14 @@ fn handle_binary_frame(
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let uid_from = value_to_string(r.get("uidFrom")).unwrap_or_default();
+                    let raw_uid_from = value_to_string(r.get("uidFrom")).unwrap_or_default();
+                    // Why: Zalo WS encodes self-originated reactions with uidFrom="0" (or empty),
+                    // whereas optimistic local saves use `session.uid`; normalize to avoid duplicate rows.
+                    let uid_from = if raw_uid_from.is_empty() || raw_uid_from == "0" {
+                        session.uid.clone()
+                    } else {
+                        raw_uid_from
+                    };
                     if !msg_id.is_empty() {
                         if let Ok(db) = store.lock() {
                             if let Ok(counts) = db.upsert_reaction(&session.uid, &msg_id, &uid_from, &icon) {
@@ -1222,10 +1229,19 @@ pub fn normalize_ws_message(raw: &Value, is_group: bool, own_uid: &str) -> Optio
         if q.is_null() {
             return None;
         }
+        let owner_id = value_to_string(q.get("ownerId")).unwrap_or_default();
+        let raw_name = q.get("fromD").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let sender_name = if !raw_name.is_empty() {
+            raw_name.to_string()
+        } else if owner_id == "0" || owner_id == own_uid {
+            "Bạn".to_string()
+        } else {
+            String::new()
+        };
         Some(QuoteInfo {
             msg_id: value_to_string(q.get("globalMsgId")).unwrap_or_default(),
-            sender_id: value_to_string(q.get("ownerId")).unwrap_or_default(),
-            sender_name: q.get("fromD").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            sender_id: if owner_id == "0" { own_uid.to_string() } else { owner_id },
+            sender_name,
             text: q.get("msg").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         })
     });

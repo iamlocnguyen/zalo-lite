@@ -13,6 +13,18 @@ pub struct ClipboardImage {
     pub height: u32,
 }
 
+/// Returns `true` when the macOS clipboard holds an image and no plain text.
+pub fn clipboard_has_image_no_text() -> bool {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return false;
+    };
+    let has_text = clipboard
+        .get_text()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    !has_text && clipboard.get_image().is_ok()
+}
+
 pub fn read_clipboard_image() -> Result<Option<ClipboardImage>, String> {
     let mut clipboard =
         arboard::Clipboard::new().map_err(|e| format!("Không mở được clipboard: {e}"))?;

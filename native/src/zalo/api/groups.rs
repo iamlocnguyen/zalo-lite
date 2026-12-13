@@ -76,11 +76,28 @@ pub fn fetch_group_members(
     )?;
 
     let mut member_ids: Vec<String> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     if let Some(g) = info_data.pointer(&format!("/gridInfoMap/{group_id}")) {
-        if let Some(arr) = g.get("memberIds").and_then(|v| v.as_array()) {
-            for id in arr {
-                if let Some(s) = value_to_string(Some(id)) {
-                    member_ids.push(s);
+        // Zalo increasingly leaves `memberIds` empty on closed/new groups while always returning
+        // `memVerList` (`["uid_version", ...]`) or `currentMems` (`[{"id": ...}]`).
+        for field in ["memVerList", "memberIds"] {
+            if let Some(arr) = g.get(field).and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(raw) = value_to_string(Some(item)) {
+                        let uid = raw.split('_').next().unwrap_or(&raw).trim().to_string();
+                        if !uid.is_empty() && uid != "0" && seen_ids.insert(uid.clone()) {
+                            member_ids.push(uid);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(arr) = g.get("currentMems").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(uid) = value_to_string(item.get("id").or_else(|| item.get("uid"))) {
+                    if !uid.is_empty() && uid != "0" && seen_ids.insert(uid.clone()) {
+                        member_ids.push(uid);
+                    }
                 }
             }
         }
