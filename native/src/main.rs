@@ -186,16 +186,36 @@ fn main() -> Result<(), String> {
         return run_update_check_cli();
     }
 
+    #[cfg(windows)]
+    match maybe_bootstrap_canonical_windows() {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(err) => {
+            updater::show_update_error_dialog(&err);
+            return Err(err);
+        }
+    }
+
     // Enforce single-instance before initializing engine so a 2nd launch immediately
     // wakes the running/tray instance without starting a duplicate connection.
     let _single_instance_guard = match win_tray::acquire_or_activate_existing() {
         win_tray::SingleInstanceResult::Primary(guard) => guard,
-        win_tray::SingleInstanceResult::ActivatedExisting => return Ok(()),
+        win_tray::SingleInstanceResult::ActivatedExisting => {
+            #[cfg(windows)]
+            ensure_canonical_shortcut_if_applicable();
+            return Ok(());
+        }
     };
 
-    // Tự tạo hoặc nâng cấp shortcut Desktop một lần ở nền để chạy thẳng 1 file .exe không cần .bat.
+    #[cfg(windows)]
+    if !cfg!(debug_assertions) {
+        std::thread::spawn(|| {
+            ensure_canonical_shortcut_if_applicable();
+        });
+    }
+
+    // Dọn thư mục cache WebView2 cũ nếu từng tồn tại.
     let app_data_dir = zalo::dpapi::data_dir();
-    win_mem::ensure_first_run_desktop_shortcut(&app_data_dir);
     cleanup_legacy_call_dirs(&app_data_dir);
 
     let project_root = resolve_project_root().expect("Không xác định được thư mục ứng dụng");
@@ -8203,6 +8223,37 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
         None => true,
     };
 
+    #[cfg(windows)]
+    let bootstrap_self_check = {
+        let com_res = win_mem::self_check_com_and_version();
+        let swap_res = updater::self_check_bootstrap_swap();
+        let updates_guard_ok = is_inside_updates_dir(
+            &zalo::dpapi::install_dir()
+                .join("updates")
+                .join("0.3.5")
+                .join("ZaloLite.exe"),
+            &zalo::dpapi::install_dir(),
+        ) && !is_inside_updates_dir(
+            &zalo::dpapi::install_dir().join("ZaloLite.exe"),
+            &zalo::dpapi::install_dir(),
+        ) && !is_inside_updates_dir(
+            &zalo::dpapi::install_dir()
+                .join("updatesBackup")
+                .join("ZaloLite.exe"),
+            &zalo::dpapi::install_dir(),
+        );
+        let install_dir_isolated = !zalo::dpapi::install_dir().as_os_str().is_empty();
+        match (com_res, swap_res, updates_guard_ok, install_dir_isolated) {
+            (Ok(()), Ok(()), true, true) => "OK".to_string(),
+            (Err(e), _, _, _) => format!("COM_ERR: {e}"),
+            (_, Err(e), _, _) => format!("SWAP_ERR: {e}"),
+            (_, _, false, _) => "UPDATES_GUARD_ERR".to_string(),
+            (_, _, _, false) => "INSTALL_DIR_ERR".to_string(),
+        }
+    };
+    #[cfg(not(windows))]
+    let bootstrap_self_check = "N/A".to_string();
+
     let report = serde_json::json!({
         "appVersion": version::APP_VERSION,
         "zcid": enc.zcid,
@@ -8232,6 +8283,7 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
         "updateUrlBlockedWrongVer": upd_url_blocked_wrong_ver,
         "updatePolicyOk": update_policy_ok,
         "expectVersionOk": expect_version_ok,
+        "bootstrapCheck": bootstrap_self_check,
     });
     let out_path = std::env::temp_dir().join("zalo-lite-selfcheck.json");
     let _ = std::fs::write(&out_path, report.to_string());
@@ -8242,6 +8294,10 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
             version::APP_VERSION,
             expect_version.unwrap_or("")
         ));
+    }
+    #[cfg(windows)]
+    if bootstrap_self_check != "OK" {
+        return Err(format!("bootstrapCheck thất bại: {bootstrap_self_check}"));
     }
     Ok(())
 }
@@ -8418,4 +8474,135 @@ fn cleanup_legacy_call_dirs(data_dir: &std::path::Path) {
             }
         }
     });
+}
+
+/// Ensures `Desktop\Zalo Lite.lnk` exists and points to the canonical installation (in release
+/// builds) whenever the user launches the canonical executable directly.
+#[cfg(windows)]
+fn ensure_canonical_shortcut_if_applicable() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let canonical = zalo::dpapi::install_dir().join("ZaloLite.exe");
+    if canonical.is_file() {
+        if let Err(err) = win_mem::ensure_desktop_shortcut(&canonical) {
+            append_error_log("shortcut", &format!("ensure_desktop_shortcut failed: {err}"));
+        }
+    }
+}
+
+/// Checks whether `exe` resides inside `<install_dir>\updates\` (staged auto-update binaries)
+/// so staged updaters never recursively copy themselves back into `install_dir`.
+#[cfg(windows)]
+fn is_inside_updates_dir(exe: &std::path::Path, install_dir: &std::path::Path) -> bool {
+    let updates_norm = win_mem::normalize_windows_path(&install_dir.join("updates"));
+    let exe_norm = win_mem::normalize_windows_path(exe);
+    let prefix = format!("{updates_norm}\\");
+    exe_norm.starts_with(&prefix)
+}
+
+/// Spawns `%LOCALAPPDATA%\ZaloLite\ZaloLite.exe` cleanly detached from console handles,
+/// passing `--cleanup-update` only when a `.old` backup exists to purge in the background.
+#[cfg(windows)]
+fn spawn_canonical_executable(
+    canonical_exe: &std::path::Path,
+    install_dir: &std::path::Path,
+) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(canonical_exe);
+    let backup_old = updater::sibling_with_suffix(canonical_exe, ".old");
+    if backup_old.exists() {
+        let marker = install_dir.join("updates").join("bootstrap").join(".done");
+        cmd.arg("--cleanup-update").arg(marker);
+    }
+    cmd.current_dir(install_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Đã cài đặt xong nhưng không thể mở Zalo Lite: {e}"))?;
+    Ok(())
+}
+
+/// Windows Bootstrapper (Option 2A): when a release `.exe` is launched outside the canonical
+/// `%LOCALAPPDATA%\ZaloLite\ZaloLite.exe` path, installs/upgrades the canonical binary safely
+/// (respecting SemVer ordering and shutting down older running instances cleanly), ensures
+/// `Desktop\Zalo Lite.lnk` points to `%LOCALAPPDATA%\ZaloLite\ZaloLite.exe`, and launches it.
+///
+/// # Returns
+/// * `Ok(true)` if the bootstrapper installed/upgraded/activated the canonical app and the caller
+///   should exit immediately.
+/// * `Ok(false)` if already running from the canonical path (or debug/updates staging), so startup
+///   should proceed normally.
+#[cfg(windows)]
+fn maybe_bootstrap_canonical_windows() -> Result<bool, String> {
+    if cfg!(debug_assertions) {
+        return Ok(false);
+    }
+    let install_dir = zalo::dpapi::install_dir();
+    let canonical_exe = install_dir.join("ZaloLite.exe");
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?;
+
+    if is_inside_updates_dir(&current_exe, &install_dir) {
+        return Ok(false);
+    }
+    if win_mem::same_windows_path(&current_exe, &canonical_exe) {
+        return Ok(false);
+    }
+
+    let updating_guard = win_tray::acquire_updating_guard();
+    updater::recover_incomplete_target(&canonical_exe);
+
+    let incoming_ver = version::parse_semver(version::APP_VERSION);
+    let installed_ver = if canonical_exe.is_file() {
+        win_mem::read_pe_version(&canonical_exe)
+    } else {
+        None
+    };
+
+    let needs_install_or_upgrade = !canonical_exe.is_file()
+        || installed_ver.is_none_or(|inst| incoming_ver > Some(inst));
+
+    if needs_install_or_upgrade {
+        if win_tray::is_single_instance_running() {
+            win_tray::request_existing_instance_quit_and_wait(Duration::from_secs(8))?;
+        }
+        updater::swap_exe_with_rollback(&current_exe, &canonical_exe)?;
+        if let Err(err) = win_mem::ensure_desktop_shortcut(&canonical_exe) {
+            append_error_log("shortcut", &format!("ensure_desktop_shortcut failed: {err}"));
+        }
+        drop(updating_guard);
+        spawn_canonical_executable(&canonical_exe, &install_dir)?;
+        return Ok(true);
+    }
+
+    if let Err(err) = win_mem::ensure_desktop_shortcut(&canonical_exe) {
+        append_error_log("shortcut", &format!("ensure_desktop_shortcut failed: {err}"));
+    }
+
+    if let Some(existing) = win_tray::find_existing_instance() {
+        let running_canonical = existing
+            .exe_path
+            .as_deref()
+            .is_some_and(|p| win_mem::same_windows_path(p, &canonical_exe));
+        if running_canonical {
+            drop(updating_guard);
+            let _ = win_tray::activate_existing_if_running();
+            return Ok(true);
+        }
+        append_error_log(
+            "bootstrap",
+            &format!(
+                "Closing non-canonical existing instance PID {} before switching to canonical",
+                existing.pid
+            ),
+        );
+        win_tray::request_existing_instance_quit_and_wait(Duration::from_secs(8))?;
+    }
+
+    drop(updating_guard);
+    spawn_canonical_executable(&canonical_exe, &install_dir)?;
+    Ok(true)
 }

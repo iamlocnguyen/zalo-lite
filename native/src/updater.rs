@@ -957,7 +957,7 @@ fn prune_old_staged_updates(data_dir: &Path, keep_version: &str) {
 }
 
 /// Appends a suffix directly to a path's OS string (preserving Unicode and spaces cleanly).
-fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(OsStr::new(suffix));
     PathBuf::from(os)
@@ -988,7 +988,7 @@ fn preflight_writable_target(target_exe: &Path) -> Result<(), String> {
 /// Runs `<staged_exe> --self-check --expect-version=<expected_version>` with a bounded timeout
 /// before closing the live app to guarantee the downloaded binary is runnable and matches version.
 #[cfg(windows)]
-fn run_staged_self_check(staged_exe: &Path, expected_version: &str) -> Result<(), String> {
+pub(crate) fn run_staged_self_check(staged_exe: &Path, expected_version: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut child = Command::new(staged_exe)
@@ -1024,41 +1024,145 @@ fn run_staged_self_check(staged_exe: &Path, expected_version: &str) -> Result<()
     }
 }
 
-/// Windows `--apply-update <old_pid> <target_exe>` implementation:
-/// 1. Holds `Local\ZaloLiteUpdating` so competing shortcut clicks exit silently.
-/// 2. Waits on `old_pid` handle (verifying image path against `target_exe` against PID reuse).
-/// 3. Copies staged exe to `<target>.new`, swaps `<target>` -> `<target>.old`, `<target>.new` -> `<target>`
-///    with retry backoff on Defender/indexer locks and automatic rollback on failure.
-/// 4. Drops updating mutex BEFORE launching `<target> --cleanup-update <staged>`.
+/// Recovers a missing `target_exe` from `target_exe.old` if a previous swap was interrupted
+/// mid-transaction, and cleans up any abandoned `target_exe.new` staging file.
 #[cfg(windows)]
-fn apply_windows_update_and_relaunch(old_pid: u32, target_exe: &Path) -> Result<(), String> {
-    let updating_guard = crate::win_tray::acquire_updating_guard();
-    wait_for_pid_exit(old_pid, target_exe)?;
+pub(crate) fn recover_incomplete_target(target_exe: &Path) {
+    let staged_new = sibling_with_suffix(target_exe, ".new");
+    let backup_old = sibling_with_suffix(target_exe, ".old");
+    if !target_exe.exists() && backup_old.exists() {
+        let _ = retry_locked_io(|| fs::rename(&backup_old, target_exe));
+    }
+    if staged_new.exists() {
+        let _ = fs::remove_file(&staged_new);
+    }
+}
 
-    let current_staged = std::env::current_exe()
-        .map_err(|e| format!("Không xác định được đường dẫn bản cập nhật: {e}"))?;
+/// Validates that `target_exe` is a plausible `.exe` path outside Windows system directories.
+#[cfg(windows)]
+fn is_safe_update_target(target_exe: &Path) -> bool {
+    if !target_exe
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return false;
+    }
+    let lower = target_exe.to_string_lossy().replace('/', "\\").to_lowercase();
+    !lower.contains(r"\windows\system32\") && !lower.contains(r"\windows\syswow64\")
+}
+
+/// Atomically replaces `target_exe` with `source_exe` via `.new`/`.old` in the target directory
+/// (same-volume rename, retry backoff on Defender/indexer locks, automatic rollback on error).
+#[cfg(windows)]
+pub(crate) fn swap_exe_with_rollback(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
+    if !is_safe_update_target(target_exe) {
+        return Err("Đường dẫn tệp đích cập nhật không hợp lệ.".to_string());
+    }
+    if let Some(parent) = target_exe.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Không tạo được thư mục cài đặt ứng dụng: {e}"))?;
+    }
+    recover_incomplete_target(target_exe);
+
     let staged_new = sibling_with_suffix(target_exe, ".new");
     let backup_old = sibling_with_suffix(target_exe, ".old");
 
     // Copy into the target directory first so the final swap is an atomic same-volume rename.
-    retry_locked_io(|| fs::copy(&current_staged, &staged_new).map(|_| ()))
-        .map_err(|e| format!("Không sao chép được bản cập nhật vào thư mục đích: {e}"))?;
+    retry_locked_io(|| fs::copy(source_exe, &staged_new).map(|_| ()))
+        .map_err(|e| format!("Không sao chép được bản mới vào thư mục đích: {e}"))?;
 
     if backup_old.exists() {
         let _ = retry_locked_io(|| fs::remove_file(&backup_old));
     }
 
-    if let Err(e) = retry_locked_io(|| fs::rename(target_exe, &backup_old)) {
-        let _ = fs::remove_file(&staged_new);
-        return Err(format!("Không thể thay thế tệp ứng dụng đang dùng: {e}"));
+    let had_target = target_exe.exists();
+    if had_target {
+        if let Err(e) = retry_locked_io(|| fs::rename(target_exe, &backup_old)) {
+            let _ = fs::remove_file(&staged_new);
+            return Err(format!("Không thể thay thế tệp ứng dụng đang dùng: {e}"));
+        }
     }
 
     if let Err(e) = retry_locked_io(|| fs::rename(&staged_new, target_exe)) {
         // Roll back immediately so the user is never left without an executable.
-        let _ = retry_locked_io(|| fs::rename(&backup_old, target_exe));
+        if had_target {
+            let _ = retry_locked_io(|| fs::rename(&backup_old, target_exe));
+        }
         let _ = fs::remove_file(&staged_new);
         return Err(format!("Lỗi chuyển đổi sang bản mới (đã khôi phục bản cũ): {e}"));
     }
+
+    Ok(())
+}
+
+/// Verifies `swap_exe_with_rollback`, `recover_incomplete_target`, and `is_safe_update_target`
+/// inside an isolated `%TEMP%` directory (including Unicode/space path coverage).
+#[cfg(windows)]
+pub(crate) fn self_check_bootstrap_swap() -> Result<(), String> {
+    if is_safe_update_target(Path::new(r"C:\Windows\System32\cmd.exe")) {
+        return Err("is_safe_update_target phải chặn System32".to_string());
+    }
+    if is_safe_update_target(Path::new(r"C:\tmp\not_exe.txt")) {
+        return Err("is_safe_update_target phải chặn tệp không phải .exe".to_string());
+    }
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "Zalo Lite Swap SelfCheck {}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_root);
+    fs::create_dir_all(&tmp_root).map_err(|e| format!("create_dir_all: {e}"))?;
+
+    let src_v1 = tmp_root.join("src_v1.exe");
+    let src_v2 = tmp_root.join("src_v2.exe");
+    let target = tmp_root.join("ZaloLite.exe");
+    let backup_old = sibling_with_suffix(&target, ".old");
+
+    let res = (|| {
+        fs::write(&src_v1, b"MZ-V1").map_err(|e| format!("write v1: {e}"))?;
+        fs::write(&src_v2, b"MZ-V2").map_err(|e| format!("write v2: {e}"))?;
+        swap_exe_with_rollback(&src_v1, &target)?;
+        if fs::read(&target).ok().as_deref() != Some(b"MZ-V1") {
+            return Err("swap lần đầu không khớp nội dung v1".to_string());
+        }
+        swap_exe_with_rollback(&src_v2, &target)?;
+        if fs::read(&target).ok().as_deref() != Some(b"MZ-V2") {
+            return Err("swap nâng cấp không khớp nội dung v2".to_string());
+        }
+        if fs::read(&backup_old).ok().as_deref() != Some(b"MZ-V1") {
+            return Err("backup .old phải giữ bản v1".to_string());
+        }
+        // Simulate interrupted swap where target is missing while .old exists
+        fs::remove_file(&target).map_err(|e| format!("remove target: {e}"))?;
+        recover_incomplete_target(&target);
+        if fs::read(&target).ok().as_deref() != Some(b"MZ-V1") {
+            return Err("recover_incomplete_target không phục hồi được .old".to_string());
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_root);
+    res
+}
+
+/// Windows `--apply-update <old_pid> <target_exe>` implementation:
+/// 1. Holds `Local\ZaloLiteUpdating` so competing shortcut clicks exit silently.
+/// 2. Waits on `old_pid` handle (verifying image path against `target_exe` against PID reuse).
+/// 3. Swaps `<target>` via `.new`/`.old` with retry backoff and automatic rollback on failure.
+/// 4. Drops updating mutex BEFORE launching `<target> --cleanup-update <staged>`.
+#[cfg(windows)]
+fn apply_windows_update_and_relaunch(old_pid: u32, target_exe: &Path) -> Result<(), String> {
+    if !is_safe_update_target(target_exe) {
+        return Err("Đường dẫn đích của --apply-update không hợp lệ.".to_string());
+    }
+    let updating_guard = crate::win_tray::acquire_updating_guard();
+    if old_pid != 0 {
+        wait_for_pid_exit(old_pid, target_exe)?;
+    }
+
+    let current_staged = std::env::current_exe()
+        .map_err(|e| format!("Không xác định được đường dẫn bản cập nhật: {e}"))?;
+    swap_exe_with_rollback(&current_staged, target_exe)?;
 
     // Release updating mutex before spawning the updated executable so single-instance succeeds.
     drop(updating_guard);
@@ -1087,7 +1191,7 @@ fn apply_windows_update_and_relaunch(_old_pid: u32, _target_exe: &Path) -> Resul
 /// Retries Win32 transient file-lock errors (5 = AccessDenied during AV scan, 32 = SharingViolation,
 /// 33 = LockViolation) with linear backoff up to ~10 seconds.
 #[cfg(windows)]
-fn retry_locked_io<T, F: FnMut() -> std::io::Result<T>>(mut op: F) -> std::io::Result<T> {
+pub(crate) fn retry_locked_io<T, F: FnMut() -> std::io::Result<T>>(mut op: F) -> std::io::Result<T> {
     for attempt in 0..30u64 {
         match op() {
             Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
@@ -1182,6 +1286,11 @@ fn spawn_cleanup_thread(staged_path: PathBuf) {
             if !remaining {
                 if let Some(parent) = staged_path.parent() {
                     let _ = fs::remove_dir(parent);
+                    if let Some(grand) = parent.parent() {
+                        if grand.file_name().and_then(|n| n.to_str()) == Some("bootstrap") {
+                            let _ = fs::remove_dir(grand);
+                        }
+                    }
                 }
                 break;
             }
@@ -1190,9 +1299,10 @@ fn spawn_cleanup_thread(staged_path: PathBuf) {
     });
 }
 
-/// Displays a native Windows error dialog if `--apply-update` fails under `windows_subsystem = "windows"`.
+/// Displays a native Windows error dialog if `--apply-update` or bootstrapper install fails
+/// under `windows_subsystem = "windows"`.
 #[cfg(windows)]
-fn show_update_error_dialog(message: &str) {
+pub(crate) fn show_update_error_dialog(message: &str) {
     use std::ffi::c_void;
     #[link(name = "user32")]
     extern "system" {

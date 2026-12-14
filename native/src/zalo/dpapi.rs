@@ -55,6 +55,15 @@ pub struct SavedSession {
     pub language: Option<String>,
 }
 
+/// Resolves the canonical Windows installation directory (`%LOCALAPPDATA%\ZaloLite`).
+///
+/// Intentionally ignores `ZALO_LITE_DATA_DIR` so test data overrides never relocate the
+/// canonical executable path or Desktop shortcut target.
+pub fn install_dir() -> PathBuf {
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(local_app).join("ZaloLite")
+}
+
 /// Resolves the default Zalo Lite data directory (`%LOCALAPPDATA%\ZaloLite`, or `ZALO_LITE_DATA_DIR`).
 ///
 /// # Returns
@@ -66,8 +75,7 @@ pub fn data_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(local_app).join("ZaloLite")
+    install_dir()
 }
 
 /// Encrypts a non-empty UTF-8 string using Windows DPAPI (`CurrentUser` scope).

@@ -4,9 +4,6 @@ use std::process::Command;
 
 pub fn trim_current_process() {}
 
-/// No-op on macOS; Desktop shortcuts are managed via Finder alias on user request.
-pub fn ensure_first_run_desktop_shortcut(_data_dir: &Path) {}
-
 /// Creates a Finder alias to the containing `.app` bundle on the Desktop.
 pub fn create_desktop_shortcut(_project_root: &Path) -> Result<String, String> {
     let executable = std::env::current_exe()

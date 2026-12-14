@@ -11,6 +11,7 @@
 //! - Native Windows popup notifications (`NIF_INFO`) for new messages & missed calls
 //! - Clean `NIM_DELETE` removal on drop so no ghost tray icon remains after exit
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,6 +23,7 @@ const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_NOTIFY_PAYLOAD: u32 = WM_APP + 2;
 const WM_ACTIVATE_EXISTING: u32 = WM_APP + 3;
 const WM_UPDATE_TIP: u32 = WM_APP + 4;
+const WM_PREPARE_UPDATE: u32 = WM_APP + 5;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
@@ -276,6 +278,147 @@ fn is_update_in_progress() -> bool {
     }
 }
 
+/// Metadata describing an active Zalo Lite instance holding the single-instance mutex.
+#[derive(Debug, Clone)]
+pub struct ExistingInstanceInfo {
+    pub pid: u32,
+    pub exe_path: Option<std::path::PathBuf>,
+}
+
+/// Checks whether another live process currently owns `Local\ZaloLiteNativeSingleInstanceMutex`
+/// without holding onto the lock.
+pub fn is_single_instance_running() -> bool {
+    let mutex_name = to_wide(SINGLE_INSTANCE_MUTEX);
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    let wait = unsafe { WaitForSingleObject(handle, 0) };
+    unsafe {
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            let _ = ReleaseMutex(handle);
+        }
+        let _ = CloseHandle(handle);
+    }
+    wait == WAIT_TIMEOUT
+}
+
+/// Locates the active Zalo Lite instance PID and executable path if one is running.
+pub fn find_existing_instance() -> Option<ExistingInstanceInfo> {
+    if !is_single_instance_running() {
+        return None;
+    }
+    let class_name = to_wide(TRAY_CLASS_NAME);
+    let title = to_wide(TRAY_WINDOW_TITLE);
+    let tray_hwnd = unsafe { FindWindowW(class_name.as_ptr(), title.as_ptr()) };
+    if !tray_hwnd.is_null() {
+        let mut pid: u32 = 0;
+        unsafe {
+            let _ = GetWindowThreadProcessId(tray_hwnd, &mut pid);
+        }
+        if pid != 0 {
+            return Some(ExistingInstanceInfo {
+                pid,
+                exe_path: query_process_image_path(pid),
+            });
+        }
+    }
+
+    if let Some((_hwnd, pid)) = find_existing_main_window() {
+        return Some(ExistingInstanceInfo {
+            pid,
+            exe_path: query_process_image_path(pid),
+        });
+    }
+    None
+}
+
+/// Signals any already-running instance to show/focus its window without spawning a duplicate.
+///
+/// Returns `true` if another live instance owns the single-instance mutex (even if stuck).
+pub fn activate_existing_if_running() -> bool {
+    if !is_single_instance_running() {
+        return false;
+    }
+    for attempt in 0..ACTIVATE_RETRY_ATTEMPTS {
+        if try_activate_tray_window() {
+            return true;
+        }
+        if attempt >= FALLBACK_WINDOW_AFTER_ATTEMPT && try_activate_existing_main_window() {
+            return true;
+        }
+        if !is_single_instance_running() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(ACTIVATE_RETRY_DELAY_MS));
+    }
+    show_stuck_instance_warning();
+    true
+}
+
+/// Asks a running Zalo Lite instance to shut down cleanly (`WM_PREPARE_UPDATE`) and waits up
+/// to `timeout` for it to flush SQLite, close WebSocket, and release the single-instance mutex.
+///
+/// # Errors
+/// Returns an error if the running instance cannot be signaled or fails to exit within `timeout`.
+pub fn request_existing_instance_quit_and_wait(timeout: Duration) -> Result<(), String> {
+    if !is_single_instance_running() {
+        return Ok(());
+    }
+
+    let class_name = to_wide(TRAY_CLASS_NAME);
+    let title = to_wide(TRAY_WINDOW_TITLE);
+    let tray_hwnd = unsafe { FindWindowW(class_name.as_ptr(), title.as_ptr()) };
+    let mut signaled = false;
+    if !tray_hwnd.is_null() {
+        signaled = unsafe { PostMessageW(tray_hwnd, WM_PREPARE_UPDATE, 0, 0) } != 0;
+    } else if let Some((main_hwnd, _pid)) = find_existing_main_window() {
+        signaled = unsafe { PostMessageW(main_hwnd, WM_CLOSE, 0, 0) } != 0;
+    }
+
+    if !signaled && is_single_instance_running() {
+        return Err(
+            "Không thể gửi yêu cầu đóng tiến trình Zalo Lite đang chạy để cập nhật.".to_string(),
+        );
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if !is_single_instance_running() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    if !is_single_instance_running() {
+        Ok(())
+    } else {
+        Err("Zalo Lite đang chạy không kịp đóng để cập nhật. Vui lòng chọn Thoát hẳn rồi mở lại.".to_string())
+    }
+}
+
+/// Queries the full filesystem executable path for `pid` via `QueryFullProcessImageNameW`.
+fn query_process_image_path(pid: u32) -> Option<std::path::PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 32768];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
+        let _ = CloseHandle(proc_handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full = std::ffi::OsString::from_wide(&buf[..len as usize]);
+        Some(std::path::PathBuf::from(full))
+    }
+}
+
 /// Enforces single-instance execution per Windows user session before spawning the backend or GUI.
 ///
 /// - Uses `CreateMutexW` + `WaitForSingleObject` (`WAIT_OBJECT_0` / `WAIT_ABANDONED`) so mutex
@@ -382,26 +525,41 @@ unsafe fn is_matching_exe_pid(pid: u32, expected_exe_lower: &str) -> bool {
     if pid == 0 || expected_exe_lower.is_empty() {
         return false;
     }
-    let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-    if proc_handle.is_null() {
+    let Some(full_path) = query_process_image_path(pid) else {
         return false;
-    }
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
-    let _ = CloseHandle(proc_handle);
-    if ok == 0 || len == 0 {
-        return false;
-    }
-    let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+    };
     let file_name = full_path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     file_name == expected_exe_lower
         || file_name == "zalolite.exe"
         || file_name == "zalo-lite-native.exe"
+}
+
+/// Locates another live Zalo Lite main window (`(hwnd, pid)`) via `EnumWindows`.
+fn find_existing_main_window() -> Option<(*mut c_void, u32)> {
+    let exe_name_lower = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .unwrap_or_else(|| "zalolite.exe".to_string());
+    let mut search = FallbackMainWindowSearch {
+        self_pid: unsafe { GetCurrentProcessId() },
+        exe_name_lower,
+        found_hwnd: std::ptr::null_mut(),
+        found_pid: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            enum_any_zalo_main_window_proc,
+            (&mut search as *mut FallbackMainWindowSearch) as isize,
+        );
+    }
+    if search.found_hwnd.is_null() || search.found_pid == 0 {
+        None
+    } else {
+        Some((search.found_hwnd, search.found_pid))
+    }
 }
 
 unsafe extern "system" fn enum_any_zalo_main_window_proc(
@@ -434,28 +592,14 @@ unsafe extern "system" fn enum_any_zalo_main_window_proc(
 /// Fallback when `"Zalo Lite Tray"` is missing while the mutex is still held: locates the
 /// existing Zalo Lite main window and restores/foregrounds it via Win32.
 fn try_activate_existing_main_window() -> bool {
-    let exe_name_lower = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-        .unwrap_or_else(|| "zalolite.exe".to_string());
-    let mut search = FallbackMainWindowSearch {
-        self_pid: unsafe { GetCurrentProcessId() },
-        exe_name_lower,
-        found_hwnd: std::ptr::null_mut(),
-        found_pid: 0,
+    let Some((found_hwnd, found_pid)) = find_existing_main_window() else {
+        return false;
     };
     unsafe {
-        let _ = EnumWindows(
-            enum_any_zalo_main_window_proc,
-            (&mut search as *mut FallbackMainWindowSearch) as isize,
-        );
-        if search.found_hwnd.is_null() {
-            return false;
+        if found_pid != 0 {
+            let _ = AllowSetForegroundWindow(found_pid);
         }
-        if search.found_pid != 0 {
-            let _ = AllowSetForegroundWindow(search.found_pid);
-        }
-        restore_and_focus_hwnd(search.found_hwnd);
+        restore_and_focus_hwnd(found_hwnd);
     }
     true
 }
@@ -694,6 +838,17 @@ impl Drop for TrayHandle {
     }
 }
 
+/// Shared graceful shutdown sequence for both `"Thoát hẳn"` menu clicks and `WM_PREPARE_UPDATE`.
+unsafe fn trigger_tray_quit(hwnd: *mut c_void) {
+    FORCE_QUIT_REQUESTED.store(true, Ordering::SeqCst);
+    let mut nid = make_base_nid(hwnd);
+    let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+    dispatch_tray_cmd(TrayCommand::QuitApp);
+    close_current_process_main_window(hwnd);
+    spawn_quit_safety_watchdog(4500);
+    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+}
+
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: *mut c_void,
     msg: u32,
@@ -737,13 +892,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 focus_current_process_main_window(hwnd);
             } else if cmd_id == MENU_ID_QUIT {
                 crate::append_error_log("tray", "MENU_ID_QUIT triggered");
-                FORCE_QUIT_REQUESTED.store(true, Ordering::SeqCst);
-                let mut nid = make_base_nid(hwnd);
-                let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
-                dispatch_tray_cmd(TrayCommand::QuitApp);
-                close_current_process_main_window(hwnd);
-                spawn_quit_safety_watchdog(4500);
-                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                trigger_tray_quit(hwnd);
             }
             0
         }
@@ -780,6 +929,11 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_ACTIVATE_EXISTING => {
             dispatch_tray_cmd(TrayCommand::ShowWindow);
             focus_current_process_main_window(hwnd);
+            0
+        }
+        WM_PREPARE_UPDATE => {
+            crate::append_error_log("tray", "WM_PREPARE_UPDATE triggered");
+            trigger_tray_quit(hwnd);
             0
         }
         WM_QUERYENDSESSION => {
