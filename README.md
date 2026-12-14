@@ -1,21 +1,11 @@
-<div align="center">
-
 # Zalo Lite
-
-**Ứng dụng nhắn tin Zalo siêu nhẹ cho Windows và macOS — Tiết kiệm RAM, khởi động nhanh, giao diện quen thuộc.**
-
-</div>
-
----
-
-## Tải xuống trực tiếp
 
 ### Windows (10 / 11)
 
 | Phiên bản máy | Tải trực tiếp (`.exe`) |
 | --- | --- |
-| **Windows 64-bit** *(Phổ biến nhất)* | [Tải ZaloLite-windows-x64.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x64.exe) |
-| **Windows ARM64** *(Snapdragon)* | [Tải ZaloLite-windows-arm64.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-arm64.exe) |
+| **Windows 64-bit** | [Tải ZaloLite-windows-x64.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x64.exe) |
+| **Windows ARM64** | [Tải ZaloLite-windows-arm64.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-arm64.exe) |
 | **Windows 32-bit (x86)** | [Tải ZaloLite-windows-x86.exe](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-windows-x86.exe) |
 
 ### macOS (11 Big Sur trở lên)
@@ -24,21 +14,3 @@
 | --- | --- |
 | **Apple Silicon (M1 / M2 / M3 / M4)** | [Tải ZaloLite-macos-apple-silicon.dmg](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-apple-silicon.dmg) |
 | **Mac Intel** | [Tải ZaloLite-macos-intel.dmg](https://github.com/iamlocnguyen/zalo-lite/releases/latest/download/ZaloLite-macos-intel.dmg) |
-
----
-
-## Điểm nổi bật
-
-- **Siêu nhẹ RAM (dưới 200 MB):** Tối ưu cho máy cấu hình vừa và máy làm việc nhiều cửa sổ cùng lúc, không chạy nhân trình duyệt nặng ở nền.
-- **Đăng nhập QR & nhớ phiên an toàn:** Quét mã QR bằng Zalo trên điện thoại; phiên đăng nhập được mã hóa cục bộ qua **Windows DPAPI** hoặc **macOS Keychain**.
-- **Nhắn tin cá nhân & nhóm realtime:** Trả lời trích dẫn, thả cảm xúc, thu hồi, chuyển tiếp, nhắc tên thành viên, trạng thái đang soạn tin.
-- **Gửi ảnh & tệp tối đa 25 MB:** Chọn tệp, kéo-thả trực tiếp hoặc dán ảnh chụp màn hình vào khung chat, xem ảnh phóng to ngay trong ứng dụng.
-- **Lưu lịch sử cục bộ & tìm kiếm nhanh:** Đồng bộ tin nhắn gần đây và lưu an toàn trên thiết bị, hỗ trợ lọc hội thoại, Cloud của tôi, quản lý nhóm, bình chọn, nhắc hẹn và tin nhắn nhanh.
-- **Thu gọn khay hệ thống & Tự cập nhật:** Trên Windows, đóng cửa sổ sẽ thu gọn ứng dụng xuống khay hệ thống và tự động cập nhật lên bản phát hành mới nhất ngay trong ứng dụng.
-
----
-
-## Hướng dẫn mở lần đầu
-
-- **Windows:** Tải trực tiếp file `.exe` và mở để chạy ngay không cần cài đặt. Nếu Windows SmartScreen hỏi xác nhận, chọn **More info** rồi bấm **Run anyway**.
-- **macOS:** Mở file `.dmg` và kéo **Zalo Lite.app** vào thư mục **Applications**. Vì bản phát hành miễn phí chưa ký chứng chỉ Apple Developer, ở lần mở đầu tiên hãy **chuột phải vào ứng dụng → Open (Mở)** (hoặc cho phép trong **System Settings → Privacy & Security → Open Anyway**).
