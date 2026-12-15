@@ -120,6 +120,8 @@ pub struct ThemePalette {
     pub danger_bg: egui::Color32,
     pub danger_border: egui::Color32,
     pub modal_backdrop: egui::Color32,
+    pub code_bg: egui::Color32,
+    pub search_hit_bg: egui::Color32,
 }
 
 /// Official Zalo PC / Zalo Web Light Mode palette.
@@ -161,6 +163,8 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     danger_bg: egui::Color32::from_rgb(254, 226, 226),
     danger_border: egui::Color32::from_rgb(252, 165, 165),
     modal_backdrop: egui::Color32::from_black_alpha(95),
+    code_bg: egui::Color32::from_rgb(236, 240, 246),
+    search_hit_bg: egui::Color32::from_rgb(254, 240, 138),
 };
 
 /// Zalo Lite Dark Mode palette.
@@ -202,6 +206,8 @@ pub const ZALO_DARK: ThemePalette = ThemePalette {
     danger_bg: egui::Color32::from_rgb(63, 29, 35),
     danger_border: egui::Color32::from_rgb(127, 29, 29),
     modal_backdrop: egui::Color32::from_black_alpha(120),
+    code_bg: egui::Color32::from_rgb(19, 26, 36),
+    search_hit_bg: egui::Color32::from_rgb(133, 96, 14),
 };
 
 /// Returns the `ThemePalette` corresponding to `mode`.
@@ -502,6 +508,38 @@ pub fn badge_pill(ui: &mut egui::Ui, text: &str, bg: egui::Color32) {
                 egui::RichText::new(text).size(10.5).strong(),
             );
         });
+}
+
+/// Maps a filename/kind to a short uppercase badge label and distinct Zalo PC accent color.
+pub fn file_extension_badge(file_name: &str, kind: &str) -> (&'static str, egui::Color32) {
+    let ext = file_name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => ("PDF", egui::Color32::from_rgb(220, 38, 38)),
+        "doc" | "docx" => ("DOC", egui::Color32::from_rgb(37, 99, 235)),
+        "xls" | "xlsx" | "csv" => ("XLS", egui::Color32::from_rgb(22, 163, 74)),
+        "ppt" | "pptx" => ("PPT", egui::Color32::from_rgb(234, 88, 12)),
+        "zip" | "rar" | "7z" | "tar" | "gz" => ("ZIP", egui::Color32::from_rgb(180, 83, 9)),
+        "mp4" | "mov" | "mkv" | "webm" | "avi" => ("VID", egui::Color32::from_rgb(124, 58, 237)),
+        "mp3" | "wav" | "m4a" | "ogg" => ("AUD", egui::Color32::from_rgb(13, 148, 136)),
+        _ if kind == "video" => ("VID", egui::Color32::from_rgb(124, 58, 237)),
+        _ if kind == "voice" => ("MIC", egui::Color32::from_rgb(13, 148, 136)),
+        _ => ("FILE", egui::Color32::from_rgb(71, 85, 105)),
+    }
+}
+
+/// Formats a byte count cleanly for attachment staging cards (`B`, `KB`, `MB`).
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes + 1023) / 1024)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 /// Folds Vietnamese diacritics and `đ`/`Đ` to lowercase ASCII for accent-insensitive search.

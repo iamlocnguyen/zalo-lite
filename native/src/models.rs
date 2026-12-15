@@ -490,6 +490,15 @@ pub struct SharedNotifyState {
     pub mute_sound: bool,
 }
 
+/// Decoded image bytes captured from clipboard for staging before upload.
+#[derive(Debug, Clone)]
+pub struct ClipboardImagePayload {
+    pub file_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
+
 /// Asynchronous events pushed from background HTTP/WS threads into the egui main loop.
 #[derive(Debug)]
 pub enum UiEvent {
@@ -579,15 +588,12 @@ pub enum UiEvent {
         url: String,
         error: String,
     },
-    ClipboardImageReady {
+    ClipboardBatchReady {
         gen: u64,
         thread_type: i32,
         thread_id: String,
-        file_name: String,
-        mime: String,
-        width: u32,
-        height: u32,
-        bytes: Vec<u8>,
+        images: Vec<ClipboardImagePayload>,
+        files: Vec<std::path::PathBuf>,
     },
     FilePickerReady {
         gen: u64,

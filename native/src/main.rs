@@ -47,15 +47,16 @@ use chrono::Local;
 use crate::backend::{resolve_project_root, spawn_ws_listener, ApiClient, BackendProcess};
 use crate::sw_host::SwApp;
 use crate::models::{
-    BackendState, ChatMessage, Conversation, DeliveryStatus, FailedMediaPayload, FoundUser,
-    GroupMember, LabelItem, MentionSpan, QuickMessageItem, QuoteInfo, SearchResult,
-    SharedNotifyState, StickerItem, UiEvent,
+    BackendState, ChatMessage, ClipboardImagePayload, Conversation, DeliveryStatus,
+    FailedMediaPayload, FoundUser, GroupMember, LabelItem, MentionSpan, QuickMessageItem,
+    QuoteInfo, SearchResult, SharedNotifyState, StickerItem, UiEvent,
 };
 use crate::ui::chat_feed::{
     self, ChatFeedAction, ChatFeedContext, ChatFeedUiState, ChatScrollState,
 };
 use crate::ui::composer_popups::{
-    self, ComposerPopup, ComposerPopupAction, ComposerPopupState,
+    self, ComposerPopup, ComposerPopupAction, ComposerPopupState, InlineCandidate, InlineTrigger,
+    StagedAttachment,
 };
 use crate::ui::contacts_view::{render_contacts_workspace, ContactsAction, ContactsState};
 use crate::ui::friends_modal::{render_friends_modal, FriendAction, FriendsModalState};
@@ -81,7 +82,7 @@ const AVATAR_THUMB_DIM: u32 = 64;
 enum PendingConfirmAction {
     Logout,
     QuitApp,
-    DeleteMessage(String),
+    DeleteMessages(Vec<String>),
     UndoMessage(String),
     RemoveGroupMember(String),
     RemoveFriend(String),
@@ -377,14 +378,13 @@ fn configure_vietnamese_fonts(ctx: &egui::Context) {
     }
 }
 
-/// Main `SwApp` state container.
-/// Staged clipboard image waiting for user confirmation/caption before sending.
-struct PendingPasteImage {
-    file_name: String,
-    bytes: Vec<u8>,
-    width: u32,
-    height: u32,
-    texture: Option<egui::TextureHandle>,
+/// Complete per-thread composer draft preserved when switching conversations.
+#[derive(Default, Clone)]
+struct ThreadDraft {
+    text: String,
+    reply_target: Option<(String, String, String)>,
+    pending_mentions: Vec<(String, String)>,
+    staged_attachments: Vec<StagedAttachment>,
 }
 
 /// Startup & runtime mandatory-update enforcement state for Option A1.
@@ -465,14 +465,19 @@ struct ZaloLiteApp {
     failed_uploads: HashMap<String, FailedMediaPayload>,
 
     composer_text: String,
-    composer_drafts: HashMap<(i32, String), String>,
+    composer_drafts: HashMap<(i32, String), ThreadDraft>,
     reply_target: Option<(String, String, String)>, // (msgId, senderName, preview)
-    pending_paste_image: Option<PendingPasteImage>,
+    staged_attachments: Vec<StagedAttachment>,
     pending_mentions: Vec<(String, String)>,        // (uid, "@DisplayName")
     popup_nav_idx: usize,
+    inline_navigated: bool,
+    inline_dismissed_start: Option<usize>,
+    last_inline_trigger_key: Option<(u8, usize, String)>,
     group_members: HashMap<String, Vec<GroupMember>>,
     typing_threads: HashMap<(i32, String), Instant>,
     last_typing_sent: Option<Instant>,
+    multi_select_mode: bool,
+    selected_msg_ids: HashSet<String>,
 
     // Async sync/dialog/clipboard/notification guards
     sync_status_text: Option<String>,
@@ -500,7 +505,7 @@ struct ZaloLiteApp {
     phone_found: Option<FoundUser>,
 
     // Forward modal
-    forward_msg_id: Option<String>,
+    forward_msg_ids: Vec<String>,
     forward_search: String,
     forward_selected: HashMap<String, (i32, String)>,
 
@@ -538,7 +543,6 @@ struct ZaloLiteApp {
     lightbox: LightboxState,
     active_msg_menu: Option<String>,
     msg_menu_anchor: Option<egui::Pos2>,
-    active_reaction_picker: Option<String>,
     composer_popup: ComposerPopupState,
     focus_composer_next_frame: bool,
     /// Tracks which sidebar conversation row `(thread_type, thread_id)` received the primary
@@ -762,12 +766,17 @@ impl ZaloLiteApp {
             composer_text: String::new(),
             composer_drafts: HashMap::new(),
             reply_target: None,
-            pending_paste_image: None,
+            staged_attachments: Vec::new(),
             pending_mentions: Vec::new(),
             popup_nav_idx: 0,
+            inline_navigated: false,
+            inline_dismissed_start: None,
+            last_inline_trigger_key: None,
             group_members: HashMap::new(),
             typing_threads: HashMap::new(),
             last_typing_sent: None,
+            multi_select_mode: false,
+            selected_msg_ids: HashSet::new(),
             sync_status_text: None,
             sync_in_flight: false,
             labels_auto_loaded: false,
@@ -787,7 +796,7 @@ impl ZaloLiteApp {
             show_phone_modal: false,
             phone_input: String::new(),
             phone_found: None,
-            forward_msg_id: None,
+            forward_msg_ids: Vec::new(),
             forward_search: String::new(),
             forward_selected: HashMap::new(),
             show_poll_modal: false,
@@ -815,7 +824,6 @@ impl ZaloLiteApp {
             lightbox: LightboxState::default(),
             active_msg_menu: None,
             msg_menu_anchor: None,
-            active_reaction_picker: None,
             composer_popup: ComposerPopupState::default(),
             focus_composer_next_frame: false,
             pressed_conv_row: None,
@@ -854,7 +862,7 @@ impl ZaloLiteApp {
 
     fn is_non_lightbox_modal_open(&self) -> bool {
         self.show_phone_modal
-            || self.forward_msg_id.is_some()
+            || !self.forward_msg_ids.is_empty()
             || self.show_poll_modal
             || self.show_card_modal
             || self.show_link_modal
@@ -910,8 +918,8 @@ impl ZaloLiteApp {
             self.show_card_modal = false;
         } else if self.show_poll_modal {
             self.show_poll_modal = false;
-        } else if self.forward_msg_id.is_some() {
-            self.forward_msg_id = None;
+        } else if !self.forward_msg_ids.is_empty() {
+            self.forward_msg_ids.clear();
         } else if self.show_phone_modal {
             self.show_phone_modal = false;
         }
@@ -936,10 +944,15 @@ impl ZaloLiteApp {
         self.toast_target = None;
         self.composer_text.clear();
         self.composer_drafts.clear();
-        self.pending_paste_image = None;
+        self.staged_attachments.clear();
         self.failed_uploads.clear();
         self.pending_mentions.clear();
         self.popup_nav_idx = 0;
+        self.inline_navigated = false;
+        self.inline_dismissed_start = None;
+        self.last_inline_trigger_key = None;
+        self.multi_select_mode = false;
+        self.selected_msg_ids.clear();
         self.typing_threads.clear();
         self.reply_target = None;
         self.group_members.clear();
@@ -956,7 +969,6 @@ impl ZaloLiteApp {
         self.pending_unread_divider_count = 0;
         self.active_msg_menu = None;
         self.msg_menu_anchor = None;
-        self.active_reaction_picker = None;
         self.composer_popup.close();
         self.composer_popup.stickers.clear();
         self.labels.clear();
@@ -975,7 +987,7 @@ impl ZaloLiteApp {
         self.friends_modal = FriendsModalState::default();
         self.lightbox.close();
         self.pending_confirm = None;
-        self.forward_msg_id = None;
+        self.forward_msg_ids.clear();
         self.show_phone_modal = false;
         self.show_poll_modal = false;
         self.show_card_modal = false;
@@ -1595,21 +1607,45 @@ impl ZaloLiteApp {
         thread_id: &str,
         name: &str,
     ) {
-        // Persist draft for the outgoing conversation and restore any saved draft for the target chat.
-        if let Some((prev_tt, prev_tid, _)) = self.active_thread.as_ref() {
-            if *prev_tt != thread_type || prev_tid != thread_id {
-                if self.composer_text.trim().is_empty() {
-                    self.composer_drafts.remove(&(*prev_tt, prev_tid.clone()));
+        // Persist full draft (text, reply, mentions, staged files) for the outgoing thread
+        // and restore any saved draft for the target thread.
+        let switching = self
+            .active_thread
+            .as_ref()
+            .is_some_and(|(prev_tt, prev_tid, _)| *prev_tt != thread_type || prev_tid != thread_id);
+        if switching {
+            if let Some((prev_tt, prev_tid, _)) = self.active_thread.as_ref() {
+                let has_draft = !self.composer_text.trim().is_empty()
+                    || self.reply_target.is_some()
+                    || !self.staged_attachments.is_empty();
+                if has_draft {
+                    self.composer_drafts.insert(
+                        (*prev_tt, prev_tid.clone()),
+                        ThreadDraft {
+                            text: std::mem::take(&mut self.composer_text),
+                            reply_target: self.reply_target.take(),
+                            pending_mentions: std::mem::take(&mut self.pending_mentions),
+                            staged_attachments: std::mem::take(&mut self.staged_attachments),
+                        },
+                    );
                 } else {
-                    self.composer_drafts
-                        .insert((*prev_tt, prev_tid.clone()), self.composer_text.clone());
+                    self.composer_drafts.remove(&(*prev_tt, prev_tid.clone()));
+                    self.composer_text.clear();
+                    self.reply_target = None;
+                    self.pending_mentions.clear();
+                    self.staged_attachments.clear();
                 }
-                self.composer_text = self
-                    .composer_drafts
-                    .get(&(thread_type, thread_id.to_string()))
-                    .cloned()
-                    .unwrap_or_default();
             }
+            let restored = self
+                .composer_drafts
+                .remove(&(thread_type, thread_id.to_string()))
+                .unwrap_or_default();
+            self.composer_text = restored.text;
+            self.reply_target = restored.reply_target;
+            self.pending_mentions = restored.pending_mentions;
+            self.staged_attachments = restored.staged_attachments;
+            self.multi_select_mode = false;
+            self.selected_msg_ids.clear();
         }
 
         // Bump generation to cancel all in-flight thumbnail decodes from the previous conversation
@@ -1642,14 +1678,20 @@ impl ZaloLiteApp {
             .unwrap_or(0);
         self.messages.clear();
         self.messages.shrink_to_fit();
-        self.reply_target = None;
-        self.pending_paste_image = None;
+        if !switching {
+            self.reply_target = None;
+            self.staged_attachments.clear();
+            self.pending_mentions.clear();
+            self.multi_select_mode = false;
+            self.selected_msg_ids.clear();
+        }
         self.failed_uploads.clear();
-        self.pending_mentions.clear();
         self.popup_nav_idx = 0;
+        self.inline_navigated = false;
+        self.inline_dismissed_start = None;
+        self.last_inline_trigger_key = None;
         self.active_msg_menu = None;
         self.msg_menu_anchor = None;
-        self.active_reaction_picker = None;
         self.composer_popup.close();
         self.chat_scroll.reset();
         self.focus_composer_next_frame = true;
@@ -2136,6 +2178,7 @@ impl ZaloLiteApp {
                     }
                 }
                 UiEvent::Undo { global_msg_id } => {
+                    self.selected_msg_ids.remove(&global_msg_id);
                     if let Some(m) = self.messages.iter_mut().find(|m| m.msg_id == global_msg_id) {
                         m.deleted = true;
                         m.text = "Tin nhắn đã được thu hồi".to_string();
@@ -2146,6 +2189,7 @@ impl ZaloLiteApp {
                     self.reload_conversations(ctx);
                 }
                 UiEvent::DeletedLocal { msg_id } => {
+                    self.selected_msg_ids.remove(&msg_id);
                     self.messages.retain(|m| m.msg_id != msg_id);
                 }
                 UiEvent::Reaction { msg_id, reactions } => {
@@ -2357,43 +2401,28 @@ impl ZaloLiteApp {
                     }
                     self.toast(format!("Tải ảnh thất bại: {error}"));
                 }
-                UiEvent::ClipboardImageReady {
+                UiEvent::ClipboardBatchReady {
                     gen,
                     thread_type,
                     thread_id,
-                    file_name,
-                    mime: _,
-                    width,
-                    height,
-                    bytes,
+                    images,
+                    files,
                 } => {
                     self.clipboard_reading = false;
-                    if !bytes.is_empty()
-                        && gen == self.thread_gen.load(Ordering::Relaxed)
+                    if gen == self.thread_gen.load(Ordering::Relaxed)
                         && self
                             .active_thread
                             .as_ref()
-                            .map(|(tt, tid, _)| *tt == thread_type && tid == &thread_id)
-                            .unwrap_or(false)
+                            .is_some_and(|(tt, tid, _)| *tt == thread_type && tid == &thread_id)
                     {
-                        let tex = image::load_from_memory(&bytes).ok().map(|img| {
-                            let thumb = img.thumbnail(96, 96).to_rgba8();
-                            let size = [thumb.width() as usize, thumb.height() as usize];
-                            let color_img =
-                                egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
-                            ctx.load_texture(
-                                "pending_paste_preview",
-                                color_img,
-                                egui::TextureOptions::LINEAR,
-                            )
-                        });
-                        self.pending_paste_image = Some(PendingPasteImage {
-                            file_name,
-                            bytes,
-                            width,
-                            height,
-                            texture: tex,
-                        });
+                        for img in images {
+                            if !img.bytes.is_empty() {
+                                self.stage_clipboard_image(ctx, img);
+                            }
+                        }
+                        if !files.is_empty() {
+                            self.stage_disk_files(ctx, files);
+                        }
                     }
                 }
                 UiEvent::FilePickerReady {
@@ -2408,17 +2437,9 @@ impl ZaloLiteApp {
                         && self
                             .active_thread
                             .as_ref()
-                            .map(|(tt, tid, _)| *tt == thread_type && tid == &thread_id)
-                            .unwrap_or(false)
+                            .is_some_and(|(tt, tid, _)| *tt == thread_type && tid == &thread_id)
                     {
-                        let total = paths.len();
-                        let limited: Vec<_> = paths.into_iter().take(5).collect();
-                        if total > 5 {
-                            self.toast("Chỉ gửi tối đa 5 tệp mỗi lần (đã chọn 5 tệp đầu).");
-                        }
-                        for p in limited {
-                            self.send_optimistic_file(ctx, thread_type, thread_id.clone(), p);
-                        }
+                        self.stage_disk_files(ctx, paths);
                     }
                 }
                 UiEvent::SyncProgress(status_opt) => {
@@ -3052,13 +3073,15 @@ impl ZaloLiteApp {
         ctx: &egui::Context,
         tt: i32,
         tid: String,
-        pasted: PendingPasteImage,
+        file_name: String,
+        bytes: Vec<u8>,
+        texture: Option<egui::TextureHandle>,
         caption: String,
     ) {
         let client_id = format!("local_{}", self.client_msg_seq);
         self.client_msg_seq = self.client_msg_seq.wrapping_add(1);
         let local_key = format!("local://{client_id}");
-        if let Some(tex) = pasted.texture {
+        if let Some(tex) = texture {
             self.image_cache.insert(local_key.clone(), tex);
         }
         let own_uid = self
@@ -3078,7 +3101,7 @@ impl ZaloLiteApp {
             kind: "image".to_string(),
             text: caption.clone(),
             thumb: local_key,
-            file_name: pasted.file_name.clone(),
+            file_name: file_name.clone(),
             delivery: DeliveryStatus::Sending,
             client_msg_id: Some(client_id.clone()),
             ..Default::default()
@@ -3092,11 +3115,247 @@ impl ZaloLiteApp {
             tt,
             tid,
             FailedMediaPayload::ImageBytes {
-                file_name: pasted.file_name,
-                bytes: pasted.bytes,
+                file_name,
+                bytes,
                 caption,
             },
         );
+    }
+
+    /// Stages a clipboard image into the composer attachment tray (capped at 5 total items).
+    fn stage_clipboard_image(&mut self, ctx: &egui::Context, img: ClipboardImagePayload) {
+        if self.staged_attachments.len() >= 5 {
+            self.toast("Khay đính kèm tối đa 5 mục mỗi lần gửi.");
+            return;
+        }
+        if img.bytes.len() > 25 * 1024 * 1024 {
+            self.toast("Ảnh dán vượt quá giới hạn 25 MB.");
+            return;
+        }
+        let id = self.client_msg_seq;
+        self.client_msg_seq = self.client_msg_seq.wrapping_add(1);
+        let tex = image::load_from_memory(&img.bytes).ok().map(|decoded| {
+            let thumb = decoded.thumbnail(96, 96).to_rgba8();
+            let size = [thumb.width() as usize, thumb.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+            ctx.load_texture(
+                format!("staged_img_{id}"),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        self.staged_attachments.push(StagedAttachment::Image {
+            id,
+            file_name: img.file_name,
+            width: img.width,
+            height: img.height,
+            bytes: img.bytes,
+            texture: tex,
+        });
+        self.focus_composer_next_frame = true;
+    }
+
+    /// Validates and stages disk files/images into the composer attachment tray (<= 5 items, <= 25 MB each).
+    fn stage_disk_files(&mut self, ctx: &egui::Context, paths: Vec<std::path::PathBuf>) {
+        let mut skipped_limit = false;
+        for path in paths {
+            if self.staged_attachments.len() >= 5 {
+                skipped_limit = true;
+                break;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                self.toast("Không đọc được tệp đã chọn.");
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            let size_bytes = meta.len();
+            if size_bytes == 0 {
+                self.toast("Không thể gửi tệp rỗng (0 byte).");
+                continue;
+            }
+            if size_bytes > 25 * 1024 * 1024 {
+                self.toast("Tệp vượt quá giới hạn 25 MB.");
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file.bin")
+                .to_string();
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let id = self.client_msg_seq;
+            self.client_msg_seq = self.client_msg_seq.wrapping_add(1);
+            let texture = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+                std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                    .map(|img| {
+                        let thumb = img.thumbnail(96, 96).to_rgba8();
+                        let size = [thumb.width() as usize, thumb.height() as usize];
+                        let color_img =
+                            egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+                        ctx.load_texture(
+                            format!("staged_file_{id}"),
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        )
+                    })
+            } else {
+                None
+            };
+            self.staged_attachments.push(StagedAttachment::File {
+                id,
+                file_name,
+                size_bytes,
+                path,
+                texture,
+            });
+        }
+        if skipped_limit {
+            self.toast("Chỉ giữ tối đa 5 đính kèm mỗi lần gửi.");
+        }
+        self.focus_composer_next_frame = true;
+    }
+
+    /// Sends current composer text (if any) and drains all staged attachments optimistically.
+    fn send_composer_and_staged(&mut self, ctx: &egui::Context, tt: i32, tid: String) {
+        if self.staged_attachments.is_empty() {
+            self.send_current_text(ctx);
+            return;
+        }
+        let mut staged = std::mem::take(&mut self.staged_attachments);
+        let caption_or_text = self.composer_text.trim().to_string();
+        let attach_caption_to_first_image = !caption_or_text.is_empty()
+            && self.reply_target.is_none()
+            && self.pending_mentions.is_empty()
+            && matches!(staged.first(), Some(StagedAttachment::Image { .. }));
+
+        if attach_caption_to_first_image {
+            self.composer_text.clear();
+            self.composer_drafts.remove(&(tt, tid.clone()));
+            self.pending_mentions.clear();
+        } else if !caption_or_text.is_empty() {
+            self.send_current_text(ctx);
+        } else {
+            self.composer_text.clear();
+            self.composer_drafts.remove(&(tt, tid.clone()));
+            self.pending_mentions.clear();
+        }
+
+        let mut used_caption = false;
+        for item in staged.drain(..) {
+            match item {
+                StagedAttachment::Image {
+                    file_name,
+                    bytes,
+                    texture,
+                    ..
+                } => {
+                    let cap = if attach_caption_to_first_image && !used_caption {
+                        used_caption = true;
+                        caption_or_text.clone()
+                    } else {
+                        String::new()
+                    };
+                    self.send_optimistic_pasted_image(
+                        ctx,
+                        tt,
+                        tid.clone(),
+                        file_name,
+                        bytes,
+                        texture,
+                        cap,
+                    );
+                }
+                StagedAttachment::File { path, .. } => {
+                    self.send_optimistic_file(ctx, tt, tid.clone(), path);
+                }
+            }
+        }
+    }
+
+    /// Replaces the inline trigger span in `composer_text` with the selected candidate
+    /// and updates `TextEdit` cursor (`CCursor`) so typing continues smoothly after it.
+    fn apply_inline_candidate(
+        &mut self,
+        ctx: &egui::Context,
+        composer_id: egui::Id,
+        trigger: &InlineTrigger,
+        candidate: &InlineCandidate,
+    ) {
+        let (start_b, end_b) = trigger.replace_range();
+        if start_b > end_b || end_b > self.composer_text.len() {
+            return;
+        }
+        let replacement = match candidate {
+            InlineCandidate::Mention { user_id, name, .. } => {
+                let label = format!("@{name}");
+                self.pending_mentions.push((user_id.clone(), label.clone()));
+                format!("{label} ")
+            }
+            InlineCandidate::QuickMsg { title, .. } => title.clone(),
+            InlineCandidate::Emoji { emoji, .. } => (*emoji).to_string(),
+        };
+        self.composer_text.replace_range(start_b..end_b, &replacement);
+        let new_byte = start_b + replacement.len();
+        let new_char = self.composer_text[..new_byte].chars().count();
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, composer_id) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(new_char),
+            )));
+            state.store(ctx, composer_id);
+        }
+        self.popup_nav_idx = 0;
+        self.inline_navigated = false;
+        self.inline_dismissed_start = None;
+        self.last_inline_trigger_key = None;
+        self.focus_composer_next_frame = true;
+    }
+
+    /// Selects the most recent eligible peer message (falling back to any eligible message)
+    /// as the active `reply_target` for zero-mouse keyboard replies (`ArrowUp` / `Ctrl+R`).
+    fn trigger_quick_reply_latest(&mut self, ctx: &egui::Context) {
+        let target = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !m.deleted && m.delivery == DeliveryStatus::Sent && !m.is_self)
+            .or_else(|| {
+                self.messages
+                    .iter()
+                    .rev()
+                    .find(|m| !m.deleted && m.delivery == DeliveryStatus::Sent)
+            });
+        let Some(m) = target else {
+            return;
+        };
+        let sender = if m.is_self {
+            "Bạn".to_string()
+        } else if !m.sender_name.is_empty() {
+            m.sender_name.clone()
+        } else {
+            "Người gửi".to_string()
+        };
+        let body = if !m.text.is_empty() {
+            m.text.clone()
+        } else if !m.file_name.is_empty() {
+            m.file_name.clone()
+        } else if m.kind == "image" {
+            "[Hình ảnh]".to_string()
+        } else if m.kind == "sticker" {
+            "[Sticker]".to_string()
+        } else {
+            "[Tin nhắn]".to_string()
+        };
+        self.reply_target = Some((m.msg_id.clone(), sender, body));
+        self.focus_composer_next_frame = true;
+        ctx.request_repaint();
     }
 
     /// Inserts an optimistic file/image bubble for a picked or dropped disk path and uploads it.
@@ -4009,14 +4268,27 @@ impl ZaloLiteApp {
                                                                                     c.thread_id.clone(),
                                                                                 ))
                                                                                 .is_some_and(|u| now_typing < *u);
-                                                                            let draft_txt = if !is_active {
+                                                                            let draft_preview = if !is_active {
                                                                                 self.composer_drafts
                                                                                     .get(&(
                                                                                         c.thread_type,
                                                                                         c.thread_id.clone(),
                                                                                     ))
-                                                                                    .map(|d| d.trim())
-                                                                                    .filter(|d| !d.is_empty())
+                                                                                    .and_then(|d| {
+                                                                                        let t = d.text.trim();
+                                                                                        if !t.is_empty() {
+                                                                                            Some(t.replace('\n', " "))
+                                                                                        } else if !d.staged_attachments.is_empty() {
+                                                                                            Some(format!(
+                                                                                                "({} tệp đính kèm)",
+                                                                                                d.staged_attachments.len()
+                                                                                            ))
+                                                                                        } else if d.reply_target.is_some() {
+                                                                                            Some("(Đang trả lời)".to_string())
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    })
                                                                             } else {
                                                                                 None
                                                                             };
@@ -4033,7 +4305,7 @@ impl ZaloLiteApp {
                                                                                     .truncate()
                                                                                     .show_tooltip_when_elided(false),
                                                                                 );
-                                                                            } else if let Some(draft) = draft_txt {
+                                                                            } else if let Some(draft) = draft_preview {
                                                                                 ui.horizontal(|ui| {
                                                                                     ui.spacing_mut().item_spacing.x = 3.0;
                                                                                     ui.colored_label(
@@ -4044,9 +4316,7 @@ impl ZaloLiteApp {
                                                                                     );
                                                                                     ui.add(
                                                                                         egui::Label::new(
-                                                                                            egui::RichText::new(
-                                                                                                draft.replace('\n', " "),
-                                                                                            )
+                                                                                            egui::RichText::new(draft)
                                                                                             .size(12.3)
                                                                                             .color(p.subtext),
                                                                                         )
@@ -4958,10 +5228,15 @@ impl ZaloLiteApp {
                 }
             });
 
-        // Official Zalo PC 2-tier bottom composer bar
+        // Official Zalo PC 2-tier bottom composer bar (or Multi-Select Action Bar)
         let mut comp_top_y = ctx.content_rect().bottom() - 80.0;
         let mut toolbar_rect = egui::Rect::NOTHING;
         let can_send_global = self.state.status == "online";
+        let composer_id = egui::Id::new("chat_composer");
+        let mut active_inline_trigger: Option<InlineTrigger> = None;
+        let mut inline_candidates: Vec<InlineCandidate> = Vec::new();
+        let mut pending_inline_pick: Option<(InlineTrigger, InlineCandidate)> = None;
+
         egui::TopBottomPanel::bottom("composer")
             .frame(
                 egui::Frame::NONE
@@ -4981,87 +5256,286 @@ impl ZaloLiteApp {
                     comp_rect.top() + 2.0,
                     egui::Stroke::new(1.0_f32, p.border),
                 );
-                // Esc priority inside composer: paste image -> reply target (after search & popups).
+
+                if self.multi_select_mode {
+                    if !esc_consumed
+                        && !self.is_any_modal_open()
+                        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        self.multi_select_mode = false;
+                        self.selected_msg_ids.clear();
+                        esc_consumed = true;
+                    }
+                    let sel_count = self.selected_msg_ids.len();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            p.primary,
+                            egui::RichText::new(format!("Đã chọn {sel_count} tin nhắn"))
+                                .strong(),
+                        );
+                        if theme::ghost_button(ui, &p, "Chọn tất cả").clicked() {
+                            for m in &self.messages {
+                                if !m.deleted
+                                    && m.delivery == DeliveryStatus::Sent
+                                    && !m.msg_id.is_empty()
+                                {
+                                    self.selected_msg_ids.insert(m.msg_id.clone());
+                                }
+                            }
+                        }
+                        if sel_count > 0 && theme::ghost_button(ui, &p, "Bỏ chọn").clicked() {
+                            self.selected_msg_ids.clear();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::secondary_button(ui, &p, "Đóng").clicked() {
+                                self.multi_select_mode = false;
+                                self.selected_msg_ids.clear();
+                            }
+                            ui.add_enabled_ui(sel_count > 0, |ui| {
+                                if theme::danger_button(
+                                    ui,
+                                    &p,
+                                    &format!("Xóa ở phía tôi ({sel_count})"),
+                                )
+                                .clicked()
+                                {
+                                    let ordered: Vec<String> = self
+                                        .messages
+                                        .iter()
+                                        .filter(|m| self.selected_msg_ids.contains(&m.msg_id))
+                                        .map(|m| m.msg_id.clone())
+                                        .collect();
+                                    self.pending_confirm = Some(PendingConfirm {
+                                        title: format!("Xóa {sel_count} tin nhắn?"),
+                                        body: "Các tin nhắn đã chọn sẽ bị xóa khỏi thiết bị của bạn (người khác vẫn thấy).".to_string(),
+                                        confirm_label: "Xóa ở phía tôi".to_string(),
+                                        is_danger: true,
+                                        action: PendingConfirmAction::DeleteMessages(ordered),
+                                    });
+                                }
+                                if theme::primary_button(
+                                    ui,
+                                    &p,
+                                    &format!("Chuyển tiếp ({sel_count})"),
+                                )
+                                .clicked()
+                                {
+                                    let ordered: Vec<String> = self
+                                        .messages
+                                        .iter()
+                                        .filter(|m| self.selected_msg_ids.contains(&m.msg_id))
+                                        .map(|m| m.msg_id.clone())
+                                        .collect();
+                                    if !ordered.is_empty() {
+                                        self.forward_msg_ids = ordered;
+                                        self.forward_search.clear();
+                                        self.forward_selected.clear();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(4.0);
+                    return;
+                }
+
+                // Detect inline @mention / /quick_msg / :emoji: before Esc and TextEdit so arrows & Esc
+                // resolve cleanly without colliding with reply/staging Esc or Vietnamese IME preedit.
+                let ime_busy_flag = sw_host::is_ime_busy(ctx);
+                let composer_focused_pre = ctx.memory(|m| m.has_focus(composer_id));
+                let cursor_char_pre = egui::TextEdit::load_state(ctx, composer_id)
+                    .and_then(|s| s.cursor.char_range())
+                    .map(|r| r.primary.index)
+                    .unwrap_or_else(|| self.composer_text.chars().count());
+                let cursor_byte_pre = char_index_to_byte(&self.composer_text, cursor_char_pre);
+                let can_show_inline = !self.is_any_modal_open()
+                    && !self.show_msg_search
+                    && self.composer_popup.active == ComposerPopup::None;
+
+                if can_show_inline {
+                    if let Some(trig) = composer_popups::detect_inline_trigger(
+                        &self.composer_text,
+                        cursor_byte_pre,
+                        active_tt == 1,
+                        &self.pending_mentions,
+                        self.inline_dismissed_start,
+                    ) {
+                        let cands: Vec<InlineCandidate> = match &trig {
+                            InlineTrigger::Mention { query, .. } => {
+                                let own_id = self
+                                    .state
+                                    .account
+                                    .as_ref()
+                                    .map(|a| a.user_id.as_str())
+                                    .unwrap_or("");
+                                let mut raw: Vec<(String, String, String)> =
+                                    vec![("-1".into(), "All".into(), String::new())];
+                                if let Some(members) = self.group_members.get(&active_tid) {
+                                    for m in members {
+                                        if m.user_id != own_id {
+                                            let av = self
+                                                .conversations
+                                                .iter()
+                                                .find(|c| {
+                                                    c.thread_type == 0 && c.thread_id == m.user_id
+                                                })
+                                                .map(|c| c.avatar_url.clone())
+                                                .unwrap_or_default();
+                                            raw.push((
+                                                m.user_id.clone(),
+                                                m.display_name.clone(),
+                                                av,
+                                            ));
+                                        }
+                                    }
+                                }
+                                let q_folded = theme::fold_vietnamese_ascii(query);
+                                raw.into_iter()
+                                    .filter(|(_, n, _)| {
+                                        q_folded.is_empty()
+                                            || theme::fold_vietnamese_ascii(n).contains(&q_folded)
+                                    })
+                                    .take(7)
+                                    .map(|(user_id, name, avatar_url)| InlineCandidate::Mention {
+                                        user_id,
+                                        name,
+                                        avatar_url,
+                                    })
+                                    .collect()
+                            }
+                            InlineTrigger::QuickMsg { query, .. } => {
+                                let sq = theme::fold_vietnamese_ascii(query.trim());
+                                self.quick_messages
+                                    .iter()
+                                    .filter(|q| {
+                                        sq.is_empty()
+                                            || theme::fold_vietnamese_ascii(&q.keyword)
+                                                .contains(&sq)
+                                            || theme::fold_vietnamese_ascii(&q.title).contains(&sq)
+                                    })
+                                    .take(7)
+                                    .map(|q| InlineCandidate::QuickMsg {
+                                        keyword: q.keyword.clone(),
+                                        title: q.title.clone(),
+                                    })
+                                    .collect()
+                            }
+                            InlineTrigger::Emoji { query, .. } => {
+                                let eq = theme::fold_vietnamese_ascii(query);
+                                composer_popups::search_emoji_matches(&eq, 7)
+                                    .into_iter()
+                                    .map(|(emoji, tags)| InlineCandidate::Emoji { emoji, tags })
+                                    .collect()
+                            }
+                        };
+                        if !cands.is_empty() {
+                            let trig_key = match &trig {
+                                InlineTrigger::Mention { start_byte, query, .. } => {
+                                    (1u8, *start_byte, query.clone())
+                                }
+                                InlineTrigger::QuickMsg { start_byte, query, .. } => {
+                                    (2u8, *start_byte, query.clone())
+                                }
+                                InlineTrigger::Emoji { start_byte, query, .. } => {
+                                    (3u8, *start_byte, query.clone())
+                                }
+                            };
+                            if self.last_inline_trigger_key.as_ref() != Some(&trig_key) {
+                                self.popup_nav_idx = 0;
+                                self.inline_navigated = false;
+                                self.last_inline_trigger_key = Some(trig_key);
+                            }
+                            active_inline_trigger = Some(trig);
+                            inline_candidates = cands;
+                        } else {
+                            self.last_inline_trigger_key = None;
+                            self.inline_navigated = false;
+                        }
+                    } else {
+                        self.last_inline_trigger_key = None;
+                        self.inline_navigated = false;
+                    }
+                }
+
+                let mut popup_consumed_enter = false;
+                if let Some(ref trig) = active_inline_trigger {
+                    if !inline_candidates.is_empty()
+                        && (composer_focused_pre || !ctx.wants_keyboard_input())
+                    {
+                        let len = inline_candidates.len();
+                        self.popup_nav_idx = self.popup_nav_idx.min(len - 1);
+                        // Allow ArrowUp/ArrowDown/Tab even while Vietnamese IME preedit is active
+                        // so `@tag` selection moves reliably without leaving composition stuck.
+                        let kb_act = ctx.input_mut(|i| {
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                self.popup_nav_idx = (self.popup_nav_idx + 1) % len;
+                                self.inline_navigated = true;
+                                1u8
+                            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                self.popup_nav_idx = (self.popup_nav_idx + len - 1) % len;
+                                self.inline_navigated = true;
+                                1u8
+                            } else if !esc_consumed
+                                && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            {
+                                2u8
+                            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                                || ((!ime_busy_flag || self.inline_navigated)
+                                    && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                            {
+                                3u8
+                            } else {
+                                0u8
+                            }
+                        });
+                        match kb_act {
+                            1 => {
+                                popup_consumed_enter = true;
+                            }
+                            2 => {
+                                self.inline_dismissed_start = Some(trig.start_byte());
+                                self.inline_navigated = false;
+                                active_inline_trigger = None;
+                                inline_candidates.clear();
+                                esc_consumed = true;
+                            }
+                            3 => {
+                                let picked = inline_candidates[self.popup_nav_idx].clone();
+                                pending_inline_pick = Some((trig.clone(), picked));
+                                popup_consumed_enter = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Esc priority inside composer: staging tray -> reply target (after search & popups).
                 if !esc_consumed
                     && !self.is_any_modal_open()
                     && !self.show_msg_search
                     && self.composer_popup.active == ComposerPopup::None
                     && ctx.input(|i| i.key_pressed(egui::Key::Escape))
                 {
-                    if self.pending_paste_image.is_some() {
-                        self.pending_paste_image = None;
+                    if !self.staged_attachments.is_empty() {
+                        self.staged_attachments.clear();
                         esc_consumed = true;
                     } else if self.reply_target.is_some() {
                         self.reply_target = None;
                         esc_consumed = true;
                     }
                 }
-                if let Some(ref pasted) = self.pending_paste_image {
-                    let mut cancel_paste = false;
-                    let size_kb = (pasted.bytes.len() + 1023) / 1024;
-                    let info_line = format!(
-                        "{} ({}x{}, {} KB) — Enter để gửi hoặc nhập chú thích",
-                        pasted.file_name, pasted.width, pasted.height, size_kb
-                    );
-                    egui::Frame::NONE
-                        .fill(p.primary_soft)
-                        .stroke(egui::Stroke::new(1.0_f32, p.self_border))
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if let Some(ref tex) = pasted.texture {
-                                    let max_h = 46.0_f32;
-                                    let aspect = if pasted.height > 0 {
-                                        pasted.width as f32 / pasted.height as f32
-                                    } else {
-                                        1.0
-                                    };
-                                    let disp_w = (max_h * aspect).clamp(24.0, 96.0);
-                                    ui.add(
-                                        egui::Image::new(tex)
-                                            .fit_to_exact_size(egui::vec2(disp_w, max_h))
-                                            .corner_radius(6.0),
-                                    );
-                                }
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Ảnh dán từ Clipboard (Ctrl+V)")
-                                            .size(12.0)
-                                            .strong()
-                                            .color(p.primary),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(info_line)
-                                            .size(11.5)
-                                            .color(p.subtext),
-                                    );
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if icons::icon_button(
-                                            ui,
-                                            &p,
-                                            Icon::Close,
-                                            13.0,
-                                            egui::vec2(26.0, 26.0),
-                                            p.subtext,
-                                            false,
-                                            "Hủy ảnh dán",
-                                        )
-                                        .clicked()
-                                        {
-                                            cancel_paste = true;
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(6.0);
-                    if cancel_paste {
-                        self.pending_paste_image = None;
+
+                // Multi-attachment staging tray (images & files before sending)
+                if !self.staged_attachments.is_empty() {
+                    let (remove_id, clear_all) =
+                        composer_popups::render_staging_tray(ui, &p, &self.staged_attachments);
+                    if clear_all {
+                        self.staged_attachments.clear();
+                    } else if let Some(rid) = remove_id {
+                        self.staged_attachments.retain(|item| item.id() != rid);
                     }
+                    ui.add_space(6.0);
                 }
 
                 // Reply banner with crisp Zalo Blue left bar
@@ -5119,147 +5593,21 @@ impl ZaloLiteApp {
                     ui.add_space(6.0);
                 }
 
-                let composer_id = egui::Id::new("chat_composer");
-                let ime_busy_flag = sw_host::is_ime_busy(ctx);
-                let composer_focused_pre = ctx.memory(|m| m.has_focus(composer_id));
-                let allow_popup_kb = composer_focused_pre
-                    && !ime_busy_flag
+                // Quick Reply shortcut: ArrowUp on empty composer or Ctrl+R replies to latest message.
+                if active_inline_trigger.is_none()
                     && !self.is_any_modal_open()
                     && !self.show_msg_search
-                    && self.composer_popup.active == ComposerPopup::None;
-                let mut popup_consumed_enter = false;
-
-                // Group @mention suggestions (supports ↑/↓/Tab/Enter keyboard navigation)
-                if active_tt == 1 {
-                    if let Some((at_byte, query)) = detect_mention_query(&self.composer_text) {
-                        let own_id = self
-                            .state
-                            .account
-                            .as_ref()
-                            .map(|a| a.user_id.as_str())
-                            .unwrap_or("");
-                        let mut candidates: Vec<(String, String)> =
-                            vec![("-1".into(), "All".into())];
-                        if let Some(members) = self.group_members.get(&active_tid) {
-                            for m in members {
-                                if m.user_id != own_id {
-                                    candidates.push((m.user_id.clone(), m.display_name.clone()));
-                                }
-                            }
-                        }
-                        let q_folded = theme::fold_vietnamese_ascii(query);
-                        let filtered: Vec<(String, String)> = candidates
-                            .into_iter()
-                            .filter(|(_, n)| {
-                                q_folded.is_empty()
-                                    || theme::fold_vietnamese_ascii(n).contains(&q_folded)
-                            })
-                            .take(6)
-                            .collect();
-
-                        if !filtered.is_empty() {
-                            let mut picked: Option<(String, String)> = None;
-                            if allow_popup_kb {
-                                if let Some(idx) = step_popup_selection(
-                                    ctx,
-                                    filtered.len(),
-                                    &mut self.popup_nav_idx,
-                                ) {
-                                    picked = Some(filtered[idx].clone());
-                                    popup_consumed_enter = true;
-                                }
-                            }
-                            let sel_idx = self.popup_nav_idx.min(filtered.len() - 1);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(p.subtext, egui::RichText::new("Nhắc:").small());
-                                for (idx, (uid, name)) in filtered.iter().enumerate() {
-                                    let label = if uid == "-1" {
-                                        "@All".to_string()
-                                    } else {
-                                        format!("@{name}")
-                                    };
-                                    if theme::pill_tab(ui, &p, idx == sel_idx, &label).clicked() {
-                                        picked = Some((uid.clone(), name.clone()));
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            if let Some((uid, name)) = picked {
-                                let label = format!("@{name}");
-                                // Replace only `@<query>` up to next whitespace/newline instead of truncating trailing text.
-                                let token_end = self.composer_text[at_byte..]
-                                    .find(char::is_whitespace)
-                                    .map(|rel| at_byte + rel)
-                                    .unwrap_or(self.composer_text.len());
-                                let replacement = format!("{label} ");
-                                self.composer_text.replace_range(at_byte..token_end, &replacement);
-                                self.pending_mentions.push((uid, label));
-                                self.popup_nav_idx = 0;
-                                self.focus_composer_next_frame = true;
-                            }
-                        }
-                    }
-                }
-
-                // `/` Quick Message autocomplete strip (supports ↑/↓/Tab/Enter keyboard navigation)
-                if let Some(slash_q) = self.composer_text.strip_prefix('/') {
-                    let sq = theme::fold_vietnamese_ascii(slash_q.trim());
-                    let matches: Vec<QuickMessageItem> = self
-                        .quick_messages
-                        .iter()
-                        .filter(|q| {
-                            sq.is_empty()
-                                || theme::fold_vietnamese_ascii(&q.keyword).contains(&sq)
-                                || theme::fold_vietnamese_ascii(&q.title).contains(&sq)
-                        })
-                        .take(6)
-                        .cloned()
-                        .collect();
-                    if !matches.is_empty() {
-                        let mut chosen: Option<String> = None;
-                        if allow_popup_kb && !popup_consumed_enter {
-                            if let Some(idx) =
-                                step_popup_selection(ctx, matches.len(), &mut self.popup_nav_idx)
-                            {
-                                chosen = Some(matches[idx].title.clone());
-                                popup_consumed_enter = true;
-                            }
-                        }
-                        let sel_idx = self.popup_nav_idx.min(matches.len() - 1);
-                        egui::Frame::NONE
-                            .fill(p.primary_soft)
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.colored_label(
-                                        p.primary,
-                                        egui::RichText::new("Tin nhắn nhanh:").small().strong(),
-                                    );
-                                    for (idx, item) in matches.iter().enumerate() {
-                                        if theme::pill_tab(
-                                            ui,
-                                            &p,
-                                            idx == sel_idx,
-                                            &format!(
-                                                "/{} — {}",
-                                                item.keyword,
-                                                truncate_chars(&item.title, 26)
-                                            ),
-                                        )
-                                        .clicked()
-                                        {
-                                            chosen = Some(item.title.clone());
-                                        }
-                                    }
-                                });
-                            });
-                        ui.add_space(4.0);
-                        if let Some(full) = chosen {
-                            self.composer_text = full;
-                            self.popup_nav_idx = 0;
-                            self.focus_composer_next_frame = true;
-                        }
+                    && self.composer_popup.active == ComposerPopup::None
+                    && !ime_busy_flag
+                {
+                    let want_quick_reply = ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::CTRL, egui::Key::R)
+                            || (self.composer_text.is_empty()
+                                && composer_focused_pre
+                                && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                    });
+                    if want_quick_reply {
+                        self.trigger_quick_reply_latest(ctx);
                     }
                 }
 
@@ -5278,7 +5626,7 @@ impl ZaloLiteApp {
                             egui::vec2(30.0, 28.0),
                             p.subtext,
                             self.composer_popup.active == ComposerPopup::Emoji,
-                            "Chèn biểu cảm nhanh",
+                            "Chèn biểu cảm nhanh (hoặc gõ :từ_khóa)",
                         )
                         .clicked()
                         {
@@ -5295,7 +5643,7 @@ impl ZaloLiteApp {
                             egui::vec2(30.0, 28.0),
                             p.subtext,
                             false,
-                            "Gửi Ảnh, Video hoặc Tệp (tối đa 5 tệp, ≤25MB)",
+                            "Đính kèm Ảnh, Video hoặc Tệp (tối đa 5 mục, ≤25MB)",
                         )
                         .clicked()
                             && !self.file_picker_open
@@ -5444,7 +5792,7 @@ impl ZaloLiteApp {
                         });
                         (enter, ime)
                     });
-                    // Detect Ctrl+V (including egui-winit ActionRequested::Paste on image-only clipboards)
+                    // Detect Ctrl+V (including egui-winit ActionRequested::Paste on image/file clipboards)
                     // only when no modal/search is active and read clipboard off the UI thread.
                     let paste_signal = sw_host::take_platform_paste_signal(ctx);
                     let any_modal = self.is_any_modal_open();
@@ -5465,42 +5813,33 @@ impl ZaloLiteApp {
                         let tx = self.tx.clone();
                         let ctx_bg = ctx.clone();
                         thread::spawn(move || {
-                            match win_clip::read_clipboard_image() {
-                                Ok(Some(img)) => {
-                                    let _ = tx.send(UiEvent::ClipboardImageReady {
+                            match win_clip::read_clipboard_items() {
+                                Ok(batch) => {
+                                    let images = batch
+                                        .images
+                                        .into_iter()
+                                        .map(|img| ClipboardImagePayload {
+                                            file_name: img.file_name,
+                                            width: img.width,
+                                            height: img.height,
+                                            bytes: img.bytes,
+                                        })
+                                        .collect();
+                                    let _ = tx.send(UiEvent::ClipboardBatchReady {
                                         gen,
                                         thread_type: active_tt,
                                         thread_id: tid,
-                                        file_name: img.file_name,
-                                        mime: img.mime,
-                                        width: img.width,
-                                        height: img.height,
-                                        bytes: img.bytes,
-                                    });
-                                }
-                                Ok(None) => {
-                                    // Reset clipboard_reading cleanly when clipboard holds plain text.
-                                    let _ = tx.send(UiEvent::ClipboardImageReady {
-                                        gen,
-                                        thread_type: active_tt,
-                                        thread_id: tid,
-                                        file_name: String::new(),
-                                        mime: String::new(),
-                                        width: 0,
-                                        height: 0,
-                                        bytes: Vec::new(),
+                                        images,
+                                        files: batch.files,
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(UiEvent::ClipboardImageReady {
+                                    let _ = tx.send(UiEvent::ClipboardBatchReady {
                                         gen,
                                         thread_type: active_tt,
                                         thread_id: tid,
-                                        file_name: String::new(),
-                                        mime: String::new(),
-                                        width: 0,
-                                        height: 0,
-                                        bytes: Vec::new(),
+                                        images: Vec::new(),
+                                        files: Vec::new(),
                                     });
                                     let _ = tx.send(UiEvent::Toast(e));
                                 }
@@ -5515,12 +5854,12 @@ impl ZaloLiteApp {
                         .inner_margin(egui::Margin::symmetric(2, 2))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let hint = if self.pending_paste_image.is_some() {
-                                    "Chú thích ảnh (tùy chọn), Enter gửi, Esc hủy...".to_string()
+                                let hint = if !self.staged_attachments.is_empty() {
+                                    "Chú thích đính kèm (tùy chọn), Enter gửi, Esc hủy...".to_string()
                                 } else {
                                     format!(
-                                        "Nhập @, tin nhắn tới {}",
-                                        truncate_chars(&active_name, 28)
+                                        "Nhập @, :emoji, / hoặc tin nhắn tới {}",
+                                        truncate_chars(&active_name, 26)
                                     )
                                 };
                                 let te_width = (ui.available_width() - 52.0).max(160.0);
@@ -5547,6 +5886,7 @@ impl ZaloLiteApp {
                                     self.focus_composer_next_frame = false;
                                 }
                                 if te.changed() {
+                                    self.inline_dismissed_start = None;
                                     self.pending_mentions
                                         .retain(|(_, lbl)| self.composer_text.contains(lbl.as_str()));
                                     if !self.composer_text.trim().is_empty() {
@@ -5563,12 +5903,12 @@ impl ZaloLiteApp {
                                         }
                                     }
                                 }
-                                let paste_enter_allowed = self.pending_paste_image.is_some()
+                                let staged_enter_allowed = !self.staged_attachments.is_empty()
                                     && !any_modal
                                     && !self.show_msg_search
                                     && (te.has_focus() || !ctx.wants_keyboard_input());
                                 if !popup_consumed_enter
-                                    && (te.has_focus() || paste_enter_allowed)
+                                    && (te.has_focus() || staged_enter_allowed)
                                     && plain_enter
                                     && !ime_commit
                                 {
@@ -5578,7 +5918,7 @@ impl ZaloLiteApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let has_content = !self.composer_text.trim().is_empty()
-                                            || self.pending_paste_image.is_some();
+                                            || !self.staged_attachments.is_empty();
                                         let (send_rect, send_resp) = ui.allocate_exact_size(
                                             egui::vec2(34.0, 30.0),
                                             egui::Sense::click(),
@@ -5628,21 +5968,15 @@ impl ZaloLiteApp {
                         });
                 });
 
-                // Drag-and-drop files onto the chat window (full-canvas overlay rendered below)
+                // Drag-and-drop files onto the chat window -> stage in tray for preview/caption
                 let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
                     i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
                 });
                 if !dropped.is_empty() {
                     if !can_send {
-                        self.toast("Không thể gửi tệp khi đang mất kết nối Zalo.");
+                        self.toast("Không thể đính kèm tệp khi đang mất kết nối Zalo.");
                     } else {
-                        let total = dropped.len();
-                        if total > 5 {
-                            self.toast("Chỉ gửi tối đa 5 tệp mỗi lần (đã chọn 5 tệp đầu).");
-                        }
-                        for path in dropped.into_iter().take(5) {
-                            self.send_optimistic_file(ctx, active_tt, active_tid.clone(), path);
-                        }
+                        self.stage_disk_files(ctx, dropped);
                     }
                 }
 
@@ -5654,18 +5988,30 @@ impl ZaloLiteApp {
                 } else if send_now && can_send {
                     self.composer_popup.close();
                     self.focus_composer_next_frame = true;
-                    if let Some(pasted) = self.pending_paste_image.take() {
-                        let tid = active_tid.clone();
-                        let caption = self.composer_text.trim().to_string();
-                        self.composer_text.clear();
-                        self.composer_drafts.remove(&(active_tt, tid.clone()));
-                        self.pending_mentions.clear();
-                        self.send_optimistic_pasted_image(ctx, active_tt, tid, pasted, caption);
-                    } else {
-                        self.send_current_text(ctx);
-                    }
+                    self.send_composer_and_staged(ctx, active_tt, active_tid.clone());
                 }
             });
+
+        // Floating vertical inline autocomplete popup (@mention, /quick_msg, :emoji:)
+        if let Some(trig) = active_inline_trigger {
+            if !inline_candidates.is_empty() && pending_inline_pick.is_none() {
+                if let Some(clicked_idx) = composer_popups::render_inline_autocomplete_popup(
+                    ctx,
+                    &p,
+                    &trig,
+                    &inline_candidates,
+                    self.popup_nav_idx,
+                    comp_top_y,
+                    toolbar_rect.left().max(380.0),
+                    &self.avatar_cache,
+                ) {
+                    pending_inline_pick = Some((trig, inline_candidates[clicked_idx].clone()));
+                }
+            }
+        }
+        if let Some((trig, cand)) = pending_inline_pick {
+            self.apply_inline_candidate(ctx, composer_id, &trig, &cand);
+        }
 
         // Composer-anchored Emoji / Sticker popover + full-canvas file drag-and-drop overlay
         let mut popup_actions = Vec::new();
@@ -5735,6 +6081,16 @@ impl ZaloLiteApp {
                         .find(|c| c.thread_type == active_tt && c.thread_id == active_tid)
                         .map(|c| c.avatar_url.as_str())
                         .unwrap_or("");
+                    let search_folded = if self.show_msg_search {
+                        let folded = theme::fold_vietnamese_ascii(self.msg_search_query.trim());
+                        if folded.is_empty() {
+                            None
+                        } else {
+                            Some(folded)
+                        }
+                    } else {
+                        None
+                    };
                     let feed = ChatFeedContext {
                         thread_type: active_tt,
                         thread_id: &active_tid,
@@ -5758,11 +6114,13 @@ impl ZaloLiteApp {
                         highlight_until: self.highlight_until,
                         scroll_to_msg_id: self.scroll_to_msg_id.as_deref(),
                         scroll_to_bottom: self.scroll_to_bottom,
+                        search_highlight: search_folded.as_deref(),
+                        multi_select_mode: self.multi_select_mode,
+                        selected_msg_ids: &self.selected_msg_ids,
                     };
                     let mut ui_state = ChatFeedUiState {
                         active_msg_menu: &mut self.active_msg_menu,
                         msg_menu_anchor: &mut self.msg_menu_anchor,
-                        active_reaction_picker: &mut self.active_reaction_picker,
                         scroll_state: &mut self.chat_scroll,
                         visible_image_urls: &mut self.visible_image_urls,
                         consumed_scroll_to_msg: &mut consumed_scroll_msg,
@@ -6027,17 +6385,29 @@ impl ZaloLiteApp {
                                 body: "Tin nhắn này sẽ bị xóa khỏi thiết bị của bạn (người khác vẫn thấy).".to_string(),
                                 confirm_label: "Xóa ở phía tôi".to_string(),
                                 is_danger: true,
-                                action: PendingConfirmAction::DeleteMessage(mid),
+                                action: PendingConfirmAction::DeleteMessages(vec![mid]),
                             });
                         }
                         ChatFeedAction::Forward(mid) => {
-                            self.forward_msg_id = Some(mid);
+                            self.forward_msg_ids = vec![mid];
                             self.forward_search.clear();
                             self.forward_selected.clear();
                         }
                         ChatFeedAction::CopyText(txt) => {
                             ctx.copy_text(txt);
                             self.toast("Đã sao chép nội dung.");
+                        }
+                        ChatFeedAction::ToggleSelect(mid) => {
+                            if !self.selected_msg_ids.remove(&mid) {
+                                self.selected_msg_ids.insert(mid);
+                            }
+                        }
+                        ChatFeedAction::EnterMultiSelect(mid) => {
+                            self.multi_select_mode = true;
+                            self.selected_msg_ids.clear();
+                            if !mid.is_empty() {
+                                self.selected_msg_ids.insert(mid);
+                            }
                         }
                     }
                 }
@@ -6159,11 +6529,17 @@ impl ZaloLiteApp {
             }
         }
 
-        // 2. Forward modal (up to 5 chats)
-        if let Some(src_mid) = self.forward_msg_id.clone() {
+        // 2. Forward modal (up to 5 chats, 1 or multiple messages)
+        if !self.forward_msg_ids.is_empty() {
+            let src_mids = self.forward_msg_ids.clone();
             let mut open = true;
             let mut do_forward = false;
-            egui::Window::new("Chuyển tiếp tin nhắn (tối đa 5)")
+            let fwd_title = if src_mids.len() > 1 {
+                format!("Chuyển tiếp {} tin nhắn (tối đa 5 hội thoại)", src_mids.len())
+            } else {
+                "Chuyển tiếp tin nhắn (tối đa 5)".to_string()
+            };
+            egui::Window::new(fwd_title)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -6242,25 +6618,39 @@ impl ZaloLiteApp {
                     for (dt, did) in self.forward_selected.values() {
                         by_type.entry(*dt).or_default().push(did.clone());
                     }
+                    let msg_count = src_mids.len();
                     self.spawn_task(ctx, move |api, tx| {
-                        let mut total = 0;
-                        for (dt, ids) in by_type {
-                            match api.forward_message(src_tt, &src_tid, &src_mid, dt, &ids) {
-                                Ok(n) => total += n,
-                                Err(e) => {
-                                    let _ = tx.send(UiEvent::Toast(format!("Chuyển tiếp lỗi: {e}")));
-                                    return;
+                        let mut total_chats = 0_i64;
+                        for (idx, src_mid) in src_mids.iter().enumerate() {
+                            if idx > 0 {
+                                std::thread::sleep(Duration::from_millis(80));
+                            }
+                            for (dt, ids) in &by_type {
+                                match api.forward_message(src_tt, &src_tid, src_mid, *dt, ids) {
+                                    Ok(n) => {
+                                        if idx == 0 {
+                                            total_chats += n;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(UiEvent::Toast(format!(
+                                            "Chuyển tiếp lỗi: {e}"
+                                        )));
+                                        return;
+                                    }
                                 }
                             }
                         }
                         let _ = tx.send(UiEvent::Toast(format!(
-                            "Đã chuyển tiếp tới {total} hội thoại."
+                            "Đã chuyển tiếp {msg_count} tin nhắn tới {total_chats} hội thoại."
                         )));
                     });
                 }
-                self.forward_msg_id = None;
+                self.forward_msg_ids.clear();
+                self.multi_select_mode = false;
+                self.selected_msg_ids.clear();
             } else if !open {
-                self.forward_msg_id = None;
+                self.forward_msg_ids.clear();
             }
         }
 
@@ -7535,17 +7925,30 @@ impl ZaloLiteApp {
                 self.settings_modal.open = false;
                 self.exit_app_cleanly(ctx);
             }
-            PendingConfirmAction::DeleteMessage(mid) => {
+            PendingConfirmAction::DeleteMessages(mids) => {
                 if let Some((active_tt, active_tid, _)) = self.active_thread.clone() {
+                    self.multi_select_mode = false;
+                    self.selected_msg_ids.clear();
                     self.spawn_task(ctx, move |api, tx| {
-                        match api.delete_message(active_tt, &active_tid, &mid) {
-                            Ok(()) => {
-                                let _ = tx.send(UiEvent::DeletedLocal { msg_id: mid });
-                                let _ = tx.send(UiEvent::Toast("Đã xóa tin nhắn ở phía bạn.".into()));
+                        let mut deleted = 0usize;
+                        for mid in mids {
+                            match api.delete_message(active_tt, &active_tid, &mid) {
+                                Ok(()) => {
+                                    deleted += 1;
+                                    let _ = tx.send(UiEvent::DeletedLocal { msg_id: mid });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(UiEvent::Toast(format!("Xóa lỗi: {e}")));
+                                    return;
+                                }
                             }
-                            Err(e) => {
-                                let _ = tx.send(UiEvent::Toast(format!("Xóa lỗi: {e}")));
-                            }
+                        }
+                        if deleted > 0 {
+                            let _ = tx.send(UiEvent::Toast(if deleted == 1 {
+                                "Đã xóa tin nhắn ở phía bạn.".to_string()
+                            } else {
+                                format!("Đã xóa {deleted} tin nhắn ở phía bạn.")
+                            }));
                         }
                     });
                 }
@@ -7702,7 +8105,6 @@ impl SwApp for ZaloLiteApp {
         self.composer_popup.stickers.shrink_to_fit();
         self.active_msg_menu = None;
         self.msg_menu_anchor = None;
-        self.active_reaction_picker = None;
         self.messages.clear();
         self.messages.shrink_to_fit();
         self.group_members.clear();
@@ -8028,49 +8430,6 @@ fn char_index_to_byte(text: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(b, _)| b)
         .unwrap_or(text.len())
-}
-
-/// Consumes `ArrowDown` / `ArrowUp` / `Tab` / `Enter` before `TextEdit::multiline` runs so
-/// keyboard navigation works inside `@mention` and `/` popups without losing input focus.
-fn step_popup_selection(
-    ctx: &egui::Context,
-    len: usize,
-    selected_idx: &mut usize,
-) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    *selected_idx = (*selected_idx).min(len - 1);
-    ctx.input_mut(|i| {
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-            *selected_idx = (*selected_idx + 1) % len;
-            None
-        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-            *selected_idx = (*selected_idx + len - 1) % len;
-            None
-        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-            || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-        {
-            Some(*selected_idx)
-        } else {
-            None
-        }
-    })
-}
-
-fn detect_mention_query(text: &str) -> Option<(usize, &str)> {
-    let at_idx = text.rfind('@')?;
-    if at_idx > 0 {
-        let prev = text[..at_idx].chars().next_back()?;
-        if !prev.is_whitespace() {
-            return None;
-        }
-    }
-    let query = &text[at_idx + 1..];
-    if query.contains('\n') || query.chars().count() > 24 {
-        return None;
-    }
-    Some((at_idx, query))
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -8832,6 +9191,30 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
         let file_ssrf_ok =
             zalo::api::fetch_zalo_cdn_file(&ureq::Agent::new(), None, "http://127.0.0.1/secret.pdf")
                 .is_err();
+        let picked_mentions = vec![("u1".to_string(), "@Nguyễn Văn A".to_string())];
+        let inline_trigger_ok = matches!(
+            composer_popups::detect_inline_trigger("Chào @nguy gửi sau", "Chào @nguy".len(), true, &[], None),
+            Some(InlineTrigger::Mention { start_byte, end_byte, query })
+                if start_byte == "Chào ".len() && end_byte == "Chào @nguy".len() && query == "nguy"
+        ) && composer_popups::detect_inline_trigger(
+            "@Nguyễn Văn A đi ăn",
+            "@Nguyễn Văn A đi".len(),
+            true,
+            &picked_mentions,
+            None,
+        )
+        .is_none()
+            && composer_popups::detect_inline_trigger("mail@gmail.com", "mail@gmail".len(), true, &[], None).is_none()
+            && composer_popups::detect_inline_trigger("10:30", "10:30".len(), false, &[], None).is_none()
+            && matches!(
+                composer_popups::detect_inline_trigger("ok :tim", "ok :tim".len(), false, &[], None),
+                Some(InlineTrigger::Emoji { query, .. }) if query == "tim"
+            )
+            && composer_popups::detect_inline_trigger("ok :tim", "ok :tim".len(), false, &[], Some(3)).is_none();
+        let hl_sample = "Xin chào Nguyễn Văn A";
+        let hl_ranges = chat_feed::find_folded_match_ranges(hl_sample, "nguyen");
+        let highlight_match_ok = hl_ranges.len() == 1
+            && &hl_sample[hl_ranges[0].0..hl_ranges[0].1] == "Nguyễn";
         if grouping_ok
             && rounding_ok
             && day_today
@@ -8844,11 +9227,13 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
             && cursor_ok
             && grid_ok
             && file_ssrf_ok
+            && inline_trigger_ok
+            && highlight_match_ok
         {
             "OK".to_string()
         } else {
             format!(
-                "FAIL(grp={grouping_ok},rnd={rounding_ok},today={day_today},yday={day_yesterday},sy={side_yesterday},prefs={prefs_ok},clip={clip_reject_zero},dib={clip_dib_rt},vi={vi_fold_ok},cur={cursor_ok},grid={grid_ok},ssrf={file_ssrf_ok})"
+                "FAIL(grp={grouping_ok},rnd={rounding_ok},today={day_today},yday={day_yesterday},sy={side_yesterday},prefs={prefs_ok},clip={clip_reject_zero},dib={clip_dib_rt},vi={vi_fold_ok},cur={cursor_ok},grid={grid_ok},ssrf={file_ssrf_ok},trig={inline_trigger_ok},hl={highlight_match_ok})"
             )
         }
     };

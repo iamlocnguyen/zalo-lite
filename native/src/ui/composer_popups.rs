@@ -2,6 +2,7 @@
 //! Uses a single mutually exclusive [`ComposerPopup`] enum so Emoji and Sticker panels
 //! never overlap, and closes cleanly on Escape, outside click, or conversation switch.
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use egui;
@@ -9,6 +10,105 @@ use egui;
 use crate::models::StickerItem;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
+
+/// Staged attachment queued in the composer tray before sending.
+#[derive(Clone)]
+pub enum StagedAttachment {
+    Image {
+        id: u64,
+        file_name: String,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        texture: Option<egui::TextureHandle>,
+    },
+    File {
+        id: u64,
+        file_name: String,
+        size_bytes: u64,
+        path: PathBuf,
+        texture: Option<egui::TextureHandle>,
+    },
+}
+
+impl StagedAttachment {
+    /// Returns the stable local ID for removal keys.
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Image { id, .. } | Self::File { id, .. } => *id,
+        }
+    }
+}
+
+/// Active inline autocomplete trigger detected right before the composer text cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineTrigger {
+    Mention {
+        start_byte: usize,
+        end_byte: usize,
+        query: String,
+    },
+    QuickMsg {
+        start_byte: usize,
+        end_byte: usize,
+        query: String,
+    },
+    Emoji {
+        start_byte: usize,
+        end_byte: usize,
+        query: String,
+    },
+}
+
+impl InlineTrigger {
+    /// Byte offset where the trigger symbol (`@`, `/`, or `:`) begins.
+    pub fn start_byte(&self) -> usize {
+        match self {
+            Self::Mention { start_byte, .. }
+            | Self::QuickMsg { start_byte, .. }
+            | Self::Emoji { start_byte, .. } => *start_byte,
+        }
+    }
+
+    /// Byte range inside `composer_text` to replace when a candidate is chosen.
+    pub fn replace_range(&self) -> (usize, usize) {
+        match self {
+            Self::Mention {
+                start_byte,
+                end_byte,
+                ..
+            }
+            | Self::QuickMsg {
+                start_byte,
+                end_byte,
+                ..
+            }
+            | Self::Emoji {
+                start_byte,
+                end_byte,
+                ..
+            } => (*start_byte, *end_byte),
+        }
+    }
+}
+
+/// Single candidate row rendered inside the floating vertical autocomplete dropdown.
+#[derive(Debug, Clone)]
+pub enum InlineCandidate {
+    Mention {
+        user_id: String,
+        name: String,
+        avatar_url: String,
+    },
+    QuickMsg {
+        keyword: String,
+        title: String,
+    },
+    Emoji {
+        emoji: &'static str,
+        tags: &'static str,
+    },
+}
 
 /// Mutually exclusive composer popup mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -547,7 +647,7 @@ pub fn render_drag_drop_overlay(ctx: &egui::Context, p: &ThemePalette, can_send:
             };
             let stroke_col = if can_send { p.primary } else { p.danger };
             let msg = if can_send {
-                "Thả ảnh hoặc tệp vào đây để gửi (tối đa 5 tệp, ≤ 25 MB)"
+                "Thả ảnh hoặc tệp vào đây để đính kèm (tối đa 5 mục, ≤ 25 MB)"
             } else {
                 "Không thể gửi tệp khi đang mất kết nối Zalo"
             };
@@ -579,4 +679,454 @@ fn emoji_cell_button(ui: &mut egui::Ui, em: &str) -> bool {
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
     .clicked()
+}
+
+/// Searches `EMOJI_CATEGORIES` by folded ASCII keyword or glyph, returning up to `limit` matches.
+pub fn search_emoji_matches(query_folded: &str, limit: usize) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    for (_, items) in EMOJI_CATEGORIES {
+        for &(em, tags) in *items {
+            if query_folded.is_empty() || tags.contains(query_folded) || em.contains(query_folded) {
+                out.push((em, tags));
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Detects `@mention`, `/quick_msg`, or `:emoji:` right before `cursor_byte` (UTF-8 safe).
+/// Prevents reopening already-completed `@mentions` (including multi-word Vietnamese names)
+/// and ignores time/URL colons such as `10:30` or `https://`.
+pub fn detect_inline_trigger(
+    text: &str,
+    cursor_byte: usize,
+    is_group: bool,
+    pending_mentions: &[(String, String)],
+    dismissed_start: Option<usize>,
+) -> Option<InlineTrigger> {
+    let mut cbyte = cursor_byte.min(text.len());
+    while cbyte > 0 && !text.is_char_boundary(cbyte) {
+        cbyte -= 1;
+    }
+    let before = &text[..cbyte];
+
+    // 1. `/` Quick message at the start of the composer (first line only).
+    if before.starts_with('/') && !before[1..].contains('\n') {
+        let end_byte = text.find('\n').unwrap_or(text.len());
+        if dismissed_start != Some(0) {
+            return Some(InlineTrigger::QuickMsg {
+                start_byte: 0,
+                end_byte,
+                query: before[1..].to_string(),
+            });
+        }
+    }
+
+    // 2. `@mention` in group chats right before the cursor.
+    if is_group {
+        if let Some(at_idx) = before.rfind('@') {
+            let valid_prefix = at_idx == 0
+                || before[..at_idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            let q = &before[at_idx + 1..];
+            let already_picked = pending_mentions.iter().any(|(_, lbl)| {
+                text[at_idx..].starts_with(lbl.as_str())
+                    && cbyte > at_idx + lbl.len()
+                    && text[at_idx + lbl.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_whitespace)
+            });
+            if valid_prefix
+                && !already_picked
+                && !q.contains('\n')
+                && q.chars().count() <= 24
+                && dismissed_start != Some(at_idx)
+            {
+                let end_byte = text[cbyte..]
+                    .find(char::is_whitespace)
+                    .map(|rel| cbyte + rel)
+                    .unwrap_or(cbyte);
+                return Some(InlineTrigger::Mention {
+                    start_byte: at_idx,
+                    end_byte,
+                    query: q.to_string(),
+                });
+            }
+        }
+    }
+
+    // 3. `:emoji:` shortcut (requires >= 2 ASCII/alnum chars after ':' preceded by start/whitespace).
+    if let Some(colon_idx) = before.rfind(':') {
+        let valid_prefix = colon_idx == 0
+            || before[..colon_idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        let q = &before[colon_idx + 1..];
+        let valid_query = q.chars().count() >= 2
+            && q.chars().count() <= 16
+            && q.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if valid_prefix && valid_query && dismissed_start != Some(colon_idx) {
+            let end_byte = text[cbyte..]
+                .find(char::is_whitespace)
+                .map(|rel| cbyte + rel)
+                .unwrap_or(cbyte);
+            return Some(InlineTrigger::Emoji {
+                start_byte: colon_idx,
+                end_byte,
+                query: q.to_string(),
+            });
+        }
+    }
+
+    None
+}
+
+/// Renders the floating vertical autocomplete dropdown directly above `composer_top_y`.
+/// Returns `Some(picked_idx)` when the user clicks a candidate row.
+pub fn render_inline_autocomplete_popup(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    trigger: &InlineTrigger,
+    candidates: &[InlineCandidate],
+    selected_idx: usize,
+    composer_top_y: f32,
+    left_x: f32,
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let title = match trigger {
+        InlineTrigger::Mention { .. } => "Nhắc tên thành viên",
+        InlineTrigger::QuickMsg { .. } => "Tin nhắn nhanh (/)",
+        InlineTrigger::Emoji { .. } => "Biểu cảm nhanh (:)",
+    };
+    let screen = ctx.content_rect();
+    let pop_w = 340.0_f32.min((screen.width() - 32.0).max(220.0));
+    let row_h = 30.0_f32;
+    let est_h = (candidates.len() as f32 * row_h + 44.0).min(280.0);
+    let pos = egui::pos2(
+        left_x.clamp(8.0, (screen.right() - pop_w - 8.0).max(8.0)),
+        (composer_top_y - est_h - 6.0).max(52.0),
+    );
+    let active_idx = selected_idx.min(candidates.len() - 1);
+    let mut clicked_idx: Option<usize> = None;
+
+    egui::Area::new(egui::Id::new("composer_inline_autocomplete"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(10.0)
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 16,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(if p.is_dark { 110 } else { 34 }),
+                })
+                .inner_margin(egui::Margin::symmetric(8, 7))
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 16.0);
+                    ui.horizontal(|ui| {
+                        ui.colored_label(p.primary, egui::RichText::new(title).small().strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.colored_label(
+                                p.muted,
+                                egui::RichText::new("↑↓ chọn • Tab/Enter chèn").size(10.5),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let row_w = ui.available_width().max(180.0);
+                    for (idx, item) in candidates.iter().enumerate() {
+                        let is_sel = idx == active_idx;
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(row_w, row_h),
+                            egui::Sense::click(),
+                        );
+                        if is_sel {
+                            ui.painter().rect_filled(rect, 6.0, p.primary_soft);
+                            let bar = egui::Rect::from_min_size(
+                                egui::pos2(rect.left() + 2.0, rect.top() + 5.0),
+                                egui::vec2(3.0, (rect.height() - 10.0).max(8.0)),
+                            );
+                            ui.painter().rect_filled(bar, 1.5, p.primary);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 6.0, p.row_hover);
+                        }
+                        let inner = rect.shrink2(egui::vec2(8.0, 4.0));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                            ui.horizontal_centered(|ui| match item {
+                                InlineCandidate::Mention {
+                                    user_id,
+                                    name,
+                                    avatar_url,
+                                } => {
+                                    let tex = if avatar_url.starts_with("https://") {
+                                        avatar_cache.get(avatar_url)
+                                    } else {
+                                        None
+                                    };
+                                    theme::draw_avatar_ex(
+                                        ui,
+                                        p,
+                                        name,
+                                        20.0,
+                                        user_id == "-1",
+                                        false,
+                                        tex,
+                                        None,
+                                    );
+                                    let lbl = if user_id == "-1" {
+                                        "@All".to_string()
+                                    } else {
+                                        format!("@{name}")
+                                    };
+                                    let rt = egui::RichText::new(lbl).color(if is_sel {
+                                        p.primary
+                                    } else {
+                                        p.text
+                                    });
+                                    ui.add(
+                                        egui::Label::new(if is_sel { rt.strong() } else { rt })
+                                            .truncate(),
+                                    );
+                                    if user_id == "-1" {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.colored_label(
+                                                    p.muted,
+                                                    egui::RichText::new("Cả nhóm").small(),
+                                                );
+                                            },
+                                        );
+                                    }
+                                }
+                                InlineCandidate::QuickMsg { keyword, title } => {
+                                    ui.colored_label(
+                                        p.primary,
+                                        egui::RichText::new(format!("/{keyword}"))
+                                            .small()
+                                            .strong(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(title).small().color(p.subtext),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                                InlineCandidate::Emoji { emoji, tags } => {
+                                    ui.label(egui::RichText::new(*emoji).size(16.0));
+                                    let primary_tag =
+                                        tags.split_whitespace().next().unwrap_or(*tags);
+                                    ui.colored_label(
+                                        if is_sel { p.primary } else { p.text },
+                                        egui::RichText::new(format!(":{primary_tag}:")).small(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.colored_label(
+                                                p.muted,
+                                                egui::RichText::new(*tags).small(),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                        });
+                        if resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            clicked_idx = Some(idx);
+                        }
+                    }
+                });
+        });
+
+    clicked_idx
+}
+
+/// Renders the multi-attachment staging tray inside the composer (`<= 5` images/files).
+/// Returns `(remove_id, clear_all)` so the caller updates `staged_attachments` cleanly.
+pub fn render_staging_tray(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    items: &[StagedAttachment],
+) -> (Option<u64>, bool) {
+    if items.is_empty() {
+        return (None, false);
+    }
+    let mut remove_id: Option<u64> = None;
+    let mut clear_all = false;
+    egui::Frame::NONE
+        .fill(p.primary_soft)
+        .stroke(egui::Stroke::new(1.0_f32, p.self_border))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    p.primary,
+                    egui::RichText::new(format!(
+                        "Đính kèm ({}/5) — Nhập chú thích hoặc Enter để gửi",
+                        items.len()
+                    ))
+                    .size(11.8)
+                    .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::ghost_button(ui, p, "Xóa tất cả").clicked() {
+                        clear_all = true;
+                    }
+                });
+            });
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for item in items {
+                    match item {
+                        StagedAttachment::Image {
+                            id,
+                            file_name,
+                            width,
+                            height,
+                            bytes,
+                            texture,
+                        } => {
+                            let tip = format!(
+                                "{file_name} ({width}×{height}, {})",
+                                theme::format_file_size(bytes.len() as u64)
+                            );
+                            egui::Frame::NONE
+                                .fill(p.surface)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::same(3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if let Some(tex) = texture {
+                                            ui.add(
+                                                egui::Image::new(tex)
+                                                    .fit_to_exact_size(egui::vec2(44.0, 44.0))
+                                                    .corner_radius(4.0),
+                                            )
+                                            .on_hover_text(&tip);
+                                        } else {
+                                            ui.allocate_exact_size(
+                                                egui::vec2(44.0, 44.0),
+                                                egui::Sense::hover(),
+                                            )
+                                            .1
+                                            .on_hover_text(&tip);
+                                        }
+                                        if icons::icon_button(
+                                            ui,
+                                            p,
+                                            Icon::Close,
+                                            11.0,
+                                            egui::vec2(18.0, 18.0),
+                                            p.muted,
+                                            false,
+                                            "Bỏ ảnh này",
+                                        )
+                                        .clicked()
+                                        {
+                                            remove_id = Some(*id);
+                                        }
+                                    });
+                                });
+                        }
+                        StagedAttachment::File {
+                            id,
+                            file_name,
+                            size_bytes,
+                            texture,
+                            ..
+                        } => {
+                            let (ext_tag, ext_col) = theme::file_extension_badge(file_name, "file");
+                            egui::Frame::NONE
+                                .fill(p.surface)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(7, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if let Some(tex) = texture {
+                                            ui.add(
+                                                egui::Image::new(tex)
+                                                    .fit_to_exact_size(egui::vec2(38.0, 38.0))
+                                                    .corner_radius(4.0),
+                                            );
+                                        } else {
+                                            let (badge_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(30.0, 22.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(badge_rect, 4.0, ext_col);
+                                            ui.painter().text(
+                                                badge_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                ext_tag,
+                                                egui::FontId::proportional(9.0),
+                                                egui::Color32::WHITE,
+                                            );
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            ui.set_max_width(140.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(file_name)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(p.text),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.colored_label(
+                                                p.muted,
+                                                egui::RichText::new(theme::format_file_size(
+                                                    *size_bytes,
+                                                ))
+                                                .size(10.0),
+                                            );
+                                        });
+                                        if icons::icon_button(
+                                            ui,
+                                            p,
+                                            Icon::Close,
+                                            11.0,
+                                            egui::vec2(18.0, 18.0),
+                                            p.muted,
+                                            false,
+                                            "Bỏ tệp này",
+                                        )
+                                        .clicked()
+                                        {
+                                            remove_id = Some(*id);
+                                        }
+                                    });
+                                });
+                        }
+                    }
+                }
+            });
+        });
+    (remove_id, clear_all)
 }

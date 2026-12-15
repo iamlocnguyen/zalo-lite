@@ -24,6 +24,21 @@ pub struct ClipboardImage {
     pub height: u32,
 }
 
+/// Multi-item clipboard payload supporting both bitmap screenshots (`CF_DIB`) and
+/// Explorer multi-file copies (`CF_HDROP`, images and general files).
+#[derive(Default)]
+pub struct ClipboardPasteBatch {
+    pub images: Vec<ClipboardImage>,
+    pub files: Vec<PathBuf>,
+}
+
+impl ClipboardPasteBatch {
+    /// Returns `true` when the batch contains no images and no files.
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.files.is_empty()
+    }
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
@@ -60,17 +75,14 @@ pub fn clipboard_has_image_no_text() -> bool {
     }
 }
 
-/// Reads an image from the Windows clipboard (`CF_DIB` screenshot/bitmap or `CF_HDROP`
-/// image file copied in Explorer).
-///
-/// Returns `Ok(None)` when the clipboard holds plain text or non-image data so normal
-/// text paste (`Ctrl+V`) continues working untouched.
-pub fn read_clipboard_image() -> Result<Option<ClipboardImage>, String> {
+/// Reads images (`CF_DIB` bitmap) or multi-file selections (`CF_HDROP` from Explorer)
+/// from the Windows clipboard for the composer attachment staging tray.
+pub fn read_clipboard_items() -> Result<ClipboardPasteBatch, String> {
     unsafe {
         let has_dib = IsClipboardFormatAvailable(CF_DIB) != 0;
         let has_hdrop = IsClipboardFormatAvailable(CF_HDROP) != 0;
         if !has_dib && !has_hdrop {
-            return Ok(None);
+            return Ok(ClipboardPasteBatch::default());
         }
         let mut opened = false;
         for attempt in 0..3 {
@@ -83,26 +95,71 @@ pub fn read_clipboard_image() -> Result<Option<ClipboardImage>, String> {
             }
         }
         if !opened {
-            return Ok(None);
+            return Ok(ClipboardPasteBatch::default());
         }
 
         // Copy raw clipboard payloads before releasing the global clipboard lock.
         let raw_dib = if has_dib { copy_dib_bytes() } else { None };
-        let first_file = if raw_dib.is_none() && has_hdrop {
-            read_first_hdrop_path()
+        let hdrop_paths = if raw_dib.is_none() && has_hdrop {
+            read_hdrop_paths(10)
         } else {
-            None
+            Vec::new()
         };
         let _ = CloseClipboard();
 
+        let mut batch = ClipboardPasteBatch::default();
         if let Some(dib) = raw_dib {
-            return decode_dib_to_clipboard_image(&dib).map(Some);
+            batch.images.push(decode_dib_to_clipboard_image(&dib)?);
+            return Ok(batch);
         }
-        if let Some(path) = first_file {
-            return load_hdrop_image(&path);
+        let mut first_err: Option<String> = None;
+        for path in hdrop_paths {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            match load_hdrop_image(&path) {
+                Ok(Some(img)) => batch.images.push(img),
+                Ok(None) => {
+                    if meta.len() == 0 {
+                        if first_err.is_none() {
+                            first_err = Some("Tệp clipboard rỗng (0 byte).".to_string());
+                        }
+                    } else if meta.len() > MAX_FILE_BYTES {
+                        if first_err.is_none() {
+                            first_err = Some("Tệp clipboard vượt quá giới hạn 25 MB.".to_string());
+                        }
+                    } else {
+                        batch.files.push(path);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
         }
-        Ok(None)
+        if batch.is_empty() {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+        Ok(batch)
     }
+}
+
+/// Reads an image from the Windows clipboard (`CF_DIB` screenshot/bitmap or `CF_HDROP`
+/// image file copied in Explorer).
+///
+/// Returns `Ok(None)` when the clipboard holds plain text or non-image data so normal
+/// text paste (`Ctrl+V`) continues working untouched.
+#[allow(dead_code)]
+pub fn read_clipboard_image() -> Result<Option<ClipboardImage>, String> {
+    let batch = read_clipboard_items()?;
+    Ok(batch.images.into_iter().next())
 }
 
 /// Copies raw `CF_DIB` bytes while the clipboard is already open.
@@ -124,22 +181,27 @@ unsafe fn copy_dib_bytes() -> Option<Vec<u8>> {
     Some(dib)
 }
 
-/// Reads the first file path from a `CF_HDROP` clipboard handle while the clipboard is open.
-unsafe fn read_first_hdrop_path() -> Option<PathBuf> {
+/// Reads up to `max_files` file paths from a `CF_HDROP` clipboard handle while the clipboard is open.
+unsafe fn read_hdrop_paths(max_files: usize) -> Vec<PathBuf> {
     let hdrop = GetClipboardData(CF_HDROP);
     if hdrop.is_null() {
-        return None;
+        return Vec::new();
     }
-    let len = DragQueryFileW(hdrop, 0, std::ptr::null_mut(), 0);
-    if len == 0 || len > 32_768 {
-        return None;
+    let total = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0) as usize;
+    let take_count = total.min(max_files);
+    let mut out = Vec::with_capacity(take_count);
+    for idx in 0..take_count {
+        let len = DragQueryFileW(hdrop, idx as u32, std::ptr::null_mut(), 0);
+        if len == 0 || len > 32_768 {
+            continue;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = DragQueryFileW(hdrop, idx as u32, buf.as_mut_ptr(), len + 1);
+        if copied > 0 {
+            out.push(PathBuf::from(OsString::from_wide(&buf[..copied as usize])));
+        }
     }
-    let mut buf = vec![0u16; (len as usize) + 1];
-    let copied = DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), len + 1);
-    if copied == 0 {
-        return None;
-    }
-    Some(PathBuf::from(OsString::from_wide(&buf[..copied as usize])))
+    out
 }
 
 /// Loads an image file copied via Explorer (`CF_HDROP`) if its extension is a supported

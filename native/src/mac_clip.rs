@@ -4,6 +4,8 @@ use image::ImageEncoder;
 const MAX_DIM: u32 = 8192;
 const MAX_PIXELS: usize = 25_000_000;
 
+use std::path::PathBuf;
+
 /// Image captured from the macOS clipboard, ready for UI preview and upload.
 pub struct ClipboardImage {
     pub file_name: String,
@@ -11,6 +13,29 @@ pub struct ClipboardImage {
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
+}
+
+/// Multi-item clipboard payload matching Windows `ClipboardPasteBatch`.
+#[derive(Default)]
+pub struct ClipboardPasteBatch {
+    pub images: Vec<ClipboardImage>,
+    pub files: Vec<PathBuf>,
+}
+
+impl ClipboardPasteBatch {
+    /// Returns `true` when the batch contains no images and no files.
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.files.is_empty()
+    }
+}
+
+/// Reads clipboard images into a [`ClipboardPasteBatch`] for the composer staging tray.
+pub fn read_clipboard_items() -> Result<ClipboardPasteBatch, String> {
+    let mut batch = ClipboardPasteBatch::default();
+    if let Some(img) = read_clipboard_image()? {
+        batch.images.push(img);
+    }
+    Ok(batch)
 }
 
 /// Returns `true` when the macOS clipboard holds an image and no plain text.
