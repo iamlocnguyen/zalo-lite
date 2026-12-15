@@ -16,6 +16,7 @@ use crate::zalo::auth::{zalo_http_request, ZaloSession};
 use crate::zalo::crypto::{decode_api_aes, encode_api_aes};
 
 const MAX_MEDIA_DOWNLOAD_BYTES: usize = 5 * 1024 * 1024;
+const MAX_FILE_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MAX_CDN_REDIRECT_HOPS: usize = 5;
 const ALLOWED_CDN_DOMAINS: [&str; 4] = ["zdn.vn", "zadn.vn", "zaloapp.com", "zalo.me"];
 const ALLOWED_COOKIE_DOMAINS: [&str; 1] = ["zalo.me"];
@@ -76,8 +77,33 @@ pub fn fetch_zalo_cdn_image(
     session: Option<&ZaloSession>,
     remote_url: &str,
 ) -> Result<Vec<u8>, String> {
+    fetch_zalo_cdn_bytes(agent, session, remote_url, MAX_MEDIA_DOWNLOAD_BYTES, true)
+}
+
+/// Downloads a general attachment (PDF, DOCX, ZIP, video, etc.) from Zalo's CDN up to 25 MB
+/// using the same strict per-hop SSRF allowlist and host-scoped cookie rules.
+///
+/// # Errors
+/// Returns an error if any hop leaves the allowlist, loops, exceeds 5 redirects, fails HTTP,
+/// or exceeds 25 MB.
+pub fn fetch_zalo_cdn_file(
+    agent: &ureq::Agent,
+    session: Option<&ZaloSession>,
+    remote_url: &str,
+) -> Result<Vec<u8>, String> {
+    fetch_zalo_cdn_bytes(agent, session, remote_url, MAX_FILE_DOWNLOAD_BYTES, false)
+}
+
+/// Shared anti-SSRF Zalo CDN downloader parameterized by byte limit and optional image-header check.
+fn fetch_zalo_cdn_bytes(
+    agent: &ureq::Agent,
+    session: Option<&ZaloSession>,
+    remote_url: &str,
+    max_bytes: usize,
+    require_image: bool,
+) -> Result<Vec<u8>, String> {
     let mut cur_url = Url::parse(remote_url)
-        .map_err(|_| "URL ảnh không nằm trong danh sách CDN Zalo được phép".to_string())?;
+        .map_err(|_| "URL tệp không nằm trong danh sách CDN Zalo được phép".to_string())?;
     let mut visited = HashSet::new();
     let ua = session
         .map(|s| s.user_agent.as_str())
@@ -85,10 +111,10 @@ pub fn fetch_zalo_cdn_image(
 
     for hop in 0..=MAX_CDN_REDIRECT_HOPS {
         if !is_allowed_zalo_cdn_url(cur_url.as_str()) {
-            return Err("URL ảnh không nằm trong danh sách CDN Zalo được phép".to_string());
+            return Err("URL tệp không nằm trong danh sách CDN Zalo được phép".to_string());
         }
         if !visited.insert(cur_url.as_str().to_string()) {
-            return Err("Phát hiện vòng lặp chuyển hướng khi tải ảnh CDN".to_string());
+            return Err("Phát hiện vòng lặp chuyển hướng khi tải tệp CDN".to_string());
         }
 
         let mut req = agent
@@ -109,11 +135,11 @@ pub fn fetch_zalo_cdn_image(
             }
         }
 
-        let resp = req.call().map_err(|e| format!("Tải ảnh CDN thất bại: {e}"))?;
+        let resp = req.call().map_err(|e| format!("Tải tệp CDN thất bại: {e}"))?;
         let status = resp.status();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_CDN_REDIRECT_HOPS {
-                return Err("Ảnh CDN chuyển hướng quá nhiều lần".to_string());
+                return Err("Tệp CDN chuyển hướng quá nhiều lần".to_string());
             }
             let loc = resp
                 .header("Location")
@@ -124,23 +150,24 @@ pub fn fetch_zalo_cdn_image(
             continue;
         }
         if status >= 300 {
-            return Err(format!("Tải ảnh CDN thất bại (HTTP {status})"));
+            return Err(format!("Tải tệp CDN thất bại (HTTP {status})"));
         }
 
         let mut buf = Vec::new();
         resp.into_reader()
-            .take((MAX_MEDIA_DOWNLOAD_BYTES + 1) as u64)
+            .take((max_bytes + 1) as u64)
             .read_to_end(&mut buf)
-            .map_err(|e| format!("Đọc dữ liệu ảnh thất bại: {e}"))?;
-        if buf.len() > MAX_MEDIA_DOWNLOAD_BYTES {
-            return Err("Ảnh vượt quá giới hạn 5 MB".to_string());
+            .map_err(|e| format!("Đọc dữ liệu CDN thất bại: {e}"))?;
+        if buf.len() > max_bytes {
+            let mb = max_bytes / (1024 * 1024);
+            return Err(format!("Tệp vượt quá giới hạn {mb} MB"));
         }
-        if image::guess_format(&buf).is_err() {
+        if require_image && image::guess_format(&buf).is_err() {
             return Err("Dữ liệu CDN trả về không phải định dạng ảnh hợp lệ".to_string());
         }
         return Ok(buf);
     }
-    Err("Ảnh CDN chuyển hướng quá nhiều lần".to_string())
+    Err("Tệp CDN chuyển hướng quá nhiều lần".to_string())
 }
 
 /// Calls a Zalo REST API endpoint with AES-encrypted `params` and decrypts the response envelope.

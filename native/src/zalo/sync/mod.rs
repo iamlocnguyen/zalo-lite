@@ -489,7 +489,14 @@ pub fn sync_messages_since_ms(
                 if real_id.is_empty() {
                     return None;
                 }
-                Some((c.thread_type(), real_id, c.last_ts))
+                let tt = c.thread_type();
+                let canonical = crate::zalo::auth::canonical_thread_id(
+                    tt,
+                    &real_id,
+                    &session.uid,
+                    &session.self_aliases,
+                );
+                Some((tt, canonical, c.last_ts))
             })
             .collect();
 
@@ -505,10 +512,16 @@ pub fn sync_messages_since_ms(
                 continue;
             };
             let thread_type = conv.thread_type();
+            let canonical_thread_id = crate::zalo::auth::canonical_thread_id(
+                thread_type,
+                real_thread_id,
+                &session.uid,
+                &session.self_aliases,
+            );
             for m in &part.messages {
                 let inc = normalize_proto_message_with_aliases(
                     thread_type,
-                    real_thread_id,
+                    &canonical_thread_id,
                     conv.last_ts,
                     m,
                     &session.uid,

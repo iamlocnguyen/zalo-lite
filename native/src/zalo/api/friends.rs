@@ -2,6 +2,7 @@
 //! `getSentFriendRequest`, `accept/reject`, `removeFriend`, `block/unblock`,
 //! `changeFriendAlias`, `getFriendOnlines`, `getFriendRecommendations`).
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 use crate::models::{FriendRecommItem, OnlineFriend, SentFriendRequest};
 use crate::zalo::api::call_zalo_api;
@@ -31,7 +32,9 @@ pub fn fetch_all_friends(agent: &ureq::Agent, session: &ZaloSession) -> Result<V
                 .get("displayName")
                 .or_else(|| f.get("zaloName"))
                 .and_then(|v| v.as_str())
-                .unwrap_or(&uid)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != uid)
+                .unwrap_or("")
                 .to_string();
             let avatar = f
                 .get("avatar")
@@ -249,4 +252,103 @@ pub fn get_friend_recommendations(
         }
     }
     Ok((incoming, suggestions))
+}
+
+/// Resolves display names and avatars in batches of 50 via `/api/social/friend/getprofiles/v2`
+/// for any list of 1-on-1 user IDs (friends, non-friends/strangers, and supported accounts).
+pub fn fetch_profiles_by_ids(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    user_ids: &[String],
+) -> Result<Vec<ConversationSeed>, String> {
+    let mut unique_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in user_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed != "0" && seen.insert(trimmed.to_string()) {
+            unique_ids.push(trimmed.to_string());
+        }
+    }
+    if unique_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let profile_url = format!(
+        "{}/api/social/friend/getprofiles/v2",
+        session.service_url("profile")?
+    );
+    let mut out = Vec::new();
+    let mut last_err: Option<String> = None;
+    let mut any_ok = false;
+
+    for chunk in unique_ids.chunks(50) {
+        let formatted: Vec<String> = chunk
+            .iter()
+            .map(|id| {
+                if id.contains('_') {
+                    id.clone()
+                } else {
+                    format!("{id}_0")
+                }
+            })
+            .collect();
+        let payload = json!({
+            "phonebook_version": 0,
+            "friend_pversion_map": formatted,
+            "avatar_size": 120,
+            "language": session.language,
+            "show_online_status": 0,
+            "imei": session.imei,
+        });
+        match call_zalo_api(agent, session, "POST", &profile_url, &[], Some(&payload)) {
+            Ok(prof_data) => {
+                any_ok = true;
+                for map_key in ["changed_profiles", "unchanged_profiles"] {
+                    if let Some(map) = prof_data.get(map_key).and_then(|v| v.as_object()) {
+                        for (uid_key, prof) in map {
+                            let uid = uid_key.split('_').next().unwrap_or(uid_key).trim().to_string();
+                            if uid.is_empty() || uid == "0" {
+                                continue;
+                            }
+                            let name = prof
+                                .get("displayName")
+                                .or_else(|| prof.get("zaloName"))
+                                .or_else(|| prof.get("oaName"))
+                                .or_else(|| prof.get("name"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != uid)
+                                .unwrap_or("")
+                                .to_string();
+                            let avatar = prof
+                                .get("avatar")
+                                .or_else(|| prof.get("avt"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if !name.is_empty() || !avatar.is_empty() {
+                                out.push(ConversationSeed {
+                                    thread_type: 0,
+                                    thread_id: uid,
+                                    name,
+                                    avatar_url: avatar,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if !any_ok {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    Ok(out)
 }

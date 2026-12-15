@@ -1364,6 +1364,7 @@ fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
         quote: inc.quote.clone(),
         attachments: inc.attachments.clone(),
         reactions: Vec::new(),
+        ..Default::default()
     }
 }
 

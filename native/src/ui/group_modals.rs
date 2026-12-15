@@ -2,7 +2,7 @@
 use crate::models::Conversation;
 use crate::ui::theme::{self, ThemePalette};
 use egui;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct CreateGroupState {
@@ -19,6 +19,7 @@ pub fn render_create_group_modal(
     state: &mut CreateGroupState,
     conversations: &[Conversation],
     own_id: &str,
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
 ) -> Option<(String, Vec<String>)> {
     if !state.open {
         return None;
@@ -69,14 +70,16 @@ pub fn render_create_group_modal(
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 let mut any = false;
                 for c in conversations.iter().filter(|c| c.is_friend_peer(own_id)) {
-                    if !q.is_empty() && !c.name.to_lowercase().contains(&q) && !c.thread_id.contains(&q) {
+                    let disp = c.display_name(own_id);
+                    if !q.is_empty() && !disp.to_lowercase().contains(&q) && !c.thread_id.contains(&q) {
                         continue;
                     }
                     any = true;
                     let mut checked = state.selected_ids.contains(&c.thread_id);
                     ui.horizontal(|ui| {
-                        theme::draw_avatar(ui, p, &c.name, 26.0, false, None);
-                        if ui.checkbox(&mut checked, &c.name).changed() {
+                        let av_tex = avatar_cache.get(&c.avatar_url);
+                        theme::draw_avatar_ex(ui, p, &disp, 26.0, false, false, av_tex, None);
+                        if ui.checkbox(&mut checked, disp.as_ref()).changed() {
                             if checked {
                                 state.selected_ids.insert(c.thread_id.clone());
                             } else {

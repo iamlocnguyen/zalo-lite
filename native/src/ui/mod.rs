@@ -1,6 +1,8 @@
 //! Modular UI panels and modals for Zalo Lite Native (`egui`).
 //! Each submodule owns only its narrow UI state and emits typed action enums
 //! back to `ZaloLiteApp`, avoiding borrow-checker friction and blocking I/O in frames.
+pub mod chat_feed;
+pub mod composer_popups;
 pub mod contacts_view;
 pub mod friends_modal;
 pub mod group_modals;

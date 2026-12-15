@@ -25,10 +25,12 @@ pub fn render_nav_rail(
     ctx: &egui::Context,
     p: &ThemePalette,
     active: ActiveNav,
+    is_cloud_active: bool,
     total_unread: i32,
     pending_contacts: usize,
     settings_open: bool,
     account_name: &str,
+    own_avatar: Option<&egui::TextureHandle>,
     is_online: bool,
 ) -> Option<NavRailAction> {
     let mut action: Option<NavRailAction> = None;
@@ -61,15 +63,23 @@ pub fn render_nav_rail(
                         egui::Color32::from_white_alpha(if resp.hovered() { 220 } else { 150 }),
                     ),
                 );
-                ui.painter()
-                    .circle_filled(rect.center(), 19.0, egui::Color32::WHITE);
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    initial,
-                    egui::FontId::proportional(16.0),
-                    p.nav_blue,
-                );
+                if let Some(tex) = own_avatar {
+                    let img_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(38.0, 38.0));
+                    ui.put(
+                        img_rect,
+                        egui::Image::new((tex.id(), img_rect.size())).corner_radius(19.0),
+                    );
+                } else {
+                    ui.painter()
+                        .circle_filled(rect.center(), 19.0, egui::Color32::WHITE);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        initial,
+                        egui::FontId::proportional(16.0),
+                        p.nav_blue,
+                    );
+                }
                 // Online status dot at bottom-right of avatar
                 let dot_pos = egui::pos2(rect.right() - 6.0, rect.bottom() - 6.0);
                 ui.painter().circle_filled(dot_pos, 5.5, p.nav_blue);
@@ -105,7 +115,7 @@ pub fn render_nav_rail(
                     p,
                     Icon::Chat,
                     "Tin nhắn",
-                    active == ActiveNav::Messages && !settings_open,
+                    active == ActiveNav::Messages && !settings_open && !is_cloud_active,
                     msg_badge.as_deref(),
                 )
                 .clicked()
@@ -140,7 +150,7 @@ pub fn render_nav_rail(
                     p,
                     Icon::Cloud,
                     "Cloud của tôi (lưu trữ cá nhân)",
-                    false,
+                    active == ActiveNav::Messages && !settings_open && is_cloud_active,
                     None,
                 )
                 .clicked()

@@ -32,6 +32,12 @@ pub fn fetch_own_profile(agent: &ureq::Agent, session: &ZaloSession) -> Result<O
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        avatar: prof
+            .get("avatar")
+            .or_else(|| prof.get("avatarUrl"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
     })
 }
 

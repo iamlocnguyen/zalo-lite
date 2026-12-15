@@ -7,7 +7,7 @@ use crate::models::{
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
 use egui;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContactsTab {
@@ -56,6 +56,7 @@ pub enum ContactsAction {
     SendFriendRequest(String),
     JoinGroupInvite(String),
     JoinGroupByLink(String),
+    FetchAvatar(String),
 }
 
 /// Renders the full Contacts Workspace (left sub-menu + central content area).
@@ -65,8 +66,10 @@ pub fn render_contacts_workspace(
     state: &mut ContactsState,
     conversations: &[Conversation],
     own_id: &str,
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
 ) -> Vec<ContactsAction> {
     let mut actions = Vec::new();
+    let mut queued_avatars: HashSet<String> = HashSet::new();
 
     // Left sub-navigation matching official Zalo PC Contacts sidebar
     egui::SidePanel::left("contacts_sidebar")
@@ -178,15 +181,64 @@ pub fn render_contacts_workspace(
                 .inner_margin(egui::Margin::symmetric(22, 16)),
         )
         .show(ctx, |ui| match state.tab {
-            ContactsTab::Friends => {
-                render_friends_tab(ui, p, state, conversations, own_id, &mut actions)
-            }
-            ContactsTab::Groups => render_groups_tab(ui, p, state, conversations, &mut actions),
-            ContactsTab::FriendRequests => render_requests_tab(ui, p, state, &mut actions),
-            ContactsTab::GroupInvites => render_group_invites_tab(ui, p, state, &mut actions),
+            ContactsTab::Friends => render_friends_tab(
+                ui,
+                p,
+                state,
+                conversations,
+                own_id,
+                avatar_cache,
+                &mut queued_avatars,
+                &mut actions,
+            ),
+            ContactsTab::Groups => render_groups_tab(
+                ui,
+                p,
+                state,
+                conversations,
+                own_id,
+                avatar_cache,
+                &mut queued_avatars,
+                &mut actions,
+            ),
+            ContactsTab::FriendRequests => render_requests_tab(
+                ui,
+                p,
+                state,
+                conversations,
+                avatar_cache,
+                &mut queued_avatars,
+                &mut actions,
+            ),
+            ContactsTab::GroupInvites => render_group_invites_tab(
+                ui,
+                p,
+                state,
+                conversations,
+                avatar_cache,
+                &mut queued_avatars,
+                &mut actions,
+            ),
         });
 
     actions
+}
+
+fn queue_avatar_if_missing<'a>(
+    url: &str,
+    avatar_cache: &'a HashMap<String, egui::TextureHandle>,
+    queued: &mut HashSet<String>,
+    actions: &mut Vec<ContactsAction>,
+) -> Option<&'a egui::TextureHandle> {
+    if url.starts_with("https://") {
+        if let Some(tex) = avatar_cache.get(url) {
+            return Some(tex);
+        }
+        if queued.insert(url.to_string()) {
+            actions.push(ContactsAction::FetchAvatar(url.to_string()));
+        }
+    }
+    None
 }
 
 fn render_friends_tab(
@@ -195,6 +247,8 @@ fn render_friends_tab(
     state: &mut ContactsState,
     conversations: &[Conversation],
     own_id: &str,
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
+    queued_avatars: &mut HashSet<String>,
     actions: &mut Vec<ContactsAction>,
 ) {
     let online_set: HashSet<&str> = state
@@ -231,26 +285,36 @@ fn render_friends_tab(
     ui.separator();
     ui.add_space(6.0);
 
-    let q = state.search.trim().to_lowercase();
+    let q = theme::fold_vietnamese_ascii(state.search.trim());
     egui::ScrollArea::vertical()
         .id_salt("contacts_friends_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             let mut shown = 0usize;
         for f in friends {
-            if !q.is_empty() && !f.name.to_lowercase().contains(&q) && !f.thread_id.contains(&q) {
+            let disp = f.display_name(own_id);
+            if !q.is_empty()
+                && !theme::fold_vietnamese_ascii(&disp).contains(&q)
+                && !f.thread_id.contains(&q)
+            {
                 continue;
             }
             shown += 1;
             let is_on = online_set.contains(f.thread_id.as_str());
             theme::card_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    theme::draw_avatar(ui, p, &f.name, 34.0, false, Some(is_on));
+                    let av_tex = queue_avatar_if_missing(
+                        &f.avatar_url,
+                        avatar_cache,
+                        queued_avatars,
+                        actions,
+                    );
+                    theme::draw_avatar_ex(ui, p, &disp, 34.0, false, false, av_tex, Some(is_on));
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&f.name).strong().color(p.text),
+                                egui::RichText::new(disp.as_ref()).strong().color(p.text),
                             )
                             .truncate(),
                         );
@@ -269,7 +333,7 @@ fn render_friends_tab(
                             actions.push(ContactsAction::OpenConversation(
                                 0,
                                 f.thread_id.clone(),
-                                f.name.clone(),
+                                disp.into_owned(),
                             ));
                         }
                     });
@@ -288,6 +352,9 @@ fn render_groups_tab(
     p: &ThemePalette,
     state: &mut ContactsState,
     conversations: &[Conversation],
+    own_id: &str,
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
+    queued_avatars: &mut HashSet<String>,
     actions: &mut Vec<ContactsAction>,
 ) {
     let groups: Vec<&Conversation> = conversations
@@ -341,13 +408,20 @@ fn render_groups_tab(
             ui.colored_label(p.muted, "Chưa có nhóm trò chuyện nào.");
         }
         for g in groups {
+            let disp = g.display_name(own_id);
             theme::card_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    theme::draw_avatar(ui, p, &g.name, 34.0, true, None);
+                    let av_tex = queue_avatar_if_missing(
+                        &g.avatar_url,
+                        avatar_cache,
+                        queued_avatars,
+                        actions,
+                    );
+                    theme::draw_avatar_ex(ui, p, &disp, 34.0, true, false, av_tex, None);
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(&g.name).strong().color(p.text),
+                            egui::RichText::new(disp.as_ref()).strong().color(p.text),
                         )
                         .truncate(),
                     );
@@ -356,7 +430,7 @@ fn render_groups_tab(
                             actions.push(ContactsAction::OpenConversation(
                                 1,
                                 g.thread_id.clone(),
-                                g.name.clone(),
+                                disp.into_owned(),
                             ));
                         }
                     });
@@ -367,10 +441,21 @@ fn render_groups_tab(
     });
 }
 
+fn lookup_conv_avatar<'a>(conversations: &'a [Conversation], tt: i32, tid: &str) -> &'a str {
+    conversations
+        .iter()
+        .find(|c| c.thread_type == tt && c.thread_id == tid)
+        .map(|c| c.avatar_url.as_str())
+        .unwrap_or("")
+}
+
 fn render_requests_tab(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     state: &mut ContactsState,
+    conversations: &[Conversation],
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
+    queued_avatars: &mut HashSet<String>,
     actions: &mut Vec<ContactsAction>,
 ) {
     ui.horizontal(|ui| {
@@ -404,7 +489,23 @@ fn render_requests_tab(
         for req in &state.incoming_requests {
             theme::card_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    theme::draw_avatar(ui, p, &req.display_name, 34.0, false, None);
+                    let av_url = lookup_conv_avatar(conversations, 0, &req.user_id);
+                    let av_tex = queue_avatar_if_missing(
+                        av_url,
+                        avatar_cache,
+                        queued_avatars,
+                        actions,
+                    );
+                    theme::draw_avatar_ex(
+                        ui,
+                        p,
+                        &req.display_name,
+                        34.0,
+                        false,
+                        false,
+                        av_tex,
+                        None,
+                    );
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(&req.display_name).strong());
@@ -437,7 +538,23 @@ fn render_requests_tab(
         for s in state.suggestions.iter().take(15) {
             theme::card_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    theme::draw_avatar(ui, p, &s.display_name, 30.0, false, None);
+                    let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
+                    let av_tex = queue_avatar_if_missing(
+                        av_url,
+                        avatar_cache,
+                        queued_avatars,
+                        actions,
+                    );
+                    theme::draw_avatar_ex(
+                        ui,
+                        p,
+                        &s.display_name,
+                        30.0,
+                        false,
+                        false,
+                        av_tex,
+                        None,
+                    );
                     ui.add_space(4.0);
                     ui.label(&s.display_name);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -462,6 +579,24 @@ fn render_requests_tab(
         for s in &state.sent_requests {
             theme::card_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
+                    let av_tex = queue_avatar_if_missing(
+                        av_url,
+                        avatar_cache,
+                        queued_avatars,
+                        actions,
+                    );
+                    theme::draw_avatar_ex(
+                        ui,
+                        p,
+                        &s.display_name,
+                        30.0,
+                        false,
+                        false,
+                        av_tex,
+                        None,
+                    );
+                    ui.add_space(4.0);
                     ui.add(egui::Label::new(egui::RichText::new(&s.display_name).strong()).truncate());
                     ui.add(
                         egui::Label::new(
@@ -482,6 +617,9 @@ fn render_group_invites_tab(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     state: &mut ContactsState,
+    conversations: &[Conversation],
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
+    queued_avatars: &mut HashSet<String>,
     actions: &mut Vec<ContactsAction>,
 ) {
     ui.horizontal(|ui| {
@@ -511,7 +649,23 @@ fn render_group_invites_tab(
             for inv in &state.group_invites {
             theme::card_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    theme::draw_avatar(ui, p, &inv.group_name, 34.0, true, None);
+                    let av_url = lookup_conv_avatar(conversations, 1, &inv.group_id);
+                    let av_tex = queue_avatar_if_missing(
+                        av_url,
+                        avatar_cache,
+                        queued_avatars,
+                        actions,
+                    );
+                    theme::draw_avatar_ex(
+                        ui,
+                        p,
+                        &inv.group_name,
+                        34.0,
+                        true,
+                        false,
+                        av_tex,
+                        None,
+                    );
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(&inv.group_name).strong());

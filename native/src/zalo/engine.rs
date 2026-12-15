@@ -55,6 +55,7 @@ pub struct ZaloEngine {
     runtime_started_uid: Mutex<Option<String>>,
     sync_in_flight: Arc<AtomicBool>,
     sync_cancel: Arc<AtomicBool>,
+    sync_contacts_lock: Mutex<()>,
     ui_bridge: Arc<Mutex<Option<(Sender<UiEvent>, egui::Context, Arc<Mutex<SharedNotifyState>>)>>>,
 }
 
@@ -90,6 +91,7 @@ impl ZaloEngine {
             runtime_started_uid: Mutex::new(None),
             sync_in_flight: Arc::new(AtomicBool::new(false)),
             sync_cancel: Arc::new(AtomicBool::new(false)),
+            sync_contacts_lock: Mutex::new(()),
             ui_bridge: Arc::new(Mutex::new(None)),
         }))
     }
@@ -193,9 +195,9 @@ impl ZaloEngine {
             Ok(Some(saved)) => match login_with_cookie(&self.http, &saved) {
                 Ok(sess) => {
                     let uid = sess.uid.clone();
-                    let name = account::fetch_own_profile(&self.http, &sess)
-                        .map(|p| p.name)
-                        .unwrap_or_else(|_| "Zalo User".to_string());
+                    let (name, avatar) = account::fetch_own_profile(&self.http, &sess)
+                        .map(|p| (p.name, p.avatar))
+                        .unwrap_or_else(|_| ("Zalo User".to_string(), String::new()));
                     if let Ok(mut g) = self.session.write() {
                         *g = Some(sess.clone());
                     }
@@ -203,7 +205,7 @@ impl ZaloEngine {
                         *a = Some(AccountInfo {
                             user_id: uid.clone(),
                             name,
-                            avatar: String::new(),
+                            avatar,
                         });
                     }
                     // Only run startup backfill & cmd 590 delta catch-up once on cold process start
@@ -224,6 +226,7 @@ impl ZaloEngine {
                             .lock()
                             .ok()
                             .map(|mut db| {
+                                let _ = db.merge_self_alias_threads(&uid, &sess.self_aliases);
                                 let _ = db.ensure_self_cloud(&uid);
                                 if is_cold_start {
                                     self.ws_startup_backfill.store(true, Ordering::Release);
@@ -324,6 +327,7 @@ impl ZaloEngine {
                     }
                     if let Ok(mut db) = eng.store.lock() {
                         let _ = db.clear_resume_sync(&uid);
+                        let _ = db.merge_self_alias_threads(&uid, &sess.self_aliases);
                         let _ = db.ensure_self_cloud(&uid);
                         let _ = db.begin_runtime_session(
                             &uid,
@@ -660,21 +664,88 @@ impl ZaloEngine {
     }
 
     pub fn sync_contacts(&self) -> Result<(i64, i64), String> {
+        let _guard = self
+            .sync_contacts_lock
+            .lock()
+            .map_err(|_| "Contacts sync lock poisoned".to_string())?;
         let sess = self.require_session()?;
+        let req_started_ms = chrono::Utc::now().timestamp_millis();
         let friend_list = friends::fetch_all_friends(&self.http, &sess)?;
         let group_list = groups::fetch_all_groups(&self.http, &sess)?;
         let f_cnt = friend_list.len() as i64;
         let g_cnt = group_list.len() as i64;
-        let mut all = friend_list;
-        all.extend(group_list);
         {
             let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
-            db.upsert_conversations(&sess.uid, &all)?;
+            let _ = db.merge_self_alias_threads(&sess.uid, &sess.self_aliases);
+            db.sync_friends_and_groups(&sess.uid, &friend_list, &group_list, req_started_ms)?;
             let _ = db.ensure_self_cloud(&sess.uid);
         }
-        // Best-effort sync of recent personal Cloud messages after releasing the DB lock.
+        // Best-effort sync of recent personal Cloud messages and unresolved stranger/OA profiles
+        // after releasing the DB lock.
         let _ = self.sync_cloud_messages();
+        self.resolve_missing_profiles(&sess);
         Ok((f_cnt, g_cnt))
+    }
+
+    /// Resolves missing display names and avatars for non-friend (stranger/OA) and group threads
+    /// using `/api/social/friend/getprofiles/v2` and `/api/group/getmg-v2` with negative caching.
+    fn resolve_missing_profiles(&self, sess: &ZaloSession) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let unresolved = {
+            let Ok(db) = self.store.lock() else {
+                return;
+            };
+            db.list_unresolved_threads(&sess.uid, now_ms).unwrap_or_default()
+        };
+        if unresolved.is_empty() {
+            return;
+        }
+
+        let mut user_ids = Vec::new();
+        let mut group_ids = Vec::new();
+        for (tt, tid) in unresolved {
+            if tt == 1 {
+                group_ids.push(tid);
+            } else if tt == 0 && !sess.is_self_alias(&tid) {
+                user_ids.push(tid);
+            }
+        }
+
+        if !user_ids.is_empty() {
+            let (resolved, had_err) = match friends::fetch_profiles_by_ids(&self.http, sess, &user_ids)
+            {
+                Ok(list) => (list, false),
+                Err(_) => (Vec::new(), true),
+            };
+            if let Ok(mut db) = self.store.lock() {
+                let _ = db.apply_resolved_profiles(
+                    &sess.uid,
+                    0,
+                    &user_ids,
+                    &resolved,
+                    had_err,
+                    now_ms,
+                );
+            }
+        }
+
+        if !group_ids.is_empty() {
+            let (resolved, had_err) = match groups::fetch_groups_by_ids(&self.http, sess, &group_ids)
+            {
+                Ok(list) => (list, false),
+                Err(_) => (Vec::new(), true),
+            };
+            if let Ok(mut db) = self.store.lock() {
+                let _ = db.apply_resolved_profiles(
+                    &sess.uid,
+                    1,
+                    &group_ids,
+                    &resolved,
+                    had_err,
+                    now_ms,
+                );
+            }
+        }
     }
 
     pub fn get_messages(
@@ -703,7 +774,16 @@ impl ZaloEngine {
         db.get_messages_around_window(&uid, thread_type, thread_id, target_ts, limit)
     }
 
-    pub fn send_text(
+    /// Resolves a stored message's timestamp by `msg_id` for quote-jump navigation.
+    pub fn get_message_ts(&self, msg_id: &str) -> Result<Option<i64>, String> {
+        let uid = self.current_uid()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        Ok(db.get_message_by_id(&uid, msg_id)?.map(|m| m.ts))
+    }
+
+    /// Sends a text message without emitting `UiEvent::IncomingMessage` so optimistic UI
+    /// callers can reconcile their pending bubble deterministically via `SendTextDone`.
+    pub fn send_text_quiet(
         &self,
         thread_type: i32,
         thread_id: &str,
@@ -711,6 +791,7 @@ impl ZaloEngine {
         mentions: &[MentionSpan],
         quote_msg_id: Option<&str>,
     ) -> Result<ChatMessage, String> {
+        let emit_incoming = false;
         let sess = self.require_session()?;
         let quote_meta = if let Some(qid) = quote_msg_id {
             let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
@@ -785,22 +866,39 @@ impl ZaloEngine {
             quote: quote_info,
             attachments: Vec::new(),
             reactions: Vec::new(),
+            ..Default::default()
         };
-        // Push immediately to egui so sent messages appear without reopening the app.
-        self.emit_event(UiEvent::IncomingMessage {
-            message: msg.clone(),
-            live: true,
-        });
+        if emit_incoming {
+            // Push immediately to egui so non-optimistic callers update without reopening the app.
+            self.emit_event(UiEvent::IncomingMessage {
+                message: msg.clone(),
+                live: true,
+            });
+        }
         Ok(msg)
     }
 
-    pub fn send_image_bytes(
+    /// Uploads and sends image bytes without emitting `UiEvent::IncomingMessage`, returning the
+    /// persisted [`ChatMessage`] for optimistic `SendMediaDone` reconciliation.
+    pub fn send_image_bytes_quiet(
         &self,
         thread_type: i32,
         thread_id: &str,
         file_name: &str,
         bytes: &[u8],
         caption: &str,
+    ) -> Result<ChatMessage, String> {
+        self.send_image_bytes_inner(thread_type, thread_id, file_name, bytes, caption, false)
+    }
+
+    fn send_image_bytes_inner(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        file_name: &str,
+        bytes: &[u8],
+        caption: &str,
+        emit_incoming: bool,
     ) -> Result<ChatMessage, String> {
         let sess = self.require_session()?;
         let (msg_id, cli_msg_id, url, thumb) = messaging::upload_and_send_image(
@@ -856,21 +954,35 @@ impl ZaloEngine {
             quote: None,
             attachments: Vec::new(),
             reactions: Vec::new(),
+            ..Default::default()
         };
-        self.emit_event(UiEvent::IncomingMessage {
-            message: msg.clone(),
-            live: true,
-        });
+        if emit_incoming {
+            self.emit_event(UiEvent::IncomingMessage {
+                message: msg.clone(),
+                live: true,
+            });
+        }
         Ok(msg)
     }
 
-    /// Sends any file (image via `photo_original` or general file via streaming `asyncfile`).
-    pub fn send_attachment_path(
+    /// Sends a local file path without emitting `UiEvent::IncomingMessage`, returning the
+    /// persisted [`ChatMessage`] for optimistic `SendMediaDone` reconciliation.
+    pub fn send_attachment_path_quiet(
         &self,
         thread_type: i32,
         thread_id: &str,
         file_path: &Path,
-    ) -> Result<String, String> {
+    ) -> Result<ChatMessage, String> {
+        self.send_attachment_path_inner(thread_type, thread_id, file_path, false)
+    }
+
+    fn send_attachment_path_inner(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        file_path: &Path,
+        emit_incoming: bool,
+    ) -> Result<ChatMessage, String> {
         let ext = file_path
             .extension()
             .and_then(|s| s.to_str())
@@ -882,8 +994,14 @@ impl ZaloEngine {
             .unwrap_or("file.bin");
         if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
             let bytes = std::fs::read(file_path).map_err(|e| format!("Đọc ảnh lỗi: {e}"))?;
-            let _ = self.send_image_bytes(thread_type, thread_id, file_name, &bytes, "")?;
-            return Ok(file_name.to_string());
+            return self.send_image_bytes_inner(
+                thread_type,
+                thread_id,
+                file_name,
+                &bytes,
+                "",
+                emit_incoming,
+            );
         }
         let sess = self.require_session()?;
         let (msg_id, cli_msg_id, file_url, clean_name) = messaging::upload_and_send_file_streaming(
@@ -920,28 +1038,32 @@ impl ZaloEngine {
             let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
             let _ = db.save_message(&sess.uid, &inc)?;
         }
-        self.emit_event(UiEvent::IncomingMessage {
-            message: ChatMessage {
-                thread_type,
-                thread_id: thread_id.to_string(),
-                msg_id,
-                sender_id: sess.uid,
-                sender_name: "Bạn".to_string(),
-                ts,
-                is_self: true,
-                kind: "file".to_string(),
-                text: String::new(),
-                url: file_url,
-                thumb: String::new(),
-                file_name: clean_name.clone(),
-                deleted: false,
-                quote: None,
-                attachments: Vec::new(),
-                reactions: Vec::new(),
-            },
-            live: true,
-        });
-        Ok(clean_name)
+        let msg = ChatMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id,
+            sender_id: sess.uid,
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "file".to_string(),
+            text: String::new(),
+            url: file_url,
+            thumb: String::new(),
+            file_name: clean_name,
+            deleted: false,
+            quote: None,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            ..Default::default()
+        };
+        if emit_incoming {
+            self.emit_event(UiEvent::IncomingMessage {
+                message: msg.clone(),
+                live: true,
+            });
+        }
+        Ok(msg)
     }
 
     pub fn add_reaction(&self, thread_type: i32, thread_id: &str, msg_id: &str, icon: &str) -> Result<(), String> {
@@ -1055,6 +1177,12 @@ impl ZaloEngine {
     pub fn fetch_image_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
         let sess = self.session.read().ok().and_then(|g| g.clone());
         api::fetch_zalo_cdn_image(&self.http, sess.as_ref(), remote_url)
+    }
+
+    /// Downloads an attachment file up to 25 MB from an allowed Zalo CDN URL.
+    pub fn fetch_file_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
+        let sess = self.session.read().ok().and_then(|g| g.clone());
+        api::fetch_zalo_cdn_file(&self.http, sess.as_ref(), remote_url)
     }
 
     pub fn mark_read(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
@@ -1203,6 +1331,7 @@ impl ZaloEngine {
                     quote: None,
                     attachments: Vec::new(),
                     reactions: Vec::new(),
+                    ..Default::default()
                 },
                 live: true,
             });
@@ -1215,16 +1344,33 @@ impl ZaloEngine {
         messaging::search_stickers(&self.http, &sess, keyword)
     }
 
-    pub fn send_sticker(&self, thread_type: i32, thread_id: &str, sticker: &StickerItem) -> Result<(), String> {
+    /// Sends a sticker without emitting `UiEvent::IncomingMessage`, returning the persisted
+    /// [`ChatMessage`] for optimistic `SendMediaDone` reconciliation.
+    pub fn send_sticker_quiet(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        sticker: &StickerItem,
+    ) -> Result<ChatMessage, String> {
+        self.send_sticker_inner(thread_type, thread_id, sticker, false)
+    }
+
+    fn send_sticker_inner(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        sticker: &StickerItem,
+        emit_incoming: bool,
+    ) -> Result<ChatMessage, String> {
         let sess = self.require_session()?;
-        messaging::send_sticker(&self.http, &sess, thread_type, thread_id, sticker)?;
+        let (msg_id, cli_msg_id) =
+            messaging::send_sticker(&self.http, &sess, thread_type, thread_id, sticker)?;
         let ts = chrono::Utc::now().timestamp_millis();
-        let msg_id = format!("stk-{ts}");
         let inc = IncomingMessage {
             thread_type,
             thread_id: thread_id.to_string(),
             msg_id: msg_id.clone(),
-            cli_msg_id: ts.to_string(),
+            cli_msg_id,
             sender_id: sess.uid.clone(),
             sender_name: "Bạn".to_string(),
             ts,
@@ -1245,28 +1391,32 @@ impl ZaloEngine {
             let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
             let _ = db.save_message(&sess.uid, &inc)?;
         }
-        self.emit_event(UiEvent::IncomingMessage {
-            message: ChatMessage {
-                thread_type,
-                thread_id: thread_id.to_string(),
-                msg_id,
-                sender_id: sess.uid,
-                sender_name: "Bạn".to_string(),
-                ts,
-                is_self: true,
-                kind: "sticker".to_string(),
-                text: String::new(),
-                url: sticker.url.clone(),
-                thumb: sticker.url.clone(),
-                file_name: String::new(),
-                deleted: false,
-                quote: None,
-                attachments: Vec::new(),
-                reactions: Vec::new(),
-            },
-            live: true,
-        });
-        Ok(())
+        let msg = ChatMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id,
+            sender_id: sess.uid,
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "sticker".to_string(),
+            text: String::new(),
+            url: sticker.url.clone(),
+            thumb: sticker.url.clone(),
+            file_name: String::new(),
+            deleted: false,
+            quote: None,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            ..Default::default()
+        };
+        if emit_incoming {
+            self.emit_event(UiEvent::IncomingMessage {
+                message: msg.clone(),
+                live: true,
+            });
+        }
+        Ok(msg)
     }
 
     pub fn send_card(&self, thread_type: i32, thread_id: &str, target_user_id: &str) -> Result<(), String> {
@@ -1318,6 +1468,7 @@ impl ZaloEngine {
                 quote: None,
                 attachments: Vec::new(),
                 reactions: Vec::new(),
+                ..Default::default()
             },
             live: true,
         });
@@ -1377,6 +1528,7 @@ impl ZaloEngine {
                 quote: None,
                 attachments: Vec::new(),
                 reactions: Vec::new(),
+                ..Default::default()
             },
             live: true,
         });
@@ -1525,7 +1677,12 @@ impl ZaloEngine {
 
     pub fn accept_friend_request(&self, user_id: &str) -> Result<(), String> {
         let sess = self.require_session()?;
-        friends::accept_friend_request(&self.http, &sess, user_id)
+        friends::accept_friend_request(&self.http, &sess, user_id)?;
+        if let Ok(db) = self.store.lock() {
+            let _ = db.set_conversation_is_friend(&sess.uid, user_id, true);
+        }
+        self.emit_event(UiEvent::ContactsSynced);
+        Ok(())
     }
 
     pub fn reject_friend_request(&self, user_id: &str) -> Result<(), String> {
@@ -1538,7 +1695,12 @@ impl ZaloEngine {
         if sess.is_self_alias(user_id) {
             return Err("Không thể hủy kết bạn với Cloud của tôi.".to_string());
         }
-        friends::remove_friend(&self.http, &sess, user_id)
+        friends::remove_friend(&self.http, &sess, user_id)?;
+        if let Ok(db) = self.store.lock() {
+            let _ = db.set_conversation_is_friend(&sess.uid, user_id, false);
+        }
+        self.emit_event(UiEvent::ContactsSynced);
+        Ok(())
     }
 
     pub fn set_block_user(&self, user_id: &str, blocked: bool) -> Result<(), String> {

@@ -3,6 +3,7 @@
 use crate::models::{Conversation, OnlineFriend, SentFriendRequest};
 use crate::ui::theme::{self, ThemePalette};
 use egui;
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct FriendsModalState {
@@ -26,6 +27,7 @@ pub fn render_friends_modal(
     p: &ThemePalette,
     state: &mut FriendsModalState,
     conversations: &[Conversation],
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
 ) -> Vec<FriendAction> {
     let mut actions = Vec::new();
     if !state.open {
@@ -128,13 +130,15 @@ pub fn render_friends_modal(
                         );
                     }
                     for on in &state.online_friends {
-                        let name = conversations
+                        let peer = conversations
                             .iter()
-                            .find(|c| c.thread_type == 0 && c.thread_id == on.user_id)
-                            .map(|c| c.name.as_str())
-                            .unwrap_or(&on.user_id);
+                            .find(|c| c.thread_type == 0 && c.thread_id == on.user_id);
+                        let name = peer
+                            .map(|c| c.display_name("").into_owned())
+                            .unwrap_or_else(|| "Bạn bè".to_string());
+                        let av_tex = peer.and_then(|c| avatar_cache.get(&c.avatar_url));
                         ui.horizontal(|ui| {
-                            theme::draw_avatar(ui, p, name, 24.0, false, Some(true));
+                            theme::draw_avatar_ex(ui, p, &name, 24.0, false, false, av_tex, Some(true));
                             ui.add(egui::Label::new(name).truncate());
                         });
                         ui.add_space(2.0);

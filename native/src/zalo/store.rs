@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::models::{
     AttachmentItem, ChatMessage, Conversation, GroupMember, QuoteInfo, ReactionCount, SearchResult,
@@ -185,6 +185,12 @@ impl ChatStore {
                 is_running INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS account_meta (
+                account_id TEXT PRIMARY KEY,
+                friends_synced_at INTEGER NOT NULL DEFAULT 0,
+                friends_sync_complete INTEGER NOT NULL DEFAULT 0
+            );
             ",
         )
         .map_err(|e| format!("Init chat.db schema failed: {e}"))?;
@@ -242,6 +248,35 @@ impl ChatStore {
                 .execute("ALTER TABLE conversations ADD COLUMN auto_delete_ms INTEGER NOT NULL DEFAULT 0", [])
                 .map_err(|e| format!("Migrate conversations.auto_delete_ms failed: {e}"))?;
         }
+        if !conv_cols.contains("is_friend") {
+            self.conn
+                .execute("ALTER TABLE conversations ADD COLUMN is_friend INTEGER", [])
+                .map_err(|e| format!("Migrate conversations.is_friend failed: {e}"))?;
+        }
+        if !conv_cols.contains("friend_checked_at") {
+            self.conn
+                .execute(
+                    "ALTER TABLE conversations ADD COLUMN friend_checked_at INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("Migrate conversations.friend_checked_at failed: {e}"))?;
+        }
+        if !conv_cols.contains("resolve_status") {
+            self.conn
+                .execute(
+                    "ALTER TABLE conversations ADD COLUMN resolve_status TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("Migrate conversations.resolve_status failed: {e}"))?;
+        }
+        if !conv_cols.contains("resolved_at") {
+            self.conn
+                .execute(
+                    "ALTER TABLE conversations ADD COLUMN resolved_at INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("Migrate conversations.resolved_at failed: {e}"))?;
+        }
         // Normalize any legacy self-reactions saved with `user_id = '0'` or `''` into `account_id`
         // so single reactions never render as duplicate counts.
         let _ = self.conn.execute(
@@ -253,6 +288,22 @@ impl ChatStore {
         );
         let _ = self.conn.execute(
             "DELETE FROM message_reactions WHERE user_id = '0' OR user_id = ''",
+            [],
+        );
+        // Remove redundant client-ID fallback rows (`msg_id == cli_msg_id`) whenever the same
+        // message already exists in the thread with its authoritative server globalMsgId.
+        let _ = self.conn.execute(
+            "DELETE FROM messages
+             WHERE cli_msg_id != '' AND cli_msg_id != '0'
+               AND msg_id = cli_msg_id
+               AND EXISTS (
+                   SELECT 1 FROM messages m2
+                   WHERE m2.account_id = messages.account_id
+                     AND m2.thread_type = messages.thread_type
+                     AND m2.thread_id = messages.thread_id
+                     AND m2.cli_msg_id = messages.cli_msg_id
+                     AND m2.msg_id != m2.cli_msg_id
+               )",
             [],
         );
         Ok(())
@@ -275,38 +326,403 @@ impl ChatStore {
     pub fn upsert_conversations(&mut self, account_id: &str, items: &[ConversationSeed]) -> Result<(), String> {
         let now = chrono::Utc::now().timestamp_millis();
         let tx = self.conn.transaction().map_err(|e| format!("Begin tx failed: {e}"))?;
+        upsert_conversation_seeds_tx(&tx, account_id, items, None, now)?;
+        tx.commit().map_err(|e| format!("Commit upsert_conversations failed: {e}"))
+    }
+
+    /// Synchronizes full friend and group lists into SQLite using 3-state `is_friend` tracking
+    /// (`NULL` = unknown, `1` = confirmed friend, `0` = confirmed non-friend/stranger/OA).
+    ///
+    /// Guards against anomalous empty API responses so network glitches never bulk-clear
+    /// previously confirmed friend flags, and applies `friend_checked_at` ordering to avoid races.
+    pub fn sync_friends_and_groups(
+        &mut self,
+        account_id: &str,
+        friends: &[ConversationSeed],
+        groups: &[ConversationSeed],
+        req_started_ms: i64,
+    ) -> Result<(), String> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("Begin sync_friends_and_groups tx failed: {e}"))?;
+
+        upsert_conversation_seeds_tx(&tx, account_id, friends, Some((true, req_started_ms)), now)?;
+        upsert_conversation_seeds_tx(&tx, account_id, groups, None, now)?;
+
+        let prev_friend_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM conversations WHERE account_id = ?1 AND thread_type = 0 AND is_friend = 1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        // Guard against unexpected empty friend API responses wiping known friend flags.
+        let safe_to_demote = !friends.is_empty() || prev_friend_count < 5;
+        if safe_to_demote {
+            let friend_ids: HashSet<&str> = friends.iter().map(|f| f.thread_id.as_str()).collect();
+            let mut non_friend_ids: Vec<String> = Vec::new();
+            {
+                let mut q = tx
+                    .prepare(
+                        "SELECT thread_id FROM conversations
+                         WHERE account_id = ?1 AND thread_type = 0 AND thread_id != ?1",
+                    )
+                    .map_err(|e| format!("Prepare scan non-friends failed: {e}"))?;
+                let rows = q
+                    .query_map(params![account_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| format!("Query non-friends failed: {e}"))?;
+                for tid in rows.flatten() {
+                    if !friend_ids.contains(tid.as_str()) {
+                        non_friend_ids.push(tid);
+                    }
+                }
+            }
+            if !non_friend_ids.is_empty() {
+                let mut demote = tx
+                    .prepare(
+                        "UPDATE conversations
+                         SET is_friend = 0, friend_checked_at = ?3
+                         WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2
+                           AND friend_checked_at <= ?3",
+                    )
+                    .map_err(|e| format!("Prepare demote non-friend failed: {e}"))?;
+                for tid in non_friend_ids {
+                    demote
+                        .execute(params![account_id, tid, req_started_ms])
+                        .map_err(|e| format!("Demote non-friend failed: {e}"))?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO account_meta (account_id, friends_synced_at, friends_sync_complete)
+                 VALUES (?1, ?2, 1)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                    friends_synced_at = MAX(account_meta.friends_synced_at, excluded.friends_synced_at),
+                    friends_sync_complete = 1",
+                params![account_id, req_started_ms],
+            )
+            .map_err(|e| format!("Update account_meta failed: {e}"))?;
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Commit sync_friends_and_groups failed: {e}"))
+    }
+
+    /// Updates the local `is_friend` flag for a single 1-on-1 peer immediately (e.g. accept/unfriend).
+    pub fn set_conversation_is_friend(
+        &self,
+        account_id: &str,
+        thread_id: &str,
+        is_friend: bool,
+    ) -> Result<(), String> {
+        let uid = account_id.trim();
+        let tid = thread_id.trim();
+        if uid.is_empty() || tid.is_empty() || tid == uid {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        self.conn
+            .execute(
+                "UPDATE conversations
+                 SET is_friend = ?3, friend_checked_at = ?4
+                 WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2",
+                params![uid, tid, i32::from(is_friend), now],
+            )
+            .map_err(|e| format!("Update is_friend failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Idempotently consolidates any duplicate `"Cloud của tôi"` alias threads (such as `send2me_id`)
+    /// into `(0, account_id)` inside a single `IMMEDIATE` transaction without key collisions,
+    /// recomputing the Cloud preview/timestamp directly from `messages`.
+    pub fn merge_self_alias_threads(
+        &mut self,
+        account_id: &str,
+        self_aliases: &[String],
+    ) -> Result<bool, String> {
+        let uid = account_id.trim();
+        if uid.is_empty() || uid == "0" {
+            return Ok(false);
+        }
+        let mut extras: Vec<&str> = Vec::new();
+        for a in self_aliases {
+            let t = a.trim();
+            if !t.is_empty() && t != "0" && t != uid && !extras.contains(&t) {
+                extras.push(t);
+            }
+        }
+        if extras.is_empty() {
+            return Ok(false);
+        }
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("Begin merge_self_alias_threads tx failed: {e}"))?;
+
+        tx.execute(
+            "INSERT OR IGNORE INTO conversations
+                (account_id, thread_type, thread_id, name, avatar_url, updated_at)
+             VALUES (?1, 0, ?1, 'Cloud của tôi', '', ?2)",
+            params![uid, now],
+        )
+        .map_err(|e| format!("Ensure base Cloud row failed: {e}"))?;
+
+        let (mut base_pinned, base_muted, base_archived, mut base_auto_del): (i64, i64, i64, i64) = tx
+            .query_row(
+                "SELECT pinned, muted, archived, auto_delete_ms
+                 FROM conversations
+                 WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?1",
+                params![uid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap_or((0, 0, 0, 0));
+
+        let mut changed = false;
+        for alias in extras {
+            let alias_meta: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT pinned, auto_delete_ms
+                     FROM conversations
+                     WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2",
+                    params![uid, alias],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| format!("Query alias meta failed: {e}"))?;
+            if let Some((ap, ad)) = alias_meta {
+                changed = true;
+                base_pinned |= ap;
+                base_auto_del = match (base_auto_del, ad) {
+                    (0, x) | (x, 0) => x,
+                    (a, b) => a.min(b),
+                };
+            }
+
+            let moved = tx
+                .execute(
+                    "UPDATE OR IGNORE messages
+                     SET thread_id = ?1, is_self = 1, sender_id = CASE WHEN sender_id = ?2 THEN ?1 ELSE sender_id END
+                     WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2",
+                    params![uid, alias],
+                )
+                .map_err(|e| format!("Move alias messages failed: {e}"))?;
+            let dropped = tx
+                .execute(
+                    "DELETE FROM messages WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2",
+                    params![uid, alias],
+                )
+                .map_err(|e| format!("Delete duplicate alias messages failed: {e}"))?;
+            let deleted_conv = tx
+                .execute(
+                    "DELETE FROM conversations WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2",
+                    params![uid, alias],
+                )
+                .map_err(|e| format!("Delete alias conversation failed: {e}"))?;
+            if moved > 0 || dropped > 0 || deleted_conv > 0 {
+                changed = true;
+            }
+        }
+
+        if changed {
+            // Remove any client-ID fallback duplicate if the authoritative global msg_id also landed in Cloud.
+            let _ = tx.execute(
+                "DELETE FROM messages
+                 WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?1
+                   AND cli_msg_id != '' AND cli_msg_id != '0'
+                   AND msg_id = cli_msg_id
+                   AND EXISTS (
+                       SELECT 1 FROM messages m2
+                       WHERE m2.account_id = messages.account_id
+                         AND m2.thread_type = 0
+                         AND m2.thread_id = messages.thread_id
+                         AND m2.cli_msg_id = messages.cli_msg_id
+                         AND m2.msg_id != m2.cli_msg_id
+                   )",
+                params![uid],
+            );
+            let latest_msg: Option<(bool, String, String, String, String, bool, i64)> = tx
+                .query_row(
+                    "SELECT is_self, sender_name, kind, text, file_name, deleted, ts
+                     FROM messages
+                     WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?1
+                     ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC
+                     LIMIT 1",
+                    params![uid],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0).unwrap_or(0) != 0,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get::<_, i64>(5).unwrap_or(0) != 0,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| format!("Recompute Cloud latest message failed: {e}"))?;
+
+            let (latest_ts, latest_preview) = match latest_msg {
+                Some((is_self, sender_name, kind, text, file_name, deleted, ts)) => {
+                    let body = if deleted {
+                        "Tin nhắn đã được thu hồi".to_string()
+                    } else {
+                        build_preview(&kind, &text, &file_name)
+                    };
+                    (ts, format_conversation_preview(0, is_self, &sender_name, &body))
+                }
+                None => (0_i64, String::new()),
+            };
+
+            tx.execute(
+                "UPDATE conversations
+                 SET name = 'Cloud của tôi',
+                     unread_count = 0,
+                     is_friend = NULL,
+                     pinned = ?2,
+                     muted = ?3,
+                     archived = ?4,
+                     auto_delete_ms = ?5,
+                     last_message_ts = MAX(last_message_ts, ?6),
+                     last_message_preview = CASE WHEN ?6 > 0 THEN ?7 ELSE last_message_preview END,
+                     updated_at = ?8
+                 WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?1",
+                params![
+                    uid,
+                    base_pinned,
+                    base_muted,
+                    base_archived,
+                    base_auto_del,
+                    latest_ts,
+                    latest_preview,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Update merged Cloud conversation failed: {e}"))?;
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Commit merge_self_alias_threads failed: {e}"))?;
+        Ok(changed)
+    }
+
+    /// Lists `(thread_type, thread_id)` pairs whose `name` is still missing or equals `thread_id`,
+    /// respecting negative-caching cooldowns (`15m` after error, `24h` after `not_found`).
+    pub fn list_unresolved_threads(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<(i32, String)>, String> {
+        let retry_err_before = now_ms - 15 * 60 * 1000;
+        let retry_missing_before = now_ms - 24 * 3600 * 1000;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT thread_type, thread_id
+                 FROM conversations
+                 WHERE account_id = ?1
+                   AND thread_id != ?1
+                   AND (TRIM(name) = '' OR TRIM(name) = thread_id)
+                   AND (
+                        resolve_status = ''
+                        OR (resolve_status = 'error' AND resolved_at < ?2)
+                        OR (resolve_status = 'not_found' AND resolved_at < ?3)
+                   )
+                 ORDER BY last_message_ts DESC
+                 LIMIT 150",
+            )
+            .map_err(|e| format!("Prepare list_unresolved_threads failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![account_id, retry_err_before, retry_missing_before], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(|e| format!("Query list_unresolved_threads failed: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| format!("Read unresolved row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Persists resolved names/avatars for missing-name threads and marks remaining IDs with
+    /// negative-caching (`not_found` or `error`) so startups never repeatedly hammer endpoints.
+    pub fn apply_resolved_profiles(
+        &mut self,
+        account_id: &str,
+        thread_type: i32,
+        requested_ids: &[String],
+        resolved: &[ConversationSeed],
+        had_error: bool,
+        now_ms: i64,
+    ) -> Result<usize, String> {
+        if requested_ids.is_empty() && resolved.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin apply_resolved_profiles tx failed: {e}"))?;
+
+        let mut updated = 0usize;
+        let mut ok_ids: HashSet<&str> = HashSet::new();
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO conversations
-                        (account_id, thread_type, thread_id, name, avatar_url, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
-                        name = CASE
-                            WHEN excluded.thread_type = 0 AND excluded.thread_id = ?1 THEN 'Cloud của tôi'
-                            WHEN excluded.name != '' THEN excluded.name
-                            ELSE conversations.name
-                        END,
-                        avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE conversations.avatar_url END,
-                        updated_at = excluded.updated_at",
+                    "UPDATE conversations
+                     SET name = CASE WHEN ?4 != '' THEN ?4 ELSE name END,
+                         avatar_url = CASE WHEN ?5 != '' THEN ?5 ELSE avatar_url END,
+                         resolve_status = 'ok',
+                         resolved_at = ?6,
+                         updated_at = ?6
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                       AND NOT (thread_type = 0 AND thread_id = ?1)",
                 )
-                .map_err(|e| format!("Prepare upsert_conversations failed: {e}"))?;
-            for item in items {
-                if item.thread_id.trim().is_empty() {
+                .map_err(|e| format!("Prepare apply_resolved_profiles failed: {e}"))?;
+            for item in resolved {
+                let name = item.name.trim();
+                let tid = item.thread_id.trim();
+                if tid.is_empty() || tid == account_id || name.is_empty() || name == tid {
                     continue;
                 }
-                stmt.execute(params![
-                    account_id,
-                    item.thread_type,
-                    item.thread_id,
-                    item.name,
-                    item.avatar_url,
-                    now
-                ])
-                .map_err(|e| format!("Execute upsert_conversations failed: {e}"))?;
+                ok_ids.insert(item.thread_id.as_str());
+                updated += stmt
+                    .execute(params![
+                        account_id,
+                        thread_type,
+                        tid,
+                        name,
+                        item.avatar_url.trim(),
+                        now_ms
+                    ])
+                    .unwrap_or(0);
             }
         }
-        tx.commit().map_err(|e| format!("Commit upsert_conversations failed: {e}"))
+
+        let miss_status = if had_error { "error" } else { "not_found" };
+        {
+            let mut miss_stmt = tx
+                .prepare(
+                    "UPDATE conversations
+                     SET resolve_status = ?4, resolved_at = ?5
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                       AND (TRIM(name) = '' OR TRIM(name) = thread_id)",
+                )
+                .map_err(|e| format!("Prepare mark unresolved failed: {e}"))?;
+            for rid in requested_ids {
+                if !ok_ids.contains(rid.as_str()) {
+                    let _ = miss_stmt.execute(params![account_id, thread_type, rid, miss_status, now_ms]);
+                }
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Commit apply_resolved_profiles failed: {e}"))?;
+        Ok(updated)
     }
 
     /// Inserts a deduplicated message (`INSERT OR IGNORE`) and updates the conversation preview/unread counter.
@@ -677,6 +1093,36 @@ fn insert_message_in_tx(
         &raw_preview,
     );
 
+    let cli_trimmed = msg.cli_msg_id.trim();
+    if !cli_trimmed.is_empty() && cli_trimmed != "0" {
+        if msg.msg_id == cli_trimmed {
+            // Do not insert a client-ID fallback row if the authoritative global msg_id is already stored.
+            let has_global: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM messages
+                         WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                           AND cli_msg_id = ?4 AND msg_id != ?4
+                     )",
+                    params![account_id, msg.thread_type, msg.thread_id, cli_trimmed],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0;
+            if has_global {
+                return Ok(false);
+            }
+        } else {
+            // Upgrade any earlier client-ID fallback row cleanly when the authoritative global msg_id arrives.
+            let _ = tx.execute(
+                "DELETE FROM messages
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                   AND msg_id = ?4 AND cli_msg_id = ?4",
+                params![account_id, msg.thread_type, msg.thread_id, cli_trimmed],
+            );
+        }
+    }
+
     let inserted = tx
         .execute(
             "INSERT OR IGNORE INTO messages
@@ -732,8 +1178,13 @@ fn insert_message_in_tx(
 
     if inserted {
         let unread_delta = if count_unread && !msg.is_self { 1 } else { 0 };
-        let fallback_name = if msg.thread_type == 0 && !msg.is_self && !msg.sender_name.is_empty() {
-            msg.sender_name.as_str()
+        let candidate_name = msg.sender_name.trim();
+        let fallback_name = if msg.thread_type == 0
+            && !msg.is_self
+            && !candidate_name.is_empty()
+            && candidate_name != msg.thread_id.trim()
+        {
+            candidate_name
         } else {
             ""
         };
@@ -742,6 +1193,13 @@ fn insert_message_in_tx(
                 (account_id, thread_type, thread_id, name, last_message_preview, last_message_ts, unread_count, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
+                name = CASE
+                    WHEN (TRIM(conversations.name) = '' OR TRIM(conversations.name) = conversations.thread_id)
+                         AND excluded.name != ''
+                         AND NOT (conversations.thread_type = 0 AND conversations.thread_id = ?1)
+                    THEN excluded.name
+                    ELSE conversations.name
+                END,
                 last_message_preview = CASE
                     WHEN excluded.last_message_ts >= conversations.last_message_ts THEN excluded.last_message_preview
                     ELSE conversations.last_message_preview
@@ -801,7 +1259,8 @@ impl ChatStore {
             .conn
             .prepare(
                 "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
-                        last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms
+                        last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
+                        is_friend, resolve_status
                  FROM conversations
                  WHERE account_id = ?1
                    AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
@@ -811,21 +1270,7 @@ impl ChatStore {
             .map_err(|e| format!("Prepare list_conversations failed: {e}"))?;
 
         let rows = stmt
-            .query_map(params![account_id, q, like], |row| {
-                Ok(Conversation {
-                    thread_type: row.get(0)?,
-                    thread_id: row.get(1)?,
-                    name: row.get(2)?,
-                    avatar_url: row.get(3)?,
-                    last_message_preview: row.get(4)?,
-                    last_message_ts: row.get(5)?,
-                    unread_count: row.get(6)?,
-                    pinned: row.get::<_, i64>(7).unwrap_or(0) != 0,
-                    muted: row.get::<_, i64>(8).unwrap_or(0) != 0,
-                    archived: row.get::<_, i64>(9).unwrap_or(0) != 0,
-                    auto_delete_ms: row.get(10).unwrap_or(0),
-                })
-            })
+            .query_map(params![account_id, q, like], map_conversation_row)
             .map_err(|e| format!("Query list_conversations failed: {e}"))?;
 
         let mut out = Vec::new();
@@ -842,27 +1287,14 @@ impl ChatStore {
                 .conn
                 .query_row(
                     "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
-                            last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms
+                            last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
+                            is_friend, resolve_status
                      FROM conversations
                      WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?1
                        AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
                      LIMIT 1",
                     params![account_id, q, like],
-                    |row| {
-                        Ok(Conversation {
-                            thread_type: row.get(0)?,
-                            thread_id: row.get(1)?,
-                            name: row.get(2)?,
-                            avatar_url: row.get(3)?,
-                            last_message_preview: row.get(4)?,
-                            last_message_ts: row.get(5)?,
-                            unread_count: row.get(6)?,
-                            pinned: row.get::<_, i64>(7).unwrap_or(0) != 0,
-                            muted: row.get::<_, i64>(8).unwrap_or(0) != 0,
-                            archived: row.get::<_, i64>(9).unwrap_or(0) != 0,
-                            auto_delete_ms: row.get(10).unwrap_or(0),
-                        })
-                    },
+                    map_conversation_row,
                 )
                 .optional()
             {
@@ -1551,11 +1983,89 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         quote,
         attachments,
         reactions: Vec::new(),
+        ..Default::default()
     })
 }
 
 /// Formats conversation sidebar preview with sender prefix for self (`"Bạn: ..."`)
 /// or group messages (`"{sender_name}: ..."`), returning `preview` unchanged for 1:1 peer texts.
+fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
+    Ok(Conversation {
+        thread_type: row.get(0)?,
+        thread_id: row.get(1)?,
+        name: row.get(2)?,
+        avatar_url: row.get(3)?,
+        last_message_preview: row.get(4)?,
+        last_message_ts: row.get(5)?,
+        unread_count: row.get(6)?,
+        pinned: row.get::<_, i64>(7).unwrap_or(0) != 0,
+        muted: row.get::<_, i64>(8).unwrap_or(0) != 0,
+        archived: row.get::<_, i64>(9).unwrap_or(0) != 0,
+        auto_delete_ms: row.get(10).unwrap_or(0),
+        is_friend: row.get::<_, Option<i64>>(11).ok().flatten().map(|v| v != 0),
+        resolve_status: row.get::<_, String>(12).unwrap_or_default(),
+    })
+}
+
+fn upsert_conversation_seeds_tx(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    items: &[ConversationSeed],
+    friend_override: Option<(bool, i64)>,
+    now: i64,
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx
+        .prepare(
+            "INSERT INTO conversations
+                (account_id, thread_type, thread_id, name, avatar_url, updated_at, is_friend, friend_checked_at, resolve_status, resolved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?4 != '' THEN 'ok' ELSE '' END, CASE WHEN ?4 != '' THEN ?6 ELSE 0 END)
+             ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
+                name = CASE
+                    WHEN excluded.thread_type = 0 AND excluded.thread_id = ?1 THEN 'Cloud của tôi'
+                    WHEN excluded.name != '' THEN excluded.name
+                    ELSE conversations.name
+                END,
+                avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE conversations.avatar_url END,
+                is_friend = CASE
+                    WHEN excluded.thread_type = 0 AND excluded.thread_id = ?1 THEN NULL
+                    WHEN ?7 IS NOT NULL AND conversations.friend_checked_at <= ?8 THEN ?7
+                    ELSE conversations.is_friend
+                END,
+                friend_checked_at = CASE
+                    WHEN ?7 IS NOT NULL AND conversations.friend_checked_at <= ?8 THEN ?8
+                    ELSE conversations.friend_checked_at
+                END,
+                resolve_status = CASE WHEN excluded.name != '' THEN 'ok' ELSE conversations.resolve_status END,
+                resolved_at = CASE WHEN excluded.name != '' THEN ?6 ELSE conversations.resolved_at END,
+                updated_at = excluded.updated_at",
+        )
+        .map_err(|e| format!("Prepare upsert_conversation_seeds_tx failed: {e}"))?;
+
+    let is_friend_val: Option<i32> = friend_override.map(|(f, _)| i32::from(f));
+    let checked_at_val: i64 = friend_override.map(|(_, ts)| ts).unwrap_or(0);
+    for item in items {
+        let tid = item.thread_id.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        stmt.execute(params![
+            account_id,
+            item.thread_type,
+            tid,
+            item.name,
+            item.avatar_url,
+            now,
+            is_friend_val,
+            checked_at_val
+        ])
+        .map_err(|e| format!("Execute upsert_conversation_seeds_tx failed: {e}"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn format_conversation_preview(
     thread_type: i32,
     is_self: bool,

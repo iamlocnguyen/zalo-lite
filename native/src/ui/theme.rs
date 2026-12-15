@@ -34,28 +34,28 @@ impl ThemeMode {
 pub struct UiPreferences {
     #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub mute_notif_sound: bool,
 }
 
-/// Loads `ui_prefs.json` from `data_dir`, falling back to `ThemeMode::Light` if missing or malformed.
+/// Loads `ui_prefs.json` from `data_dir`, falling back to defaults if missing or malformed.
 /// Strips any optional UTF-8 BOM (`\u{feff}`) so hand-edited files from Windows tools parse cleanly.
-pub fn load_theme_mode(data_dir: &Path) -> ThemeMode {
+pub fn load_ui_prefs(data_dir: &Path) -> UiPreferences {
     let path = data_dir.join("ui_prefs.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
-        return ThemeMode::Light;
+        return UiPreferences::default();
     };
     let clean = raw.trim_start_matches('\u{feff}').trim();
-    serde_json::from_str::<UiPreferences>(clean)
-        .map(|p| p.theme)
-        .unwrap_or(ThemeMode::Light)
+    serde_json::from_str::<UiPreferences>(clean).unwrap_or_default()
 }
 
-/// Saves `ThemeMode` atomically to `<data_dir>/ui_prefs.json` via a `.part` staging file.
-pub fn save_theme_mode(data_dir: &Path, mode: ThemeMode) -> Result<(), String> {
+/// Saves [`UiPreferences`] atomically to `<data_dir>/ui_prefs.json` via a `.part` staging file.
+pub fn save_ui_prefs(data_dir: &Path, prefs: &UiPreferences) -> Result<(), String> {
     std::fs::create_dir_all(data_dir)
         .map_err(|e| format!("Không tạo được thư mục cài đặt giao diện: {e}"))?;
     let path = data_dir.join("ui_prefs.json");
     let tmp = data_dir.join("ui_prefs.json.part");
-    let json = serde_json::to_string_pretty(&UiPreferences { theme: mode })
+    let json = serde_json::to_string_pretty(prefs)
         .map_err(|e| format!("Lỗi tuần tự hóa cài đặt giao diện: {e}"))?;
     std::fs::write(&tmp, json)
         .map_err(|e| format!("Không ghi được cài đặt giao diện: {e}"))?;
@@ -65,6 +65,18 @@ pub fn save_theme_mode(data_dir: &Path, mode: ThemeMode) -> Result<(), String> {
     std::fs::rename(&tmp, &path)
         .map_err(|e| format!("Không lưu được cài đặt giao diện: {e}"))?;
     Ok(())
+}
+
+/// Loads `ThemeMode` from `ui_prefs.json`, falling back to `ThemeMode::Light` if missing or malformed.
+pub fn load_theme_mode(data_dir: &Path) -> ThemeMode {
+    load_ui_prefs(data_dir).theme
+}
+
+/// Saves `ThemeMode` atomically to `<data_dir>/ui_prefs.json` while preserving other UI preferences.
+pub fn save_theme_mode(data_dir: &Path, mode: ThemeMode) -> Result<(), String> {
+    let mut prefs = load_ui_prefs(data_dir);
+    prefs.theme = mode;
+    save_ui_prefs(data_dir, &prefs)
 }
 
 /// Complete semantic color palette for a single theme mode.
@@ -301,53 +313,81 @@ pub fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
     ctx.set_style(style);
 }
 
-/// Draws a smooth circular initial avatar via `Painter` with deterministic color and optional status dot.
-/// Uses 0 GPU textures; `ring_bg` is used to paint the cutout ring behind the status indicator.
-pub fn draw_avatar(
+/// Draws a circular avatar supporting a real cached `TextureHandle`, Zalo's personal
+/// `"Cloud của tôi"` blue cloud badge, or a deterministic initial circle fallback.
+pub fn draw_avatar_ex(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     name: &str,
     size: f32,
     is_group: bool,
+    is_cloud: bool,
+    tex: Option<&egui::TextureHandle>,
     online: Option<bool>,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let mut hash: usize = 0;
-    for b in name.bytes() {
-        hash = hash.wrapping_mul(31).wrapping_add(b as usize);
-    }
-    let bg = AVATAR_PALETTE[hash % AVATAR_PALETTE.len()];
     let painter = ui.painter();
-    painter.circle_filled(rect.center(), size * 0.5, bg);
 
-    if is_group {
-        // Subtle inner ring distinguishes group avatars cleanly at a glance.
-        painter.circle_stroke(
+    if is_cloud {
+        painter.circle_filled(rect.center(), size * 0.5, p.nav_blue);
+        crate::ui::icons::paint_icon(
+            painter,
             rect.center(),
-            size * 0.5 - 1.5,
-            egui::Stroke::new(1.2_f32, egui::Color32::from_white_alpha(85)),
+            size * 0.52,
+            crate::ui::icons::Icon::Cloud,
+            egui::Color32::WHITE,
+        );
+        return resp;
+    }
+
+    if let Some(t) = tex {
+        ui.put(
+            rect,
+            egui::Image::new((t.id(), rect.size())).corner_radius(size * 0.5),
+        );
+        ui.painter().circle_stroke(
+            rect.center(),
+            size * 0.5 - 0.5,
+            egui::Stroke::new(1.0_f32, p.border_soft),
+        );
+    } else {
+        let mut hash: usize = 0;
+        for b in name.bytes() {
+            hash = hash.wrapping_mul(31).wrapping_add(b as usize);
+        }
+        let bg = AVATAR_PALETTE[hash % AVATAR_PALETTE.len()];
+        painter.circle_filled(rect.center(), size * 0.5, bg);
+
+        if is_group {
+            // Subtle inner ring distinguishes group avatars cleanly at a glance.
+            painter.circle_stroke(
+                rect.center(),
+                size * 0.5 - 1.5,
+                egui::Stroke::new(1.2_f32, egui::Color32::from_white_alpha(85)),
+            );
+        }
+
+        let initial = name
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| if is_group { "N".to_string() } else { "Z".to_string() });
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial,
+            egui::FontId::proportional(size * 0.42),
+            egui::Color32::WHITE,
         );
     }
-
-    let initial = name
-        .trim()
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| if is_group { "N".to_string() } else { "Z".to_string() });
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        egui::FontId::proportional(size * 0.42),
-        egui::Color32::WHITE,
-    );
 
     if let Some(is_on) = online {
         let dot_r = (size * 0.14).clamp(3.5, 6.0);
         let dot_pos = egui::pos2(rect.right() - dot_r, rect.bottom() - dot_r);
-        painter.circle_filled(dot_pos, dot_r + 1.5, p.sidebar);
-        painter.circle_filled(dot_pos, dot_r, if is_on { p.online } else { p.muted });
+        ui.painter().circle_filled(dot_pos, dot_r + 1.5, p.sidebar);
+        ui.painter()
+            .circle_filled(dot_pos, dot_r, if is_on { p.online } else { p.muted });
     }
     resp
 }
@@ -462,4 +502,26 @@ pub fn badge_pill(ui: &mut egui::Ui, text: &str, bg: egui::Color32) {
                 egui::RichText::new(text).size(10.5).strong(),
             );
         });
+}
+
+/// Folds Vietnamese diacritics and `đ`/`Đ` to lowercase ASCII for accent-insensitive search.
+/// Keeps ASCII characters unchanged so `"nguyen"` matches `"Nguyễn"` with zero external crates.
+pub fn fold_vietnamese_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars().flat_map(|c| c.to_lowercase()) {
+        let mapped = match ch {
+            'á' | 'à' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ấ'
+            | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+            'đ' => 'd',
+            'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => 'e',
+            'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+            'ó' | 'ò' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ'
+            | 'ờ' | 'ở' | 'ỡ' | 'ợ' => 'o',
+            'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => 'u',
+            'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
 }

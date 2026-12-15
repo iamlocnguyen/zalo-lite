@@ -21,13 +21,30 @@ pub fn fetch_all_groups(agent: &ureq::Agent, session: &ZaloSession) -> Result<Ve
     if group_ids.is_empty() {
         return Ok(Vec::new());
     }
+    fetch_groups_by_ids(agent, session, &group_ids)
+}
 
+/// Fetches group names and avatars for explicit `group_ids` in batches of 20 via `getmg-v2`.
+pub fn fetch_groups_by_ids(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_ids: &[String],
+) -> Result<Vec<ConversationSeed>, String> {
+    if group_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let info_url = format!("{}/api/group/getmg-v2", session.service_url("group")?);
     let mut out = Vec::new();
     for chunk in group_ids.chunks(20) {
         let mut map = serde_json::Map::new();
         for id in chunk {
-            map.insert(id.clone(), json!(0));
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                map.insert(trimmed.to_string(), json!(0));
+            }
+        }
+        if map.is_empty() {
+            continue;
         }
         let payload = json!({ "gridVerMap": Value::Object(map).to_string() });
         if let Ok(info_data) = call_zalo_api(agent, session, "POST", &info_url, &[], Some(&payload)) {
@@ -36,20 +53,25 @@ pub fn fetch_all_groups(agent: &ureq::Agent, session: &ZaloSession) -> Result<Ve
                     let name = ginfo
                         .get("name")
                         .and_then(|v| v.as_str())
-                        .unwrap_or(gid)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != gid)
+                        .unwrap_or("")
                         .to_string();
                     let avatar = ginfo
                         .get("avt")
                         .or_else(|| ginfo.get("fullAvt"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
+                        .trim()
                         .to_string();
-                    out.push(ConversationSeed {
-                        thread_type: 1,
-                        thread_id: gid.clone(),
-                        name,
-                        avatar_url: avatar,
-                    });
+                    if !name.is_empty() || !avatar.is_empty() {
+                        out.push(ConversationSeed {
+                            thread_type: 1,
+                            thread_id: gid.clone(),
+                            name,
+                            avatar_url: avatar,
+                        });
+                    }
                 }
             }
         }
@@ -106,39 +128,18 @@ pub fn fetch_group_members(
         return Ok(Vec::new());
     }
 
-    let profile_url = format!("{}/api/social/friend/getprofiles/v2", session.service_url("profile")?);
-    let mut members = Vec::new();
-    for chunk in member_ids.chunks(50) {
-        let formatted: Vec<String> = chunk
-            .iter()
-            .map(|id| if id.contains('_') { id.clone() } else { format!("{id}_0") })
-            .collect();
-        let payload = json!({
-            "phonebook_version": session.phonebook_ver,
-            "friend_pversion_map": formatted,
-            "avatar_size": 120,
-            "language": session.language,
-            "show_online_status": 0,
-            "imei": session.imei,
-        });
-        if let Ok(prof_data) = call_zalo_api(agent, session, "POST", &profile_url, &[], Some(&payload)) {
-            if let Some(changed) = prof_data.get("changed_profiles").and_then(|v| v.as_object()) {
-                for (uid_key, prof) in changed {
-                    let uid = uid_key.split('_').next().unwrap_or(uid_key).to_string();
-                    let name = prof
-                        .get("displayName")
-                        .or_else(|| prof.get("zaloName"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&uid)
-                        .to_string();
-                    members.push(GroupMember {
-                        user_id: uid,
-                        display_name: name,
-                    });
-                }
-            }
-        }
-    }
+    let seeds = super::friends::fetch_profiles_by_ids(agent, session, &member_ids)?;
+    let members = seeds
+        .into_iter()
+        .map(|s| GroupMember {
+            display_name: if s.name.is_empty() {
+                s.thread_id.clone()
+            } else {
+                s.name
+            },
+            user_id: s.thread_id,
+        })
+        .collect();
     Ok(members)
 }
 

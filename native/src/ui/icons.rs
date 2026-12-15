@@ -31,6 +31,12 @@ pub enum Icon {
     UsersPlus,
     ZoomIn,
     ZoomOut,
+    ChevronLeft,
+    ChevronRight,
+    ArrowDown,
+    Check,
+    Clock,
+    AlertCircle,
 }
 
 /// Paints a crisp vector icon centered at `center` within a square of side `size`.
@@ -228,6 +234,33 @@ pub fn paint_icon(
             painter.circle_stroke(p(-1.0, -1.0), 4.4 * s, stroke);
             painter.line_segment([p(2.2, 2.2), p(5.6, 5.6)], stroke);
             painter.line_segment([p(-2.8, -1.0), p(0.8, -1.0)], stroke);
+        }
+        Icon::ChevronLeft => {
+            painter.line_segment([p(2.2, -4.5), p(-2.4, 0.0)], stroke);
+            painter.line_segment([p(-2.4, 0.0), p(2.2, 4.5)], stroke);
+        }
+        Icon::ChevronRight => {
+            painter.line_segment([p(-2.2, -4.5), p(2.4, 0.0)], stroke);
+            painter.line_segment([p(2.4, 0.0), p(-2.2, 4.5)], stroke);
+        }
+        Icon::ArrowDown => {
+            painter.line_segment([p(0.0, -5.0), p(0.0, 4.6)], stroke);
+            painter.line_segment([p(-3.8, 1.0), p(0.0, 4.8)], stroke);
+            painter.line_segment([p(3.8, 1.0), p(0.0, 4.8)], stroke);
+        }
+        Icon::Check => {
+            painter.line_segment([p(-4.6, 0.4), p(-1.4, 3.6)], stroke);
+            painter.line_segment([p(-1.4, 3.6), p(4.8, -3.4)], stroke);
+        }
+        Icon::Clock => {
+            painter.circle_stroke(center, 5.4 * s, stroke);
+            painter.line_segment([p(0.0, -2.8), p(0.0, 0.4)], stroke);
+            painter.line_segment([p(0.0, 0.4), p(2.5, 1.8)], stroke);
+        }
+        Icon::AlertCircle => {
+            painter.circle_stroke(center, 5.4 * s, stroke);
+            painter.line_segment([p(0.0, -2.8), p(0.0, 1.0)], stroke);
+            painter.circle_filled(p(0.0, 3.2), 0.9 * s, color);
         }
     }
 }

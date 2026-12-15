@@ -263,6 +263,26 @@ pub fn is_self_id_with_aliases(id: &str, own_uid: &str, self_aliases: &[String])
         || self_aliases.iter().any(|a| !a.is_empty() && a == trimmed)
 }
 
+/// Normalizes local SQLite/UI conversation IDs by collapsing any 1-on-1 self alias
+/// (such as `send2me_id`) onto `own_uid`, leaving group IDs untouched.
+pub fn canonical_thread_id(
+    thread_type: i32,
+    thread_id: &str,
+    own_uid: &str,
+    self_aliases: &[String],
+) -> String {
+    let trimmed = thread_id.trim();
+    if thread_type == 0
+        && !own_uid.trim().is_empty()
+        && !trimmed.is_empty()
+        && is_self_id_with_aliases(trimmed, own_uid, self_aliases)
+    {
+        own_uid.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 impl ZaloSession {
     /// Returns `true` when `id` matches `"0"`, `self.uid`, or any discovered `send2me` alias.
     pub fn is_self_alias(&self, id: &str) -> bool {

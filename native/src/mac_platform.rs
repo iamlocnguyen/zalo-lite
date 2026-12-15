@@ -1,31 +1,3 @@
-//! macOS implementations for memory trimming and Desktop aliases.
-use std::path::Path;
-use std::process::Command;
+//! macOS implementation for memory trimming parity.
 
 pub fn trim_current_process() {}
-
-/// Creates a Finder alias to the containing `.app` bundle on the Desktop.
-pub fn create_desktop_shortcut(_project_root: &Path) -> Result<String, String> {
-    let executable = std::env::current_exe()
-        .map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?;
-    let app_bundle = executable
-        .ancestors()
-        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
-        .ok_or_else(|| "Ứng dụng chưa được chạy từ gói Zalo Lite.app.".to_string())?;
-
-    let path = app_bundle.to_string_lossy();
-    let escaped_path = path.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!(
-        "tell application \"Finder\" to make new alias file at desktop to (POSIX file \"{escaped_path}\") with properties {{name:\"Zalo Lite\"}}"
-    );
-    let output = Command::new("osascript")
-        .args(["-e", &script])
-        .output()
-        .map_err(|e| format!("Không chạy được AppleScript tạo alias: {e}"))?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Tạo alias Desktop thất bại: {}", error.trim()));
-    }
-
-    Ok(format!("{} (alias)", app_bundle.display()))
-}

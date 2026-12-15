@@ -93,6 +93,8 @@ pub fn notify_global(
 
 pub fn update_tray_tooltip(_tip: &str) {}
 
+pub fn flash_main_window() {}
+
 fn escape_applescript(input: &str) -> String {
     input
         .replace('\\', "\\\\")

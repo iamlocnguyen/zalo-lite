@@ -61,3 +61,23 @@ pub fn read_clipboard_image() -> Result<Option<ClipboardImage>, String> {
         height,
     }))
 }
+
+/// Writes an RGBA8 image into the macOS system clipboard.
+pub fn write_clipboard_image(rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Kích thước ảnh quá lớn.".to_string())?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err("Dữ liệu ảnh không hợp lệ để sao chép.".to_string());
+    }
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("Không mở được clipboard: {e}"))?;
+    clipboard
+        .set_image(arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: std::borrow::Cow::Borrowed(rgba),
+        })
+        .map_err(|e| format!("Không sao chép được ảnh vào clipboard: {e}"))
+}

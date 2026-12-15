@@ -11,7 +11,7 @@ use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
 use chrono::{Local, TimeZone};
 use egui;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Formats a Unix timestamp (seconds or milliseconds) as `dd/mm HH:MM` in local time for drawer cards.
@@ -128,9 +128,11 @@ pub enum DrawerAction {
     CreateReminder(String),
     RemoveReminder(String),
     ChangeFriendAlias(String),
+    SendFriendRequest(String),
     RemoveFriend(String),
     SetBlockUser(String, bool),
     OpenLightbox(String),
+    FetchAvatar(String),
 }
 
 /// Renders the collapsible right-side Conversation Info Drawer and returns any user actions.
@@ -142,8 +144,10 @@ pub fn render_info_drawer(
     members: &[GroupMember],
     friends: &[Conversation],
     own_id: &str,
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
 ) -> Vec<DrawerAction> {
     let mut actions = Vec::new();
+    let mut queued_avatars: HashSet<String> = HashSet::new();
     if !state.open {
         return actions;
     }
@@ -211,9 +215,18 @@ pub fn render_info_drawer(
 
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 match state.tab {
-                    DrawerTab::Info => {
-                        render_info_tab(ui, p, state, conv, members, friends, own_id, &mut actions)
-                    }
+                    DrawerTab::Info => render_info_tab(
+                        ui,
+                        p,
+                        state,
+                        conv,
+                        members,
+                        friends,
+                        own_id,
+                        avatar_cache,
+                        &mut queued_avatars,
+                        &mut actions,
+                    ),
                     DrawerTab::Media => render_media_tab(ui, p, state, &mut actions),
                     DrawerTab::Board => render_board_tab(ui, p, state, conv, &mut actions),
                 }
@@ -221,6 +234,23 @@ pub fn render_info_drawer(
         });
 
     actions
+}
+
+fn queue_drawer_avatar<'a>(
+    url: &str,
+    avatar_cache: &'a HashMap<String, egui::TextureHandle>,
+    queued: &mut HashSet<String>,
+    actions: &mut Vec<DrawerAction>,
+) -> Option<&'a egui::TextureHandle> {
+    if url.starts_with("https://") {
+        if let Some(tex) = avatar_cache.get(url) {
+            return Some(tex);
+        }
+        if queued.insert(url.to_string()) {
+            actions.push(DrawerAction::FetchAvatar(url.to_string()));
+        }
+    }
+    None
 }
 
 fn render_info_tab(
@@ -231,16 +261,34 @@ fn render_info_tab(
     members: &[GroupMember],
     friends: &[Conversation],
     own_id: &str,
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
+    queued_avatars: &mut HashSet<String>,
     actions: &mut Vec<DrawerAction>,
 ) {
     // Profile header card
     theme::card_frame(p).show(ui, |ui| {
         ui.vertical_centered(|ui| {
-            theme::draw_avatar(ui, p, &conv.name, 52.0, conv.thread_type == 1, None);
+            let is_cloud = conv.is_personal_cloud(own_id);
+            let conv_disp = conv.display_name(own_id);
+            let av_tex = if is_cloud {
+                None
+            } else {
+                queue_drawer_avatar(&conv.avatar_url, avatar_cache, queued_avatars, actions)
+            };
+            theme::draw_avatar_ex(
+                ui,
+                p,
+                &conv_disp,
+                52.0,
+                conv.thread_type == 1,
+                is_cloud,
+                av_tex,
+                None,
+            );
             ui.add_space(6.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(&conv.name)
+                    egui::RichText::new(conv_disp.as_ref())
                         .strong()
                         .size(15.0)
                         .color(p.text),
@@ -251,6 +299,11 @@ fn render_info_tab(
                 ui.colored_label(
                     p.subtext,
                     egui::RichText::new("Lưu trữ cá nhân").small(),
+                );
+            } else if conv.is_confirmed_stranger(own_id) {
+                ui.colored_label(
+                    p.warn,
+                    egui::RichText::new("Người lạ • Chưa kết bạn").small(),
                 );
             }
             ui.horizontal(|ui| {
@@ -437,9 +490,10 @@ fn render_info_tab(
                 .take(15)
             {
                 shown += 1;
+                let f_disp = f.display_name(own_id);
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::Label::new(egui::RichText::new(&f.name).small()).truncate(),
+                        egui::Label::new(egui::RichText::new(f_disp.as_ref()).small()).truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::pill_tab(ui, p, false, "+ Thêm").clicked() {
@@ -501,7 +555,18 @@ fn render_info_tab(
         for m in filtered_members.iter().take(40) {
             let is_self_member = !own_id.is_empty() && m.user_id == own_id;
             ui.horizontal(|ui| {
-                theme::draw_avatar(ui, p, &m.display_name, 22.0, false, None);
+                let m_av_url = friends
+                    .iter()
+                    .find(|c| c.thread_type == 0 && c.thread_id == m.user_id)
+                    .map(|c| c.avatar_url.as_str())
+                    .unwrap_or("");
+                let m_av_tex = queue_drawer_avatar(
+                    m_av_url,
+                    avatar_cache,
+                    queued_avatars,
+                    actions,
+                );
+                theme::draw_avatar_ex(ui, p, &m.display_name, 22.0, false, false, m_av_tex, None);
                 ui.add(
                     egui::Label::new(egui::RichText::new(&m.display_name).small()).truncate(),
                 );
@@ -589,6 +654,21 @@ fn render_info_tab(
                 });
             });
         }
+    } else if conv.is_confirmed_stranger(own_id) {
+        ui.label(
+            egui::RichText::new("Kết nối & An toàn")
+                .strong()
+                .color(p.text),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if theme::primary_button(ui, p, "Kết bạn").clicked() {
+                actions.push(DrawerAction::SendFriendRequest(conv.thread_id.clone()));
+            }
+            if theme::secondary_button(ui, p, "Chặn").clicked() {
+                actions.push(DrawerAction::SetBlockUser(conv.thread_id.clone(), true));
+            }
+        });
     } else if !conv.is_personal_cloud(own_id) {
         // 1:1 Friend management section (hidden for personal "Cloud của tôi")
         ui.label(

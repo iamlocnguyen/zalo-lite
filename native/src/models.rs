@@ -1,5 +1,6 @@
 //! Shared serde data models mirroring the JSON payloads of `src/server.js`.
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Active Zalo account profile returned by backend.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -53,6 +54,10 @@ pub struct Conversation {
     pub archived: bool,
     #[serde(default)]
     pub auto_delete_ms: i64,
+    #[serde(default)]
+    pub is_friend: Option<bool>,
+    #[serde(default)]
+    pub resolve_status: String,
 }
 
 impl Conversation {
@@ -63,9 +68,38 @@ impl Conversation {
         self.thread_type == 0 && !uid.is_empty() && self.thread_id == uid
     }
 
-    /// Returns `true` for 1-on-1 peer conversations excluding the user's own personal Cloud.
+    /// Returns `true` when the stored `name` is a real resolved title (not empty and not the raw numeric ID).
+    pub fn has_resolved_name(&self) -> bool {
+        let trimmed = self.name.trim();
+        !trimmed.is_empty() && trimmed != self.thread_id.trim()
+    }
+
+    /// Returns a Zalo PC-friendly display name that never exposes raw 19-digit numeric IDs
+    /// when a stranger or Official Account profile has not been resolved yet.
+    pub fn display_name(&self, own_uid: &str) -> Cow<'_, str> {
+        if self.is_personal_cloud(own_uid) {
+            return Cow::Borrowed("Cloud của tôi");
+        }
+        if self.has_resolved_name() {
+            return Cow::Borrowed(self.name.trim());
+        }
+        if self.thread_type == 1 {
+            Cow::Borrowed("Nhóm Zalo")
+        } else if self.resolve_status == "not_found" {
+            Cow::Borrowed("Tài khoản Zalo")
+        } else {
+            Cow::Borrowed("Người dùng Zalo")
+        }
+    }
+
+    /// Returns `true` for confirmed friends (`is_friend == Some(true)`) excluding personal Cloud.
     pub fn is_friend_peer(&self, own_uid: &str) -> bool {
-        self.thread_type == 0 && !self.is_personal_cloud(own_uid)
+        self.thread_type == 0 && !self.is_personal_cloud(own_uid) && self.is_friend == Some(true)
+    }
+
+    /// Returns `true` when this 1-on-1 thread is confirmed not to be in the user's friend list.
+    pub fn is_confirmed_stranger(&self, own_uid: &str) -> bool {
+        self.thread_type == 0 && !self.is_personal_cloud(own_uid) && self.is_friend == Some(false)
     }
 }
 
@@ -109,6 +143,15 @@ pub struct AttachmentItem {
     pub text: String,
 }
 
+/// Local UI delivery state for optimistic outbound messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeliveryStatus {
+    #[default]
+    Sent,
+    Sending,
+    Failed,
+}
+
 /// Normalized chat message.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +188,27 @@ pub struct ChatMessage {
     pub attachments: Vec<AttachmentItem>,
     #[serde(default)]
     pub reactions: Vec<ReactionCount>,
+    #[serde(skip)]
+    pub delivery: DeliveryStatus,
+    #[serde(skip)]
+    pub client_msg_id: Option<String>,
+    #[serde(skip)]
+    pub send_error: Option<String>,
+    /// Lightweight sticker metadata preserved on optimistic sticker bubbles for one-click retry.
+    #[serde(skip)]
+    pub sticker_meta: Option<StickerItem>,
+}
+
+/// Owned payload returned only when an optimistic image/file upload fails so the user can retry
+/// without keeping multi-megabyte buffers inside `ChatMessage` during normal sends.
+#[derive(Debug, Clone)]
+pub enum FailedMediaPayload {
+    ImageBytes {
+        file_name: String,
+        bytes: Vec<u8>,
+        caption: String,
+    },
+    FilePath(std::path::PathBuf),
 }
 
 /// Cached group member used for `@tag` autocomplete and sender name display.
@@ -363,6 +427,8 @@ pub struct OwnProfile {
     pub bio: String,
     #[serde(default)]
     pub phone: String,
+    #[serde(default)]
+    pub avatar: String,
 }
 
 /// Zalo privacy settings DTO returned by `GET /api/account/settings`.
@@ -472,6 +538,37 @@ pub enum UiEvent {
     ImageLoadFailed {
         url: String,
     },
+    AvatarLoaded {
+        url: String,
+        size: [usize; 2],
+        rgba: Vec<u8>,
+    },
+    AvatarLoadFailed {
+        url: String,
+    },
+    SendTextDone {
+        client_msg_id: String,
+        thread_type: i32,
+        thread_id: String,
+        result: Result<ChatMessage, String>,
+    },
+    /// Completion event for optimistic sticker, pasted-image, or dropped-file sends.
+    SendMediaDone {
+        client_msg_id: String,
+        thread_type: i32,
+        thread_id: String,
+        result: Result<ChatMessage, String>,
+        retry_payload: Option<FailedMediaPayload>,
+    },
+    QuoteTargetResolved {
+        thread_type: i32,
+        thread_id: String,
+        msg_id: String,
+        ts: Option<i64>,
+    },
+    ImageBytesForCopy {
+        result: Result<(Vec<u8>, u32, u32), String>,
+    },
     LightboxImageLoaded {
         url: String,
         size: [usize; 2],
@@ -497,20 +594,6 @@ pub enum UiEvent {
         thread_type: i32,
         thread_id: String,
         paths: Vec<std::path::PathBuf>,
-    },
-    RestoreDraft {
-        thread_type: i32,
-        thread_id: String,
-        text: String,
-    },
-    RestorePasteImage {
-        thread_type: i32,
-        thread_id: String,
-        file_name: String,
-        mime: String,
-        width: u32,
-        height: u32,
-        bytes: Vec<u8>,
     },
     SyncProgress(Option<String>),
     SharedMedia {

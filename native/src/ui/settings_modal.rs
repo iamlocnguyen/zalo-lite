@@ -55,7 +55,6 @@ pub enum SettingsAction {
     SyncContacts,
     SyncAllMessages,
     RefreshLabels,
-    CreateDesktopShortcut,
     ToggleNotifSound(bool),
     ChangeTheme(ThemeMode),
     CheckForUpdates,
@@ -74,6 +73,7 @@ pub fn render_settings_modal(
     quick_messages: &[QuickMessageItem],
     mute_notif_sound: bool,
     update_status: &UpdateUiStatus,
+    own_avatar_tex: Option<&egui::TextureHandle>,
 ) -> Vec<SettingsAction> {
     let mut actions = Vec::new();
     if !state.open {
@@ -139,7 +139,16 @@ pub fn render_settings_modal(
                     if let Some(prof) = &state.profile {
                         theme::card_frame(p).show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                theme::draw_avatar(ui, p, &prof.name, 46.0, false, Some(true));
+                                theme::draw_avatar_ex(
+                                    ui,
+                                    p,
+                                    &prof.name,
+                                    46.0,
+                                    false,
+                                    false,
+                                    own_avatar_tex,
+                                    Some(true),
+                                );
                                 ui.add_space(6.0);
                                 ui.vertical(|ui| {
                                     ui.label(
@@ -415,9 +424,6 @@ pub fn render_settings_modal(
                         }
                         if theme::secondary_button(ui, p, "Tải nhãn Phân loại").clicked() {
                             actions.push(SettingsAction::RefreshLabels);
-                        }
-                        if theme::secondary_button(ui, p, "Tạo shortcut ra Desktop").clicked() {
-                            actions.push(SettingsAction::CreateDesktopShortcut);
                         }
                     });
                     ui.add_space(10.0);

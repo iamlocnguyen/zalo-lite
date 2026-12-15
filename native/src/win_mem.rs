@@ -354,51 +354,12 @@ pub fn ensure_desktop_shortcut(target_exe: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Creates or overwrites `Zalo Lite.lnk` on the user's Windows Desktop pointing to the canonical
-/// installation executable (if present) or the current executable.
-///
-/// # Arguments
-/// * `_project_root` - Retained for cross-platform signature parity with `mac_platform.rs`.
-///
-/// # Errors
-/// Returns an error string if the shortcut cannot be created or saved.
-pub fn create_desktop_shortcut(_project_root: &Path) -> Result<String, String> {
-    let canonical = crate::zalo::dpapi::install_dir().join("ZaloLite.exe");
-    let target = if !cfg!(debug_assertions) && canonical.is_file() {
-        canonical
-    } else {
-        std::env::current_exe()
-            .map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?
-    };
-    let workdir = target.parent().unwrap_or_else(|| Path::new("."));
-    let path = match ensure_desktop_shortcut_com_force(&target, workdir) {
-        Ok(p) => p,
-        Err(com_err) => {
-            crate::append_error_log(
-                "shortcut",
-                &format!("Win32 COM force shortcut failed ({com_err}); falling back to PowerShell"),
-            );
-            PathBuf::from(run_shortcut_powershell(&target, workdir, true, true)?)
-        }
-    };
-    Ok(path.to_string_lossy().into_owned())
-}
-
 fn ensure_desktop_shortcut_com(target_exe: &Path, workdir: &Path) -> Result<PathBuf, String> {
     let desktop = get_desktop_directory()?;
     let shortcut_path = desktop.join("Zalo Lite.lnk");
     if com_shortcut_matches(&shortcut_path, target_exe, workdir).unwrap_or(false) {
         return Ok(shortcut_path);
     }
-    let existed = shortcut_path.exists();
-    com_write_shortcut(&shortcut_path, target_exe, workdir)?;
-    notify_shell_shortcut_changed(&shortcut_path, existed);
-    Ok(shortcut_path)
-}
-
-fn ensure_desktop_shortcut_com_force(target_exe: &Path, workdir: &Path) -> Result<PathBuf, String> {
-    let desktop = get_desktop_directory()?;
-    let shortcut_path = desktop.join("Zalo Lite.lnk");
     let existed = shortcut_path.exists();
     com_write_shortcut(&shortcut_path, target_exe, workdir)?;
     notify_shell_shortcut_changed(&shortcut_path, existed);

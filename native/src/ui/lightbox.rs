@@ -1,4 +1,4 @@
-//! In-app Image Lightbox modal with zoom and Save-to-Disk (`rfd`).
+//! In-app Image Lightbox modal with zoom, conversation prev/next browsing, copy, and Save-to-Disk (`rfd`).
 //! Immediately drops the full-resolution `TextureHandle` and raw bytes on close
 //! so GPU/RAM returns to baseline (<130 MB target).
 use crate::ui::icons::{self, Icon};
@@ -36,6 +36,14 @@ impl LightboxState {
     }
 }
 
+/// Action emitted by [`render_lightbox`] back to `ZaloLiteApp`.
+pub enum LightboxAction {
+    Prev,
+    Next,
+    CopyBytes(Vec<u8>),
+    Toast(String),
+}
+
 fn guess_image_filename(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         "zalo_image.png"
@@ -48,20 +56,31 @@ fn guess_image_filename(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Renders the full-size Image Lightbox window. Returns an optional toast message on save.
+/// Renders the full-size Image Lightbox window with zoom, copy, save, and prev/next navigation.
 pub fn render_lightbox(
     ctx: &egui::Context,
     p: &ThemePalette,
     state: &mut LightboxState,
-) -> Option<String> {
+    nav_pos: Option<(usize, usize)>,
+) -> Vec<LightboxAction> {
+    let mut actions = Vec::new();
     if state.url.is_none() {
-        return None;
+        return actions;
     }
 
-    let mut toast: Option<String> = None;
     let mut open = true;
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         open = false;
+    }
+
+    let (can_prev, can_next) = nav_pos
+        .map(|(cur, total)| (cur > 1, cur < total))
+        .unwrap_or((false, false));
+    if can_prev && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+        actions.push(LightboxAction::Prev);
+    }
+    if can_next && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+        actions.push(LightboxAction::Next);
     }
 
     egui::Window::new("Xem ảnh")
@@ -69,9 +88,49 @@ pub fn render_lightbox(
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_size([740.0, 560.0])
+        .default_size([760.0, 580.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
+                if let Some((cur, total)) = nav_pos {
+                    ui.add_enabled_ui(can_prev, |ui| {
+                        if icons::icon_button(
+                            ui,
+                            p,
+                            Icon::ChevronLeft,
+                            15.0,
+                            egui::vec2(28.0, 28.0),
+                            p.subtext,
+                            false,
+                            "Ảnh trước (←)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(LightboxAction::Prev);
+                        }
+                    });
+                    ui.colored_label(
+                        p.subtext,
+                        egui::RichText::new(format!("{cur}/{total}")).small().strong(),
+                    );
+                    ui.add_enabled_ui(can_next, |ui| {
+                        if icons::icon_button(
+                            ui,
+                            p,
+                            Icon::ChevronRight,
+                            15.0,
+                            egui::vec2(28.0, 28.0),
+                            p.subtext,
+                            false,
+                            "Ảnh sau (→)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(LightboxAction::Next);
+                        }
+                    });
+                    ui.separator();
+                }
+
                 ui.add_enabled_ui(state.zoom > 0.5, |ui| {
                     if icons::icon_button(
                         ui,
@@ -132,7 +191,14 @@ pub fn render_lightbox(
                                 let _ = std::fs::write(&path, &bytes);
                             }
                         });
-                        toast = Some("Đang mở hộp thoại lưu ảnh...".to_string());
+                        actions.push(LightboxAction::Toast(
+                            "Đang mở hộp thoại lưu ảnh...".to_string(),
+                        ));
+                    }
+                    if !state.raw_bytes.is_empty()
+                        && theme::secondary_button(ui, p, "Sao chép ảnh").clicked()
+                    {
+                        actions.push(LightboxAction::CopyBytes(state.raw_bytes.clone()));
                     }
                 });
             });
@@ -160,7 +226,7 @@ pub fn render_lightbox(
                             .min(1.0);
                         let sz = raw * fit * state.zoom;
                         let scroll_y = ctx.input(|i| {
-                            if i.modifiers.ctrl || sz.x <= avail.x && sz.y <= avail.y {
+                            if i.modifiers.ctrl || (sz.x <= avail.x && sz.y <= avail.y) {
                                 i.smooth_scroll_delta.y
                             } else {
                                 0.0
@@ -188,5 +254,5 @@ pub fn render_lightbox(
     if !open {
         state.close();
     }
-    toast
+    actions
 }

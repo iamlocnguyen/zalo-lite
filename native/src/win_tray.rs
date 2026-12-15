@@ -147,6 +147,18 @@ extern "system" {
     ) -> i32;
 }
 
+#[repr(C)]
+struct FlashWInfo {
+    cb_size: u32,
+    hwnd: *mut c_void,
+    dw_flags: u32,
+    u_count: u32,
+    dw_timeout: u32,
+}
+
+const FLASHW_TRAY: u32 = 0x0000_0002;
+const FLASHW_TIMERNOFG: u32 = 0x0000_000C;
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
@@ -201,6 +213,7 @@ extern "system" {
     fn IsIconic(hwnd: *mut c_void) -> i32;
     fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
     fn MessageBeep(u_type: u32) -> i32;
+    fn FlashWindowEx(pfwi: *const FlashWInfo) -> i32;
     fn MessageBoxW(
         hwnd: *mut c_void,
         lp_text: *const u16,
@@ -705,6 +718,7 @@ pub fn notify_global(
             if play_sound {
                 let _ = MessageBeep(MB_ICONASTERISK);
             }
+            flash_main_window_hwnd(hwnd_raw as *mut c_void);
             let _ = PostMessageW(hwnd_raw as *mut c_void, WM_NOTIFY_PAYLOAD, 0, 0);
         }
     }
@@ -1033,6 +1047,30 @@ unsafe extern "system" fn enum_main_window_proc(hwnd: *mut c_void, lparam: isize
         }
     }
     1
+}
+
+/// Gently flashes the Windows taskbar button when a new background message arrives
+/// while the main window is visible but unfocused (stops automatically on focus).
+unsafe fn flash_main_window_hwnd(tray_hwnd: *mut c_void) {
+    let mut search = MainWindowSearch {
+        target_pid: GetCurrentProcessId(),
+        tray_hwnd,
+        found_hwnd: std::ptr::null_mut(),
+    };
+    let _ = EnumWindows(
+        enum_main_window_proc,
+        (&mut search as *mut MainWindowSearch) as isize,
+    );
+    if !search.found_hwnd.is_null() && IsWindowVisible(search.found_hwnd) != 0 {
+        let fwi = FlashWInfo {
+            cb_size: std::mem::size_of::<FlashWInfo>() as u32,
+            hwnd: search.found_hwnd,
+            dw_flags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+            u_count: 3,
+            dw_timeout: 0,
+        };
+        let _ = FlashWindowEx(&fwi);
+    }
 }
 
 /// Restores and brings this process's main `"Zalo Lite"` window to the foreground.

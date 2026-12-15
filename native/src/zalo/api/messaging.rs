@@ -811,21 +811,22 @@ pub fn search_stickers(
     Ok(out)
 }
 
-/// Sends a sticker to a thread (`sendSticker`).
+/// Sends a sticker to a thread (`sendSticker`) and returns `(msg_id, client_id)`.
 pub fn send_sticker(
     agent: &ureq::Agent,
     session: &ZaloSession,
     thread_type: i32,
     thread_id: &str,
     sticker: &StickerItem,
-) -> Result<(), String> {
+) -> Result<(String, String), String> {
     let is_group = thread_type == 1;
     let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
+    let client_id = chrono::Utc::now().timestamp_millis();
     let mut params = serde_json::Map::new();
     params.insert("stickerId".to_string(), json!(sticker.id));
     params.insert("cateId".to_string(), json!(sticker.cate_id));
     params.insert("type".to_string(), json!(sticker.r#type));
-    params.insert("clientId".to_string(), json!(chrono::Utc::now().timestamp_millis()));
+    params.insert("clientId".to_string(), json!(client_id));
     params.insert("imei".to_string(), json!(session.imei));
     params.insert("zsource".to_string(), json!(101));
     if is_group {
@@ -838,8 +839,11 @@ pub fn send_sticker(
     } else {
         format!("{}/api/message/sticker", session.service_url("chat")?)
     };
-    let _ = call_zalo_api(agent, session, "POST", &url, &[("nretry", "0")], Some(&Value::Object(params)))?;
-    Ok(())
+    let data = call_zalo_api(agent, session, "POST", &url, &[("nretry", "0")], Some(&Value::Object(params)))?;
+    let msg_id = value_to_string(data.get("msgId"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("stk-{client_id}"));
+    Ok((msg_id, client_id.to_string()))
 }
 
 /// Sends a contact card (`sendCard`, fetching target's QR URL first).

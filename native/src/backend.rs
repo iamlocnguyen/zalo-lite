@@ -172,6 +172,11 @@ impl ApiClient {
             .get_messages_around_window(thread_type, thread_id, target_ts, limit as i64)
     }
 
+    /// Looks up a stored message's timestamp by `msg_id` for quote-jump navigation.
+    pub fn get_message_ts(&self, msg_id: &str) -> Result<Option<i64>, String> {
+        self.engine.get_message_ts(msg_id)
+    }
+
     pub fn send_text(
         &self,
         thread_type: i32,
@@ -179,20 +184,21 @@ impl ApiClient {
         text: &str,
         mentions: &[MentionSpan],
         quote_msg_id: Option<&str>,
-    ) -> Result<(), String> {
-        let _ = self
-            .engine
-            .send_text(thread_type, thread_id, text, mentions, quote_msg_id)?;
-        Ok(())
+    ) -> Result<ChatMessage, String> {
+        self.engine
+            .send_text_quiet(thread_type, thread_id, text, mentions, quote_msg_id)
     }
 
-    pub fn send_attachment(
+    /// Sends a local file path without emitting `UiEvent::IncomingMessage` so UI can reconcile
+    /// an optimistic bubble by `client_msg_id`.
+    pub fn send_attachment_quiet(
         &self,
         thread_type: i32,
         thread_id: &str,
         file_path: &Path,
-    ) -> Result<String, String> {
-        self.engine.send_attachment_path(thread_type, thread_id, file_path)
+    ) -> Result<ChatMessage, String> {
+        self.engine
+            .send_attachment_path_quiet(thread_type, thread_id, file_path)
     }
 
     pub fn add_reaction(
@@ -273,8 +279,15 @@ impl ApiClient {
         self.engine.search_stickers(keyword)
     }
 
-    pub fn send_sticker(&self, thread_type: i32, thread_id: &str, sticker: &StickerItem) -> Result<(), String> {
-        self.engine.send_sticker(thread_type, thread_id, sticker)
+    /// Sends a sticker without emitting `UiEvent::IncomingMessage` so UI can reconcile
+    /// an optimistic sticker bubble cleanly.
+    pub fn send_sticker_quiet(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        sticker: &StickerItem,
+    ) -> Result<ChatMessage, String> {
+        self.engine.send_sticker_quiet(thread_type, thread_id, sticker)
     }
 
     pub fn send_friend_request(&self, user_id: &str, message: &str) -> Result<(), String> {
@@ -297,20 +310,23 @@ impl ApiClient {
         self.engine.fetch_image_bytes(remote_url)
     }
 
-    /// Uploads and sends an in-memory image (e.g. pasted from clipboard) with an optional caption.
-    pub fn send_attachment_bytes(
+    /// Downloads a CDN attachment file up to 25 MB for in-app `"Lưu về máy"`.
+    pub fn fetch_file_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
+        self.engine.fetch_file_bytes(remote_url)
+    }
+
+    /// Uploads and sends an in-memory image without emitting `UiEvent::IncomingMessage`, returning
+    /// the saved [`ChatMessage`] for optimistic bubble reconciliation.
+    pub fn send_attachment_bytes_quiet(
         &self,
         thread_type: i32,
         thread_id: &str,
         filename: &str,
-        _mime: &str,
         bytes: &[u8],
-        _width: u32,
-        _height: u32,
         caption: &str,
-    ) -> Result<(), String> {
-        let _ = self.engine.send_image_bytes(thread_type, thread_id, filename, bytes, caption)?;
-        Ok(())
+    ) -> Result<ChatMessage, String> {
+        self.engine
+            .send_image_bytes_quiet(thread_type, thread_id, filename, bytes, caption)
     }
 
     pub fn mark_seen_remote(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
