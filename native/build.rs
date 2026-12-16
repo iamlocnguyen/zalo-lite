@@ -17,7 +17,7 @@ fn main() {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| env::var("CARGO_PKG_VERSION").ok())
-        .unwrap_or_else(|| "0.3.1".to_string());
+        .unwrap_or_else(|| "1.0.0".to_string());
     let (maj, min, pat) = parse_win_semver(&raw_version);
     let ver_comma = format!("{maj},{min},{pat},0");
     let ver_dot = format!("{maj}.{min}.{pat}.0");

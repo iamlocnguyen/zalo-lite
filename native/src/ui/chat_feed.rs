@@ -98,6 +98,8 @@ pub struct ChatFeedContext<'a> {
     pub board_items: &'a [BoardItem],
     pub playing_voice_msg_id: Option<&'a str>,
     pub loading_voice_msg_id: Option<&'a str>,
+    pub sync_in_flight: bool,
+    pub loading_initial_messages: bool,
 }
 
 /// Mutable overlay/menu/scroll state mutated cleanly during [`render_chat_feed`].
@@ -166,6 +168,8 @@ pub enum ChatFeedAction {
     AddFriendFromCard {
         user_id: String,
     },
+    SyncThreadFromPhone,
+    SyncAllMessages,
 }
 
 /// Returns `true` when `m` is a standalone sticker that should render borderless without a bubble frame.
@@ -227,7 +231,7 @@ pub fn compute_group_meta(messages: &[ChatMessage]) -> Vec<MessageGroupMeta> {
             pos,
             is_borderless_sticker: borderless,
             show_avatar: !same_prev,
-            show_sender_name: !same_prev && !cur.is_self && cur.thread_type == 1 && !cur.sender_name.is_empty(),
+            show_sender_name: !same_prev && !cur.is_self && cur.thread_type == 1,
             show_timestamp,
             bottom_spacing: if !same_next { 10.0 } else { 3.0 },
         });
@@ -1062,6 +1066,62 @@ pub fn render_chat_feed(
                     });
                 });
                 ui.add_space(8.0);
+            } else if !feed.messages.is_empty() && feed.thread_type == 0 {
+                ui.vertical_centered(|ui| {
+                    ui.add_enabled_ui(!feed.sync_in_flight, |ui| {
+                        let lbl = if feed.sync_in_flight {
+                            "Đang đồng bộ tin nhắn từ điện thoại..."
+                        } else {
+                            "Tải toàn bộ lịch sử cũ từ điện thoại"
+                        };
+                        if theme::ghost_button(ui, p, lbl).clicked() {
+                            actions.push(ChatFeedAction::SyncThreadFromPhone);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            } else if feed.messages.is_empty() && !feed.loading_initial_messages {
+                ui.add_space(36.0);
+                ui.vertical_centered(|ui| {
+                    egui::Frame::NONE
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                        .corner_radius(12.0)
+                        .inner_margin(egui::Margin::symmetric(20, 16))
+                        .show(ui, |ui| {
+                            ui.set_max_width(420.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Chưa có tin nhắn cũ trên máy này")
+                                        .strong()
+                                        .size(14.0)
+                                        .color(p.text),
+                                );
+                                ui.add_space(6.0);
+                                let hint = if feed.thread_type == 0 {
+                                    "Lịch sử chat 1-1 cũ nằm trên điện thoại. Bấm bên dưới để kéo riêng tin nhắn với người này hoặc đồng bộ toàn bộ A-Z."
+                                } else {
+                                    "Không thấy tin nhắn trên server nhóm hoặc cần kéo thêm từ điện thoại."
+                                };
+                                ui.label(egui::RichText::new(hint).small().color(p.subtext));
+                                ui.add_space(12.0);
+                                ui.add_enabled_ui(!feed.sync_in_flight, |ui| {
+                                    let btn_lbl = if feed.sync_in_flight {
+                                        "Đang đồng bộ từ điện thoại..."
+                                    } else {
+                                        "Tải lịch sử cuộc trò chuyện này"
+                                    };
+                                    if theme::primary_button(ui, p, btn_lbl).clicked() {
+                                        actions.push(ChatFeedAction::SyncThreadFromPhone);
+                                    }
+                                    ui.add_space(6.0);
+                                    if theme::secondary_button(ui, p, "Đồng bộ tất cả tin nhắn (A-Z)").clicked() {
+                                        actions.push(ChatFeedAction::SyncAllMessages);
+                                    }
+                                });
+                            });
+                        });
+                });
             }
 
             let mut last_day = String::new();
@@ -1209,18 +1269,29 @@ pub fn render_chat_feed(
                         let spacer = (row_avail_w - total_w - select_gutter - 4.0).max(0.0);
                         ui.add_space(spacer);
                     } else if meta.show_avatar {
-                        let who = if m.sender_name.is_empty() {
-                            feed.thread_name
+                        let resolved_sender = if feed.thread_type == 1 {
+                            resolve_group_sender_name(
+                                &m.sender_id,
+                                &m.sender_name,
+                                feed.group_members.map(Vec::as_slice),
+                                feed.conversations,
+                            )
                         } else {
                             m.sender_name.as_str()
                         };
+                        let who = if !resolved_sender.is_empty() {
+                            resolved_sender
+                        } else if feed.thread_type == 1 {
+                            "Thành viên"
+                        } else {
+                            feed.thread_name
+                        };
                         let av_url = if feed.thread_type == 1 {
-                            let _ = feed.group_members;
-                            feed.conversations
-                                .iter()
-                                .find(|c| c.thread_type == 0 && c.thread_id == m.sender_id)
-                                .map(|c| c.avatar_url.as_str())
-                                .unwrap_or("")
+                            resolve_group_member_avatar(
+                                &m.sender_id,
+                                feed.group_members.map(Vec::as_slice),
+                                feed.conversations,
+                            )
                         } else {
                             feed.peer_avatar_url
                         };
@@ -1329,10 +1400,20 @@ pub fn render_chat_feed(
                                 ui.set_max_width(max_bubble_w);
                             }
                             ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                if meta.show_sender_name {
+                                let header_sender = if meta.show_sender_name {
+                                    resolve_group_sender_name(
+                                        &m.sender_id,
+                                        &m.sender_name,
+                                        feed.group_members.map(Vec::as_slice),
+                                        feed.conversations,
+                                    )
+                                } else {
+                                    ""
+                                };
+                                if meta.show_sender_name && !header_sender.is_empty() {
                                     let name_resp = ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(&m.sender_name)
+                                            egui::RichText::new(header_sender)
                                                 .small()
                                                 .strong()
                                                 .color(p.subtext),
@@ -1347,7 +1428,7 @@ pub fn render_chat_feed(
                                     {
                                         actions.push(ChatFeedAction::QuickMention {
                                             user_id: m.sender_id.clone(),
-                                            name: m.sender_name.clone(),
+                                            name: header_sender.to_string(),
                                         });
                                     }
                                     ui.add_space(2.0);
@@ -1362,7 +1443,11 @@ pub fn render_chat_feed(
                                     // Clickable Quote block with optional media thumbnail: clicking jumps & highlights original message.
                                     if let Some(q) = &m.quote {
                                         let q_resp = egui::Frame::NONE
-                                            .fill(p.quote_bg)
+                                            .fill(if m.is_self {
+                                                p.self_quote_bg
+                                            } else {
+                                                p.peer_quote_bg
+                                            })
                                             .corner_radius(6.0)
                                             .inner_margin(egui::Margin {
                                                 left: 12,
@@ -1680,6 +1765,19 @@ pub fn render_chat_feed(
                                                         ));
                                                     }
                                                 });
+                                            } else if att_kind == "sticker" && !slot_img.starts_with("https://") {
+                                                // Legacy synced stickers lacking `eid`/CDN URL render a clean badge instead of a stuck skeleton.
+                                                egui::Frame::NONE
+                                                    .fill(p.surface)
+                                                    .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                                                    .corner_radius(10.0)
+                                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                                    .show(ui, |ui| {
+                                                        ui.colored_label(
+                                                            p.subtext,
+                                                            egui::RichText::new("🎭 Sticker").small(),
+                                                        );
+                                                    });
                                             } else {
                                                 if slot_img.starts_with("https://") {
                                                     actions.push(ChatFeedAction::FetchImage(
@@ -2648,7 +2746,6 @@ pub fn render_chat_feed(
         && scroll_out.inner_rect.height() > 0.0
         && feed.has_more_history
         && !feed.loading_older_history
-        && !feed.is_viewing_history_window
         && scroll_out.content_size.y > scroll_out.inner_rect.height() + 24.0
         && scroll_out.state.offset.y <= 32.0
         && ui_state
@@ -3702,6 +3799,57 @@ fn is_image_failed_cooling(failed: &HashMap<String, (Instant, u32)>, url: &str) 
     failed
         .get(url)
         .is_some_and(|(until, _)| Instant::now() < *until)
+}
+
+fn resolve_group_sender_name<'a>(
+    sender_id: &str,
+    msg_sender_name: &'a str,
+    group_members: Option<&'a [GroupMember]>,
+    conversations: &'a [Conversation],
+) -> &'a str {
+    if !msg_sender_name.trim().is_empty() {
+        return msg_sender_name;
+    }
+    if !sender_id.is_empty() {
+        if let Some(gms) = group_members {
+            if let Some(gm) = gms
+                .iter()
+                .find(|g| g.user_id == sender_id && !g.display_name.trim().is_empty())
+            {
+                return gm.display_name.as_str();
+            }
+        }
+        if let Some(c) = conversations
+            .iter()
+            .find(|c| c.thread_type == 0 && c.thread_id == sender_id && !c.name.trim().is_empty())
+        {
+            return c.name.as_str();
+        }
+    }
+    ""
+}
+
+fn resolve_group_member_avatar<'a>(
+    sender_id: &str,
+    group_members: Option<&'a [GroupMember]>,
+    conversations: &'a [Conversation],
+) -> &'a str {
+    if sender_id.is_empty() {
+        return "";
+    }
+    if let Some(gms) = group_members {
+        if let Some(gm) = gms
+            .iter()
+            .find(|g| g.user_id == sender_id && !g.avatar_url.is_empty())
+        {
+            return gm.avatar_url.as_str();
+        }
+    }
+    conversations
+        .iter()
+        .find(|c| c.thread_type == 0 && c.thread_id == sender_id && !c.avatar_url.is_empty())
+        .map(|c| c.avatar_url.as_str())
+        .unwrap_or("")
 }
 
 fn reply_sender_name(m: &ChatMessage) -> String {

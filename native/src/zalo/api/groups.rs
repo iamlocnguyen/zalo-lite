@@ -138,6 +138,7 @@ pub fn fetch_group_members(
             } else {
                 s.name
             },
+            avatar_url: s.avatar_url,
             user_id: s.thread_id,
         })
         .collect();

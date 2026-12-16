@@ -4,7 +4,6 @@
 pub mod chat_feed;
 pub mod composer_popups;
 pub mod contacts_view;
-pub mod friends_modal;
 pub mod group_modals;
 pub mod icons;
 pub mod info_drawer;

@@ -275,8 +275,9 @@ pub fn render_settings_modal(
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(648.0)
         .show(ctx, |ui| {
-            ui.set_min_width(580.0);
-            ui.horizontal(|ui| {
+            // 168px rail + 12px frame margin + 10px spacer + 16px item_spacing + 420px content = 626px.
+            ui.set_min_width(630.0);
+            ui.horizontal_top(|ui| {
                 // Left category rail (matching official Zalo PC 2-column Settings layout)
                 egui::Frame::NONE
                     .fill(if p.is_dark { p.sidebar } else { p.elevated })

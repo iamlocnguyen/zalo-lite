@@ -17,8 +17,9 @@ use tungstenite::{Connector, Message};
 use url::Url;
 
 use crate::models::{
-    AccountInfo, BackendState, CallLogInfo, ChatMessage, ContactCardInfo, LocationCardInfo,
-    QuoteInfo, RichCardMeta, SharedNotifyState, UiEvent, VideoCardInfo, VoiceCardInfo,
+    AccountInfo, AttachmentItem, BackendState, CallLogInfo, ChatMessage, ContactCardInfo,
+    LocationCardInfo, QuoteInfo, RichCardMeta, SharedNotifyState, UiEvent, VideoCardInfo,
+    VoiceCardInfo,
 };
 use crate::zalo::auth::{value_to_string, ZaloSession};
 use crate::zalo::crypto::decode_ws_event_data;
@@ -437,6 +438,7 @@ pub fn spawn_zalo_ws_listener(
                     let mut active_old_msg_cap: u32 = DEFAULT_OLD_MSG_PAGES;
                     let mut user_in_flight = false;
                     let mut group_in_flight = false;
+                    let mut evict_notified = false;
                     let mut last_ping = Instant::now();
                     let mut last_rx = Instant::now();
                     let ping_every = Duration::from_millis(session.ping_interval_ms);
@@ -525,17 +527,47 @@ pub fn spawn_zalo_ws_listener(
                             && !sync_in_flight.load(Ordering::Acquire);
                         if should_backfill {
                             backfill_deferred = false;
-                            // Backfill recent 1-on-1 (cmd 510) and group (cmd 511) queue messages.
+                            // Backfill recent 1-on-1 (cmd 510) and group (cmd 511) queue messages
+                            // using persisted SQLite `(lastActionId, preIds)` cursors when available.
                             user_pages = 1;
                             group_pages = 1;
                             user_in_flight = true;
                             group_in_flight = true;
+                            let (u_last, u_pre, g_last, g_pre) = store
+                                .lock()
+                                .ok()
+                                .map(|db| {
+                                    let (ul, up) = db
+                                        .load_queue_cursor(&session.uid, "510_0")
+                                        .map(|(l, p)| (Some(l), p))
+                                        .unwrap_or((None, Vec::new()));
+                                    let (gl, gp) = db
+                                        .load_queue_cursor(&session.uid, "511_0")
+                                        .map(|(l, p)| (Some(l), p))
+                                        .unwrap_or((None, Vec::new()));
+                                    (ul, up, gl, gp)
+                                })
+                                .unwrap_or((None, Vec::new(), None, Vec::new()));
                             let u_id = format!("req_{resync_seq}");
                             resync_seq = resync_seq.wrapping_add(1);
                             let g_id = format!("req_{resync_seq}");
                             resync_seq = resync_seq.wrapping_add(1);
-                            let u_res = send_old_messages_request(&mut socket, 510, true, None, &u_id);
-                            let g_res = send_old_messages_request(&mut socket, 511, true, None, &g_id);
+                            let u_res = send_old_messages_request(
+                                &mut socket,
+                                510,
+                                true,
+                                u_last.as_deref(),
+                                &u_pre,
+                                &u_id,
+                            );
+                            let g_res = send_old_messages_request(
+                                &mut socket,
+                                511,
+                                true,
+                                g_last.as_deref(),
+                                &g_pre,
+                                &g_id,
+                            );
                             if let Err(e) = u_res.and(g_res) {
                                 ws_log_error(&format!("requestOldMessages send failed: {e}"));
                                 break;
@@ -571,7 +603,16 @@ pub fn spawn_zalo_ws_listener(
                                     &ws_hub,
                                     &mut pending_rpcs,
                                 ) {
-                                    FrameOutcome::OldMessagesPage { cmd, next_cursor } => {
+                                    FrameOutcome::OldMessagesPage {
+                                        cmd,
+                                        next_cursor,
+                                        evicted,
+                                    } => {
+                                        if evicted && !evict_notified {
+                                            evict_notified = true;
+                                            let _ = ui_tx.send(UiEvent::QueueEvicted);
+                                            ctx.request_repaint();
+                                        }
                                         let (page_counter, in_flight) = if cmd == 511 {
                                             (&mut group_pages, &mut group_in_flight)
                                         } else {
@@ -587,6 +628,7 @@ pub fn spawn_zalo_ws_listener(
                                                     cmd,
                                                     false,
                                                     Some(&cursor),
+                                                    &[],
                                                     &req_id,
                                                 ) {
                                                     ws_log_error(&format!(
@@ -711,6 +753,7 @@ fn send_old_messages_request(
     cmd: u16,
     first: bool,
     last_id: Option<&str>,
+    pre_ids: &[String],
     req_id: &str,
 ) -> Result<(), tungstenite::Error> {
     let last_val = match last_id {
@@ -721,7 +764,7 @@ fn send_old_messages_request(
         1,
         cmd,
         1,
-        &json!({ "first": first, "lastId": last_val, "preIds": [], "req_id": req_id }),
+        &json!({ "first": first, "lastId": last_val, "preIds": pre_ids, "req_id": req_id }),
     );
     socket.send(Message::Binary(frame))
 }
@@ -744,7 +787,66 @@ enum FrameOutcome {
     OldMessagesPage {
         cmd: u16,
         next_cursor: Option<String>,
+        evicted: bool,
     },
+}
+
+/// Persists any valid `lastActionId` cursor from decoded `504`/`524`/`544`/`510`/`511`/`501`/`521`
+/// frames so subsequent restarts resume from the exact server action position without `cmd 590`.
+fn persist_frame_action_cursors(
+    decoded: &Value,
+    cmd: u16,
+    account_id: &str,
+    store: &Arc<Mutex<ChatStore>>,
+) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let primary_id = value_to_string(decoded.pointer("/data/lastActionId"))
+        .or_else(|| value_to_string(decoded.pointer("/data/actionId")));
+    let other_id = value_to_string(decoded.pointer("/data/lastActionIdOther"));
+    let mut updates: Vec<(&'static str, String)> = Vec::new();
+    match cmd {
+        510 | 501 | 551 => {
+            if let Some(id) = primary_id {
+                updates.push(("510_0", id));
+            }
+        }
+        511 | 521 => {
+            if let Some(id) = primary_id {
+                updates.push(("511_0", id));
+            }
+        }
+        504 | 524 | 544 => {
+            if let Some(id) = primary_id {
+                updates.push(("510_0", id));
+            }
+            if let Some(id) = other_id {
+                updates.push(("511_0", id));
+            }
+        }
+        _ => {}
+    }
+    if updates.is_empty() {
+        return;
+    }
+    if let Ok(db) = store.lock() {
+        for (queue_name, aid) in updates {
+            let _ = db.save_queue_cursor(account_id, queue_name, &aid, now_ms);
+        }
+    }
+}
+
+/// Returns `true` when `decoded.data.queueStatus` marks any queue as evicted (`evict == 1`).
+fn has_queue_eviction(decoded: &Value) -> bool {
+    let Some(qs) = decoded.pointer("/data/queueStatus").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    qs.values().any(|entry| {
+        entry
+            .get("evict")
+            .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
+            .unwrap_or(0)
+            == 1
+    })
 }
 
 /// Handles a decoded Zalo binary WebSocket frame.
@@ -855,6 +957,7 @@ fn handle_binary_frame(
             let _ = ui_tx.send(UiEvent::ContactsSynced);
             ctx.request_repaint();
         }
+        persist_frame_action_cursors(&decoded, cmd, &session.uid, store);
         return FrameOutcome::None;
     }
 
@@ -897,6 +1000,7 @@ fn handle_binary_frame(
             let _ = ui_tx.send(UiEvent::ContactsSynced);
             ctx.request_repaint();
         }
+        persist_frame_action_cursors(&decoded, cmd, &session.uid, store);
         return FrameOutcome::None;
     }
 
@@ -928,6 +1032,7 @@ fn handle_binary_frame(
                     FrameOutcome::OldMessagesPage {
                         cmd,
                         next_cursor: None,
+                        evicted: false,
                     }
                 } else {
                     FrameOutcome::None
@@ -941,6 +1046,7 @@ fn handle_binary_frame(
                 FrameOutcome::OldMessagesPage {
                     cmd,
                     next_cursor: None,
+                    evicted: has_queue_eviction(&decoded),
                 }
             } else {
                 FrameOutcome::None
@@ -956,6 +1062,7 @@ fn handle_binary_frame(
             ctx,
             shared_notify,
         );
+        persist_frame_action_cursors(&decoded, cmd, &session.uid, store);
         if saved_count > 0 || none_count > 0 {
             ws_log_error(&format!(
                 "sync cmd={cmd} sub={sub_cmd} total={} saved={saved_count} skipped={none_count}",
@@ -978,7 +1085,11 @@ fn handle_binary_frame(
             } else {
                 None
             };
-            return FrameOutcome::OldMessagesPage { cmd, next_cursor };
+            return FrameOutcome::OldMessagesPage {
+                cmd,
+                next_cursor,
+                evicted: has_queue_eviction(&decoded),
+            };
         }
         return FrameOutcome::None;
     }
@@ -1364,6 +1475,7 @@ pub fn normalize_ws_message_with_aliases(
 
     let (kind, text, url, thumb, file_name, deleted, raw_json) =
         extract_content_full(raw.get("content"), &msg_type, i32::from(is_group));
+    let attachments = extract_ws_attachments(raw, &kind, &msg_type);
     let quote = raw.get("quote").and_then(|q| {
         if q.is_null() {
             return None;
@@ -1416,11 +1528,57 @@ pub fn normalize_ws_message_with_aliases(
         file_name,
         deleted,
         quote,
-        attachments: Vec::new(),
+        attachments,
         msg_type,
         ttl,
         raw_json,
     })
+}
+
+/// Extracts multiple attachment items (`attachs`) from a WS message payload when present.
+fn extract_ws_attachments(raw: &Value, default_kind: &str, msg_type: &str) -> Vec<AttachmentItem> {
+    let arr_opt = raw
+        .pointer("/content/attachs")
+        .or_else(|| raw.get("attachs"))
+        .and_then(|v| v.as_array());
+    let Some(arr) = arr_opt else {
+        return Vec::new();
+    };
+    if arr.len() <= 1 {
+        return Vec::new();
+    }
+    let mt_lower = msg_type.to_ascii_lowercase();
+    arr.iter()
+        .filter_map(|item| {
+            let href = item.get("href").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let thumb = item.get("thumb").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let desc = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if href.is_empty() && thumb.is_empty() {
+                return None;
+            }
+            let item_kind = if mt_lower.contains("photo") || mt_lower.contains("gif") {
+                "image"
+            } else if mt_lower.contains("video") {
+                "video"
+            } else if mt_lower.contains("share.file") {
+                "file"
+            } else {
+                default_kind
+            };
+            Some(AttachmentItem {
+                kind: item_kind.to_string(),
+                url: href.to_string(),
+                thumb: thumb.to_string(),
+                file_name: title.to_string(),
+                text: desc.to_string(),
+            })
+        })
+        .collect()
 }
 
 fn extract_content_full(
@@ -2164,14 +2322,180 @@ pub(crate) fn parse_rich_card_meta(
     (kind, meta)
 }
 
+/// Constructs a Zalo WebP sticker URL when `text` contains a `[^cat,id^]` token or
+/// `raw_json` carries `stickerId` / `eid` / `id`.
+pub(crate) fn extract_sticker_url(text: &str, raw_json: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if let Some(inner) = trimmed.strip_prefix("[^").and_then(|s| s.strip_suffix("^]")) {
+        if let Some(eid) = inner
+            .split(',')
+            .nth(1)
+            .and_then(|p| p.trim().parse::<i64>().ok())
+            .filter(|&id| id > 0)
+        {
+            return Some(format!(
+                "https://api.zaloapp.com/api/emoticon/sticker/webpc?size=130&eid={eid}"
+            ));
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(raw_json) {
+        let eid = v
+            .get("stickerId")
+            .or_else(|| v.get("eid"))
+            .or_else(|| v.get("id"))
+            .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+            .filter(|&id| id > 0);
+        if let Some(id) = eid {
+            return Some(format!(
+                "https://api.zaloapp.com/api/emoticon/sticker/webpc?size=130&eid={id}"
+            ));
+        }
+    }
+    None
+}
+
+/// Extracts localized display text (`customMsg.msg.vi`, `custom_message`, `title`) from `raw_json`.
+pub(crate) fn extract_localized_custom_text(raw_json: &str) -> Option<String> {
+    let v = serde_json::from_str::<Value>(raw_json).ok()?;
+    let candidates = [
+        v.pointer("/customMsg/msg/vi"),
+        v.pointer("/customMsg/msg/en"),
+        v.pointer("/custom_message/msg/vi"),
+        v.pointer("/custom_message/msg/en"),
+        v.pointer("/custom_message/title"),
+        v.get("question"),
+        v.get("title"),
+        v.get("description"),
+        v.get("msg"),
+    ];
+    for c in candidates.into_iter().flatten() {
+        if let Some(s) = c.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts a multi-photo album `group_layout_id` from `raw_json` when present.
+pub(crate) fn extract_group_layout_id(raw_json: &str) -> Option<String> {
+    let v = serde_json::from_str::<Value>(raw_json).ok()?;
+    v.get("group_layout_id")
+        .or_else(|| v.get("groupLayoutId"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Shared normalization applied across protobuf sync, live WS, and legacy SQLite rows so
+/// stickers (`[^cat,id^]` / `[10]`), photos (`[3]`), albums (`36`), and custom cards (`24`) render cleanly.
+pub(crate) fn normalize_legacy_display_fields(
+    kind: &mut String,
+    msg_type: &str,
+    text: &mut String,
+    url: &mut String,
+    thumb: &mut String,
+    file_name: &mut String,
+    raw_json: &str,
+) {
+    if !url.is_empty() {
+        let converted = crate::zalo::api::jxl_to_jpg_url(url);
+        if converted != *url {
+            *url = converted;
+        }
+    }
+    if !thumb.is_empty() {
+        let converted = crate::zalo::api::jxl_to_jpg_url(thumb);
+        if converted != *thumb {
+            *thumb = converted;
+        }
+    }
+
+    let mt = msg_type.trim();
+    let trimmed = text.trim();
+
+    if *kind == "sticker"
+        || (mt == "10"
+            && (trimmed == "[Sticker]"
+                || trimmed == "[10]"
+                || trimmed.is_empty()
+                || (trimmed.starts_with("[^") && trimmed.ends_with("^]"))))
+        || (matches!(mt, "3" | "10" | "")
+            && trimmed.starts_with("[^")
+            && trimmed.ends_with("^]")
+            && trimmed.len() < 32)
+    {
+        *kind = "sticker".to_string();
+        if url.trim().is_empty() && thumb.trim().is_empty() {
+            if let Some(stk_url) = extract_sticker_url(trimmed, raw_json) {
+                *url = stk_url.clone();
+                *thumb = stk_url;
+            }
+        }
+        *text = "[Sticker]".to_string();
+        return;
+    }
+
+    if (*kind == "image" || mt == "3" || mt == "chat.photo")
+        && (trimmed == "[3]" || trimmed == "[chat.photo]" || trimmed == "[10]")
+    {
+        *kind = "image".to_string();
+        if !url.trim().is_empty() || !thumb.trim().is_empty() {
+            text.clear();
+        } else {
+            *text = "Hình ảnh".to_string();
+        }
+        return;
+    }
+
+    if mt == "36" && (trimmed.is_empty() || trimmed == "[36]") {
+        if let Some(custom) = extract_localized_custom_text(raw_json) {
+            *text = custom;
+        } else if !file_name.trim().is_empty() {
+            *text = file_name.trim().to_string();
+        } else if !url.trim().is_empty() || !thumb.trim().is_empty() {
+            *kind = "image".to_string();
+            text.clear();
+        } else {
+            *text = "Tin nhắn đa phương tiện".to_string();
+        }
+        return;
+    }
+
+    if mt == "24" && (trimmed.is_empty() || trimmed == "[24]") {
+        if let Some(custom) = extract_localized_custom_text(raw_json) {
+            *text = custom;
+        } else if !file_name.trim().is_empty() {
+            *text = file_name.trim().to_string();
+        } else if *kind != "poll" {
+            *kind = "system".to_string();
+            *text = "Thông báo từ Zalo".to_string();
+        }
+    }
+}
+
 fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
-    let (kind, rich) = parse_rich_card_meta(
-        &inc.kind,
+    let mut kind = inc.kind.clone();
+    let mut text = inc.text.clone();
+    let mut url = inc.url.clone();
+    let mut thumb = inc.thumb.clone();
+    let mut file_name = inc.file_name.clone();
+    normalize_legacy_display_fields(
+        &mut kind,
         &inc.msg_type,
-        &inc.file_name,
-        &inc.text,
-        &inc.url,
-        &inc.thumb,
+        &mut text,
+        &mut url,
+        &mut thumb,
+        &mut file_name,
+        &inc.raw_json,
+    );
+    let (kind, rich) = parse_rich_card_meta(
+        &kind,
+        &inc.msg_type,
+        &file_name,
+        &text,
+        &url,
+        &thumb,
         &inc.raw_json,
     );
     let poll_id = if kind == "poll" {
@@ -2188,10 +2512,10 @@ fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
         ts: inc.ts,
         is_self: inc.is_self,
         kind,
-        text: inc.text.clone(),
-        url: inc.url.clone(),
-        thumb: inc.thumb.clone(),
-        file_name: inc.file_name.clone(),
+        text,
+        url,
+        thumb,
+        file_name,
         deleted: inc.deleted,
         quote: inc.quote.clone(),
         attachments: inc.attachments.clone(),

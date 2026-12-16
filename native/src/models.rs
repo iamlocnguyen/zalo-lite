@@ -299,6 +299,8 @@ pub struct GroupMember {
     pub user_id: String,
     #[serde(default)]
     pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: String,
 }
 
 /// Mention span sent alongside group messages.
@@ -567,7 +569,7 @@ pub struct PrivacySettings {
 }
 
 /// Conversation label/category returned by `GET /api/labels`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelItem {
     #[serde(default)]
@@ -581,7 +583,7 @@ pub struct LabelItem {
 }
 
 /// Quick Message (`/shortcut`) template returned by `GET /api/quick-messages`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickMessageItem {
     #[serde(default)]
@@ -590,6 +592,17 @@ pub struct QuickMessageItem {
     pub keyword: String,
     #[serde(default)]
     pub title: String,
+}
+
+/// Persisted composer draft DTO shared between UI and SQLite storage.
+#[derive(Debug, Clone, Default)]
+pub struct ThreadDraftRecord {
+    pub thread_type: i32,
+    pub thread_id: String,
+    pub text: String,
+    pub reply_msg_id: String,
+    pub reply_sender: String,
+    pub reply_preview: String,
 }
 
 /// Shared lightweight UI visibility/mute snapshot read directly by the 24/7 WebSocket thread
@@ -668,6 +681,13 @@ pub enum UiEvent {
     ImageLoadFailed {
         url: String,
     },
+    /// Notifies UI that `/api/message/renewlink` replaced an expired CDN media URL in SQLite.
+    MediaLinkRenewed {
+        msg_id: String,
+        old_url: String,
+        new_url: String,
+        new_thumb: String,
+    },
     AvatarLoaded {
         url: String,
         size: [usize; 2],
@@ -689,6 +709,12 @@ pub enum UiEvent {
         thread_id: String,
         result: Result<ChatMessage, String>,
         retry_payload: Option<FailedMediaPayload>,
+    },
+    /// Completion event for on-demand single-thread `cmd 590` (`from = 0`) history pull.
+    SingleThreadSyncDone {
+        thread_type: i32,
+        thread_id: String,
+        result: Result<usize, String>,
     },
     QuoteTargetResolved {
         thread_type: i32,
@@ -792,6 +818,19 @@ pub enum UiEvent {
     VoiceAudioReady {
         msg_id: String,
         result: Result<std::path::PathBuf, String>,
+    },
+    /// Emitted when WS startup `cmd 510/511` reports `queueStatus.*.evict == 1` (offline queue overflow).
+    QueueEvicted,
+    /// Inline sticker suggestions returned for the active composer keyword (`show_sticker_suggest`).
+    StickerSuggestions {
+        query: String,
+        items: Vec<StickerItem>,
+    },
+    /// Cached drafts/labels/quick-messages loaded immediately from SQLite on session restore.
+    CachedStartupExtras {
+        drafts: Vec<ThreadDraftRecord>,
+        labels: Vec<LabelItem>,
+        quick_messages: Vec<QuickMessageItem>,
     },
     Toast(String),
 }

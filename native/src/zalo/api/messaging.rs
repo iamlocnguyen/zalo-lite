@@ -593,6 +593,207 @@ pub fn forward_message(
     Ok(dst_ids.len() as i64)
 }
 
+fn post_single_forward(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    dst_type: i32,
+    raw_dst_id: &str,
+    msg_type_code: i32,
+    msg_info: &Value,
+    client_id: i64,
+) -> Result<(), String> {
+    let is_group = dst_type == 1;
+    let target_id = session.resolve_wire_thread_id(dst_type, raw_dst_id)?;
+    let mut params = serde_json::Map::new();
+    params.insert("ttl".to_string(), json!(0));
+    params.insert("msgType".to_string(), json!(msg_type_code));
+    params.insert("clientId".to_string(), json!(client_id.to_string()));
+    params.insert("msgInfo".to_string(), json!(msg_info.to_string()));
+    if is_group {
+        params.insert("visibility".to_string(), json!(0));
+        params.insert("grid".to_string(), json!(target_id));
+    } else {
+        params.insert("toId".to_string(), json!(target_id));
+        params.insert("imei".to_string(), json!(session.imei));
+    }
+    let url = if is_group {
+        format!("{}/api/group/forward", session.service_url("file")?)
+    } else {
+        format!("{}/api/message/forward", session.service_url("file")?)
+    };
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&Value::Object(params)))?;
+    Ok(())
+}
+
+/// Forwards text, image, file, sticker, link, or contact-card messages to 1..=5 target threads.
+pub fn forward_rich_message(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    meta: &StoredMessageMeta,
+    dst_type: i32,
+    dst_ids: &[String],
+) -> Result<i64, String> {
+    if dst_ids.is_empty() || dst_ids.len() > 5 {
+        return Err("Chỉ có thể chuyển tiếp tới 1–5 hội thoại mỗi lần".to_string());
+    }
+    let raw_params: Value = serde_json::from_str(&meta.raw_json).unwrap_or(Value::Null);
+    let base_ts = chrono::Utc::now().timestamp_millis();
+
+    match meta.kind.as_str() {
+        "text" | "" => forward_message(agent, session, &meta.text, dst_type, dst_ids),
+        "image" => {
+            if meta.url.trim().is_empty() && meta.thumb.trim().is_empty() {
+                return Err("Không tìm thấy đường dẫn ảnh để chuyển tiếp".to_string());
+            }
+            let ori_url = if !meta.url.trim().is_empty() {
+                meta.url.trim()
+            } else {
+                meta.thumb.trim()
+            };
+            let thumb_url = if !meta.thumb.trim().is_empty() {
+                meta.thumb.trim()
+            } else {
+                ori_url
+            };
+            let hd_url = raw_params
+                .get("hd")
+                .or_else(|| raw_params.get("hdUrl"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(ori_url);
+            let width = raw_params.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+            let height = raw_params.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+            let msg_info = json!({
+                "title": meta.text.trim(),
+                "oriUrl": ori_url,
+                "thumbUrl": thumb_url,
+                "hdUrl": hd_url,
+                "width": width,
+                "height": height,
+            });
+            for (idx, dst) in dst_ids.iter().enumerate() {
+                post_single_forward(agent, session, dst_type, dst, 2, &msg_info, base_ts + idx as i64)?;
+            }
+            Ok(dst_ids.len() as i64)
+        }
+        "file" => {
+            if meta.url.trim().is_empty() {
+                return Err("Không tìm thấy đường dẫn tệp để chuyển tiếp".to_string());
+            }
+            let fname = if meta.file_name.trim().is_empty() {
+                "file".to_string()
+            } else {
+                meta.file_name.trim().to_string()
+            };
+            let ext = raw_params
+                .get("fileExt")
+                .or_else(|| raw_params.get("extension"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    Path::new(&fname)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string()
+                });
+            let checksum = raw_params
+                .get("checksum")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let size = raw_params
+                .get("fileSize")
+                .or_else(|| raw_params.get("size"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            let msg_info = json!({
+                "url": meta.url.trim(),
+                "fileName": fname,
+                "extension": ext,
+                "checksum": checksum,
+                "size": size,
+                "fType": raw_params.get("fType").and_then(|v| v.as_i64()).unwrap_or(1),
+            });
+            for (idx, dst) in dst_ids.iter().enumerate() {
+                post_single_forward(agent, session, dst_type, dst, 1, &msg_info, base_ts + idx as i64)?;
+            }
+            Ok(dst_ids.len() as i64)
+        }
+        "sticker" => {
+            let stk_id = raw_params
+                .get("id")
+                .or_else(|| raw_params.get("stickerId"))
+                .or_else(|| raw_params.get("emoId"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            let cate_id = raw_params
+                .get("catId")
+                .or_else(|| raw_params.get("cateId"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            let stk_type = raw_params
+                .get("type")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1);
+            if stk_id <= 0 {
+                return Err("Thiếu mã sticker để chuyển tiếp".to_string());
+            }
+            let stk = StickerItem {
+                id: stk_id,
+                cate_id,
+                r#type: stk_type,
+                url: meta.url.clone(),
+            };
+            for dst in dst_ids {
+                let _ = send_sticker(agent, session, dst_type, dst, &stk)?;
+            }
+            Ok(dst_ids.len() as i64)
+        }
+        "link" => {
+            let link_url = if !meta.url.trim().is_empty() {
+                meta.url.trim().to_string()
+            } else {
+                raw_params
+                    .get("href")
+                    .or_else(|| raw_params.get("link"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            if link_url.is_empty() {
+                return Err("Không tìm thấy liên kết để chuyển tiếp".to_string());
+            }
+            let msg_info = json!({
+                "link": link_url,
+                "linkTitle": meta.file_name.trim(),
+                "linkThumb": meta.thumb.trim(),
+                "linkDesc": meta.text.trim(),
+                "message": meta.text.trim(),
+            });
+            for (idx, dst) in dst_ids.iter().enumerate() {
+                post_single_forward(agent, session, dst_type, dst, 10, &msg_info, base_ts + idx as i64)?;
+            }
+            Ok(dst_ids.len() as i64)
+        }
+        "card" => {
+            let uid = raw_params
+                .get("contactUid")
+                .or_else(|| raw_params.get("userId"))
+                .and_then(|v| value_to_string(Some(v)))
+                .unwrap_or_default();
+            if uid.is_empty() {
+                return Err("Thiếu thông tin danh thiếp để chuyển tiếp".to_string());
+            }
+            for dst in dst_ids {
+                send_card(agent, session, dst_type, dst, &uid)?;
+            }
+            Ok(dst_ids.len() as i64)
+        }
+        other => Err(format!("Chưa hỗ trợ chuyển tiếp loại tin nhắn '{other}'.")),
+    }
+}
+
 /// Deletes a message remotely for the current user (`deleteMessage`).
 pub fn delete_message_remote(
     agent: &ureq::Agent,
@@ -1190,4 +1391,88 @@ pub fn send_link(
     msg: &str,
 ) -> Result<(), String> {
     send_link_with_preview(agent, session, thread_type, thread_id, link, msg, link, "", "")
+}
+
+/// Calls Zalo's `/api/message/renewlink` (`commandId: 12094`) to refresh expired CDN URLs
+/// for older images, videos, voices, or file attachments.
+///
+/// # Errors
+/// Returns an error if session/wire-ID resolution fails, the server rejects renewal, or
+/// no allowlisted Zalo CDN URL is returned.
+pub fn renew_media_link(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    meta: &StoredMessageMeta,
+) -> Result<(String, String), String> {
+    let is_group = thread_type == 1;
+    let to_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
+    let mut info_map = serde_json::from_str::<serde_json::Map<String, Value>>(&meta.raw_json)
+        .unwrap_or_default();
+    let normalize_media_ref = |u: &str| crate::zalo::api::jxl_to_jpg_url(u);
+    if !meta.url.trim().is_empty() {
+        let clean = normalize_media_ref(&meta.url);
+        info_map.insert("url".to_string(), json!(clean.clone()));
+        info_map.insert("normalUrl".to_string(), json!(clean.clone()));
+        info_map.insert("oriUrl".to_string(), json!(clean));
+    }
+    if !meta.thumb.trim().is_empty() {
+        let clean_t = normalize_media_ref(&meta.thumb);
+        info_map.insert("thumbUrl".to_string(), json!(clean_t));
+    }
+    if let Some(hd_val) = info_map.get("hd").and_then(|v| v.as_str()).map(normalize_media_ref) {
+        if !hd_val.is_empty() {
+            info_map.insert("hdUrl".to_string(), json!(hd_val));
+        }
+    }
+    if !meta.file_name.trim().is_empty() {
+        info_map
+            .entry("fileName".to_string())
+            .or_insert_with(|| json!(meta.file_name.trim()));
+    }
+    info_map.entry("isE2EE".to_string()).or_insert_with(|| json!(0));
+    info_map.entry("isOriginal".to_string()).or_insert_with(|| json!(0));
+
+    let msg_type_val: Value = if let Ok(n) = meta.msg_type.trim().parse::<i64>() {
+        json!(n)
+    } else if meta.kind == "file" {
+        json!(22)
+    } else if meta.kind == "video" {
+        json!(15)
+    } else if meta.kind == "voice" {
+        json!(6)
+    } else {
+        json!(2)
+    };
+    let client_id = if !meta.cli_msg_id.trim().is_empty() && meta.cli_msg_id != "0" {
+        meta.cli_msg_id.trim()
+    } else {
+        meta.msg_id.trim()
+    };
+    let payload = json!({
+        "toId": to_id,
+        "msgType": msg_type_val,
+        "msgInfo": Value::Object(info_map).to_string(),
+        "clientId": client_id,
+        "imei": session.imei,
+        "isGroup": if is_group { 1 } else { 0 },
+    });
+    let url = format!("{}/api/message/renewlink", session.service_url("file")?);
+    let data = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+
+    let pick = |keys: &[&str]| -> String {
+        keys.iter()
+            .filter_map(|k| data.get(*k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .find(|s| crate::zalo::api::is_allowed_zalo_cdn_url(s))
+            .unwrap_or("")
+            .to_string()
+    };
+    let new_url = pick(&["fileUrl", "oriUrl", "hdUrl", "normalUrl", "url"]);
+    let new_thumb = pick(&["thumbUrl", "thumb"]);
+    if new_url.is_empty() && new_thumb.is_empty() {
+        return Err("Server không trả về link CDN mới hợp lệ".to_string());
+    }
+    Ok((new_url, new_thumb))
 }

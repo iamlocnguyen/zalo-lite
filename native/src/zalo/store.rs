@@ -16,7 +16,7 @@ use crate::models::{
 const DEFAULT_PAGE_LIMIT: i64 = 50;
 const MAX_PAGE_LIMIT: i64 = 100;
 
-/// Metadata of a stored message needed for remote actions (undo, reaction, seen, quote).
+/// Metadata of a stored message needed for remote actions (undo, reaction, seen, quote, forward).
 #[derive(Debug, Clone)]
 pub struct StoredMessageMeta {
     pub msg_id: String,
@@ -26,9 +26,25 @@ pub struct StoredMessageMeta {
     pub is_self: bool,
     pub ts: i64,
     pub msg_type: String,
+    pub kind: String,
     pub text: String,
+    pub url: String,
     pub thumb: String,
+    pub file_name: String,
     pub ttl: i64,
+    pub raw_json: String,
+}
+
+/// Persisted composer draft stored per conversation in `chat.db`.
+#[derive(Debug, Clone, Default)]
+pub struct PersistedDraft {
+    pub thread_type: i32,
+    pub thread_id: String,
+    pub text: String,
+    pub reply_msg_id: String,
+    pub reply_sender: String,
+    pub reply_preview: String,
+    pub updated_at_ms: i64,
 }
 
 /// Conversation seed payload used during contact/group sync.
@@ -198,6 +214,35 @@ impl ChatStore {
             CREATE TABLE IF NOT EXISTS store_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS queue_cursors (
+                account_id TEXT NOT NULL,
+                queue_name TEXT NOT NULL,
+                last_action_id TEXT NOT NULL DEFAULT '',
+                pre_ids_json TEXT NOT NULL DEFAULT '[]',
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, queue_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS thread_drafts (
+                account_id TEXT NOT NULL,
+                thread_type INTEGER NOT NULL,
+                thread_id TEXT NOT NULL,
+                text TEXT NOT NULL DEFAULT '',
+                reply_msg_id TEXT NOT NULL DEFAULT '',
+                reply_sender TEXT NOT NULL DEFAULT '',
+                reply_preview TEXT NOT NULL DEFAULT '',
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, thread_type, thread_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS cached_account_lists (
+                account_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                json_data TEXT NOT NULL DEFAULT '[]',
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, kind)
             );
             ",
         )
@@ -1219,17 +1264,289 @@ impl ChatStore {
             .optional()
             .map_err(|e| format!("Query latest message failed: {e}"))
     }
+
+    /// Loads the saved `(last_action_id, pre_ids)` cursor for a WebSocket queue (`"510_0"`, `"511_0"`).
+    /// Returns `None` if no valid cursor (`!= ""`, `"0"`, `"1"`) is stored yet.
+    pub fn load_queue_cursor(
+        &self,
+        account_id: &str,
+        queue_name: &str,
+    ) -> Option<(String, Vec<String>)> {
+        let uid = account_id.trim();
+        let q = queue_name.trim();
+        if uid.is_empty() || q.is_empty() {
+            return None;
+        }
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT last_action_id, pre_ids_json FROM queue_cursors
+                 WHERE account_id = ?1 AND queue_name = ?2",
+                params![uid, q],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (last_id, pre_json) = row?;
+        let last_trimmed = last_id.trim();
+        if last_trimmed.is_empty() || last_trimmed == "0" || last_trimmed == "1" {
+            return None;
+        }
+        let pre_ids: Vec<String> = serde_json::from_str::<Vec<String>>(&pre_json)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| {
+                let t = s.trim();
+                !t.is_empty() && t != "0" && t != "1" && t != last_trimmed
+            })
+            .take(10)
+            .collect();
+        Some((last_trimmed.to_string(), pre_ids))
+    }
+
+    /// Saves the latest `last_action_id` for `queue_name` while rolling up to 10 previous IDs into `pre_ids_json`.
+    /// Ignores invalid placeholder cursors (`""`, `"0"`, `"1"`) or unchanged IDs.
+    pub fn save_queue_cursor(
+        &self,
+        account_id: &str,
+        queue_name: &str,
+        last_action_id: &str,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let uid = account_id.trim();
+        let q = queue_name.trim();
+        let next_id = last_action_id.trim();
+        if uid.is_empty()
+            || q.is_empty()
+            || next_id.is_empty()
+            || next_id == "0"
+            || next_id == "1"
+        {
+            return Ok(());
+        }
+        let existing = self.load_queue_cursor(uid, q);
+        if let Some((ref cur_id, _)) = existing {
+            if cur_id == next_id {
+                return Ok(());
+            }
+            // Keep monotonic progress when both IDs are numeric so out-of-order frames never rewind.
+            if let (Ok(cur_n), Ok(next_n)) = (cur_id.parse::<u128>(), next_id.parse::<u128>()) {
+                if next_n <= cur_n {
+                    return Ok(());
+                }
+            }
+        }
+        let mut pre_ids: Vec<String> = Vec::with_capacity(10);
+        if let Some((prev_id, prev_list)) = existing {
+            pre_ids.push(prev_id);
+            for old in prev_list {
+                if old != next_id && !pre_ids.iter().any(|x| x == &old) {
+                    pre_ids.push(old);
+                    if pre_ids.len() >= 10 {
+                        break;
+                    }
+                }
+            }
+        }
+        let pre_json = serde_json::to_string(&pre_ids).unwrap_or_else(|_| "[]".to_string());
+        self.conn
+            .execute(
+                "INSERT INTO queue_cursors (account_id, queue_name, last_action_id, pre_ids_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(account_id, queue_name) DO UPDATE SET
+                    last_action_id = excluded.last_action_id,
+                    pre_ids_json = excluded.pre_ids_json,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![uid, q, next_id, pre_json, now_ms],
+            )
+            .map_err(|e| format!("Save queue_cursors failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Removes all persisted WS queue cursors for `account_id` (used on explicit logout).
+    pub fn clear_queue_cursors(&self, account_id: &str) -> Result<(), String> {
+        let uid = account_id.trim();
+        if uid.is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "DELETE FROM queue_cursors WHERE account_id = ?1",
+                params![uid],
+            )
+            .map_err(|e| format!("Clear queue_cursors failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Loads all saved composer drafts for `account_id`.
+    pub fn load_thread_drafts(&self, account_id: &str) -> Result<Vec<PersistedDraft>, String> {
+        let uid = account_id.trim();
+        if uid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT thread_type, thread_id, text, reply_msg_id, reply_sender, reply_preview, updated_at_ms
+                 FROM thread_drafts WHERE account_id = ?1",
+            )
+            .map_err(|e| format!("Prepare load_thread_drafts failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![uid], |r| {
+                Ok(PersistedDraft {
+                    thread_type: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    text: r.get(2)?,
+                    reply_msg_id: r.get(3)?,
+                    reply_sender: r.get(4)?,
+                    reply_preview: r.get(5)?,
+                    updated_at_ms: r.get(6)?,
+                })
+            })
+            .map_err(|e| format!("Query load_thread_drafts failed: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("Read draft row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Persists or deletes a single conversation draft (whitespace-only drafts with no reply are deleted).
+    pub fn save_thread_draft(
+        &self,
+        account_id: &str,
+        draft: &PersistedDraft,
+    ) -> Result<(), String> {
+        let uid = account_id.trim();
+        let tid = draft.thread_id.trim();
+        if uid.is_empty() || tid.is_empty() {
+            return Ok(());
+        }
+        if draft.text.trim().is_empty() && draft.reply_msg_id.trim().is_empty() {
+            self.conn
+                .execute(
+                    "DELETE FROM thread_drafts
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                    params![uid, draft.thread_type, tid],
+                )
+                .map_err(|e| format!("Delete thread_drafts failed: {e}"))?;
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "INSERT INTO thread_drafts
+                    (account_id, thread_type, thread_id, text, reply_msg_id, reply_sender, reply_preview, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
+                    text = excluded.text,
+                    reply_msg_id = excluded.reply_msg_id,
+                    reply_sender = excluded.reply_sender,
+                    reply_preview = excluded.reply_preview,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    uid,
+                    draft.thread_type,
+                    tid,
+                    draft.text,
+                    draft.reply_msg_id,
+                    draft.reply_sender,
+                    draft.reply_preview,
+                    draft.updated_at_ms
+                ],
+            )
+            .map_err(|e| format!("Upsert thread_drafts failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Saves serialized list JSON (`"labels"` or `"quick_messages"`) for fast offline startup.
+    pub fn save_cached_json(
+        &self,
+        account_id: &str,
+        kind: &str,
+        json_data: &str,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let uid = account_id.trim();
+        if uid.is_empty() || kind.trim().is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "INSERT INTO cached_account_lists (account_id, kind, json_data, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_id, kind) DO UPDATE SET
+                    json_data = excluded.json_data,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![uid, kind.trim(), json_data, now_ms],
+            )
+            .map_err(|e| format!("Save cached_account_lists failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Loads serialized cached JSON (`"labels"` or `"quick_messages"`) for `account_id`.
+    pub fn load_cached_json(&self, account_id: &str, kind: &str) -> Option<String> {
+        let uid = account_id.trim();
+        if uid.is_empty() || kind.trim().is_empty() {
+            return None;
+        }
+        self.conn
+            .query_row(
+                "SELECT json_data FROM cached_account_lists
+                 WHERE account_id = ?1 AND kind = ?2",
+                params![uid, kind.trim()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Clears persisted drafts and cached UI lists for `account_id` on explicit logout.
+    pub fn clear_account_ui_caches(&self, account_id: &str) -> Result<(), String> {
+        let uid = account_id.trim();
+        if uid.is_empty() {
+            return Ok(());
+        }
+        let _ = self
+            .conn
+            .execute("DELETE FROM thread_drafts WHERE account_id = ?1", params![uid]);
+        let _ = self.conn.execute(
+            "DELETE FROM cached_account_lists WHERE account_id = ?1",
+            params![uid],
+        );
+        Ok(())
+    }
+}
+
+fn map_stored_message_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessageMeta> {
+    Ok(StoredMessageMeta {
+        msg_id: row.get(0)?,
+        cli_msg_id: row.get(1)?,
+        sender_id: row.get(2)?,
+        sender_name: row.get(3).unwrap_or_default(),
+        is_self: row.get::<_, i64>(4).unwrap_or(0) != 0,
+        ts: row.get(5)?,
+        msg_type: row.get(6).unwrap_or_default(),
+        kind: row.get(7).unwrap_or_default(),
+        text: row.get(8).unwrap_or_default(),
+        url: row.get(9).unwrap_or_default(),
+        thumb: row.get(10).unwrap_or_default(),
+        file_name: row.get(11).unwrap_or_default(),
+        ttl: row.get(12).unwrap_or(0),
+        raw_json: row.get(13).unwrap_or_else(|_| "{}".to_string()),
+    })
 }
 
 fn lookup_sender_display_name(
-    tx: &rusqlite::Transaction<'_>,
+    conn: &rusqlite::Connection,
     account_id: &str,
     thread_type: i32,
     thread_id: &str,
     sender_id: &str,
 ) -> String {
     if thread_type == 1 {
-        if let Ok(Some(n)) = tx
+        if let Ok(Some(n)) = conn
             .query_row(
                 "SELECT display_name FROM group_members
                  WHERE account_id = ?1 AND group_id = ?2 AND user_id = ?3 LIMIT 1",
@@ -1243,7 +1560,7 @@ fn lookup_sender_display_name(
             }
         }
     }
-    if let Ok(Some(n)) = tx
+    if let Ok(Some(n)) = conn
         .query_row(
             "SELECT name FROM conversations
              WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2 LIMIT 1",
@@ -1612,7 +1929,7 @@ impl ChatStore {
         let lim = limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT);
         let fetch_lim = lim + 1;
 
-        let mut messages: Vec<ChatMessage> = Vec::new();
+        let mut rows_with_layout: Vec<(ChatMessage, Option<String>)> = Vec::new();
         if let Some(cursor) = before_ts {
             let mut stmt = self
                 .conn
@@ -1627,10 +1944,13 @@ impl ChatStore {
                 )
                 .map_err(|e| format!("Prepare get_messages(cursor) failed: {e}"))?;
             let rows = stmt
-                .query_map(params![account_id, thread_type, thread_id, cursor, fetch_lim], map_message_row)
+                .query_map(
+                    params![account_id, thread_type, thread_id, cursor, fetch_lim],
+                    map_message_row_with_layout,
+                )
                 .map_err(|e| format!("Query get_messages(cursor) failed: {e}"))?;
             for r in rows {
-                messages.push(r.map_err(|e| format!("Read message row failed: {e}"))?);
+                rows_with_layout.push(r.map_err(|e| format!("Read message row failed: {e}"))?);
             }
         } else {
             let mut stmt = self
@@ -1646,27 +1966,25 @@ impl ChatStore {
                 )
                 .map_err(|e| format!("Prepare get_messages failed: {e}"))?;
             let rows = stmt
-                .query_map(params![account_id, thread_type, thread_id, fetch_lim], map_message_row)
+                .query_map(
+                    params![account_id, thread_type, thread_id, fetch_lim],
+                    map_message_row_with_layout,
+                )
                 .map_err(|e| format!("Query get_messages failed: {e}"))?;
             for r in rows {
-                messages.push(r.map_err(|e| format!("Read message row failed: {e}"))?);
+                rows_with_layout.push(r.map_err(|e| format!("Read message row failed: {e}"))?);
             }
         }
 
-        let has_more = messages.len() as i64 > lim;
+        let has_more = rows_with_layout.len() as i64 > lim;
         if has_more {
-            messages.truncate(lim as usize);
+            rows_with_layout.truncate(lim as usize);
         }
-        messages.reverse();
+        rows_with_layout.reverse();
 
+        let mut messages = merge_group_layout_albums(rows_with_layout);
         if !messages.is_empty() {
-            let ids: Vec<String> = messages.iter().map(|m| m.msg_id.clone()).collect();
-            let reactions_map = self.get_reactions_for_messages(account_id, &ids)?;
-            for msg in &mut messages {
-                if let Some(reacts) = reactions_map.get(&msg.msg_id) {
-                    msg.reactions = reacts.clone();
-                }
-            }
+            self.enrich_messages_metadata(account_id, &mut messages)?;
         }
         Ok((messages, has_more))
     }
@@ -1702,7 +2020,7 @@ impl ChatStore {
         let lim = limit.clamp(10, MAX_PAGE_LIMIT);
         let half = (lim / 2).max(5);
 
-        let mut older: Vec<ChatMessage> = Vec::new();
+        let mut older: Vec<(ChatMessage, Option<String>)> = Vec::new();
         {
             let mut stmt = self
                 .conn
@@ -1719,7 +2037,7 @@ impl ChatStore {
             let rows = stmt
                 .query_map(
                     params![account_id, thread_type, thread_id, target_ts, half + 1],
-                    map_message_row,
+                    map_message_row_with_layout,
                 )
                 .map_err(|e| format!("Query get_messages_around(older) failed: {e}"))?;
             for r in rows {
@@ -1732,7 +2050,7 @@ impl ChatStore {
         }
         older.reverse();
 
-        let mut newer: Vec<ChatMessage> = Vec::new();
+        let mut newer: Vec<(ChatMessage, Option<String>)> = Vec::new();
         {
             let mut stmt = self
                 .conn
@@ -1749,7 +2067,7 @@ impl ChatStore {
             let rows = stmt
                 .query_map(
                     params![account_id, thread_type, thread_id, target_ts, half + 1],
-                    map_message_row,
+                    map_message_row_with_layout,
                 )
                 .map_err(|e| format!("Query get_messages_around(newer) failed: {e}"))?;
             for r in rows {
@@ -1762,16 +2080,83 @@ impl ChatStore {
         }
 
         older.extend(newer);
-        if !older.is_empty() {
-            let ids: Vec<String> = older.iter().map(|m| m.msg_id.clone()).collect();
-            let reactions_map = self.get_reactions_for_messages(account_id, &ids)?;
-            for msg in &mut older {
-                if let Some(reacts) = reactions_map.get(&msg.msg_id) {
-                    msg.reactions = reacts.clone();
+        let mut combined = merge_group_layout_albums(older);
+        if !combined.is_empty() {
+            self.enrich_messages_metadata(account_id, &mut combined)?;
+        }
+        Ok((combined, has_more_older, has_more_newer))
+    }
+
+    /// Attaches reactions in one batch and backfills missing `sender_name` (and quote sender names)
+    /// from `group_members` / 1:1 `conversations` using an in-call lookup cache.
+    fn enrich_messages_metadata(&self, account_id: &str, messages: &mut [ChatMessage]) -> Result<(), String> {
+        let ids: Vec<String> = messages.iter().map(|m| m.msg_id.clone()).collect();
+        let reactions_map = self.get_reactions_for_messages(account_id, &ids)?;
+        let mut name_cache: HashMap<(i32, String, String), String> = HashMap::new();
+        for msg in messages {
+            if let Some(reacts) = reactions_map.get(&msg.msg_id) {
+                msg.reactions = reacts.clone();
+            }
+            if !msg.is_self && msg.sender_name.trim().is_empty() && !msg.sender_id.is_empty() {
+                let key = (msg.thread_type, msg.thread_id.clone(), msg.sender_id.clone());
+                let resolved = name_cache.entry(key).or_insert_with(|| {
+                    lookup_sender_display_name(&self.conn, account_id, msg.thread_type, &msg.thread_id, &msg.sender_id)
+                });
+                if !resolved.is_empty() {
+                    msg.sender_name = resolved.clone();
+                }
+            }
+            if let Some(q) = msg.quote.as_mut() {
+                if q.sender_name.trim().is_empty() && !q.sender_id.is_empty() {
+                    let key = (msg.thread_type, msg.thread_id.clone(), q.sender_id.clone());
+                    let resolved = name_cache.entry(key).or_insert_with(|| {
+                        lookup_sender_display_name(&self.conn, account_id, msg.thread_type, &msg.thread_id, &q.sender_id)
+                    });
+                    if !resolved.is_empty() {
+                        q.sender_name = resolved.clone();
+                    }
                 }
             }
         }
-        Ok((older, has_more_older, has_more_newer))
+        Ok(())
+    }
+
+    /// Returns the oldest numeric server `msg_id` (`msg_id GLOB '[0-9]*'`) stored for a thread,
+    /// optionally bounded by `ts <= max_ts`, to serve as the cursor for `/api/cm/getoldv2`.
+    pub fn oldest_numeric_msg_id(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+        max_ts: Option<i64>,
+    ) -> Result<Option<String>, String> {
+        if let Some(ts) = max_ts {
+            self.conn
+                .query_row(
+                    "SELECT msg_id FROM messages
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                       AND ts <= ?4 AND msg_id GLOB '[0-9]*' AND msg_id != '0'
+                     ORDER BY ts ASC, length(msg_id) ASC, msg_id ASC
+                     LIMIT 1",
+                    params![account_id, thread_type, thread_id, ts],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| format!("oldest_numeric_msg_id(bounded) failed: {e}"))
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT msg_id FROM messages
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                       AND msg_id GLOB '[0-9]*' AND msg_id != '0'
+                     ORDER BY ts ASC, length(msg_id) ASC, msg_id ASC
+                     LIMIT 1",
+                    params![account_id, thread_type, thread_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| format!("oldest_numeric_msg_id failed: {e}"))
+        }
     }
 
     /// Batched reaction lookup for a slice of `msg_id`s (avoids N+1 queries).
@@ -1851,23 +2236,10 @@ impl ChatStore {
     pub fn get_message_by_id(&self, account_id: &str, msg_id: &str) -> Result<Option<StoredMessageMeta>, String> {
         self.conn
             .query_row(
-                "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, text, ttl, thumb
+                "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, kind, text, url, thumb, file_name, ttl, raw_json
                  FROM messages WHERE account_id = ?1 AND msg_id = ?2 LIMIT 1",
                 params![account_id, msg_id],
-                |row| {
-                    Ok(StoredMessageMeta {
-                        msg_id: row.get(0)?,
-                        cli_msg_id: row.get(1)?,
-                        sender_id: row.get(2)?,
-                        sender_name: row.get(3).unwrap_or_default(),
-                        is_self: row.get::<_, i64>(4).unwrap_or(0) != 0,
-                        ts: row.get(5)?,
-                        msg_type: row.get(6).unwrap_or_default(),
-                        text: row.get(7).unwrap_or_default(),
-                        ttl: row.get(8).unwrap_or(0),
-                        thumb: row.get(9).unwrap_or_default(),
-                    })
-                },
+                map_stored_message_meta,
             )
             .optional()
             .map_err(|e| format!("get_message_by_id failed: {e}"))
@@ -1882,25 +2254,12 @@ impl ChatStore {
     ) -> Result<Option<StoredMessageMeta>, String> {
         self.conn
             .query_row(
-                "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, text, ttl, thumb
+                "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, kind, text, url, thumb, file_name, ttl, raw_json
                  FROM messages
                  WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
                  ORDER BY ts DESC LIMIT 1",
                 params![account_id, thread_type, thread_id],
-                |row| {
-                    Ok(StoredMessageMeta {
-                        msg_id: row.get(0)?,
-                        cli_msg_id: row.get(1)?,
-                        sender_id: row.get(2)?,
-                        sender_name: row.get(3).unwrap_or_default(),
-                        is_self: row.get::<_, i64>(4).unwrap_or(0) != 0,
-                        ts: row.get(5)?,
-                        msg_type: row.get(6).unwrap_or_default(),
-                        text: row.get(7).unwrap_or_default(),
-                        ttl: row.get(8).unwrap_or(0),
-                        thumb: row.get(9).unwrap_or_default(),
-                    })
-                },
+                map_stored_message_meta,
             )
             .optional()
             .map_err(|e| format!("get_latest_message failed: {e}"))
@@ -2476,10 +2835,11 @@ impl ChatStore {
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO group_members (account_id, group_id, user_id, display_name, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
+                    "INSERT INTO group_members (account_id, group_id, user_id, display_name, avatar_url, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT(account_id, group_id, user_id) DO UPDATE SET
-                        display_name = excluded.display_name,
+                        display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE group_members.display_name END,
+                        avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE group_members.avatar_url END,
                         updated_at = excluded.updated_at",
                 )
                 .map_err(|e| format!("Prepare upsert_group_members failed: {e}"))?;
@@ -2487,7 +2847,7 @@ impl ChatStore {
                 if m.user_id.trim().is_empty() {
                     continue;
                 }
-                stmt.execute(params![account_id, group_id, m.user_id, m.display_name, now])
+                stmt.execute(params![account_id, group_id, m.user_id, m.display_name, m.avatar_url, now])
                     .map_err(|e| format!("Execute upsert_group_members failed: {e}"))?;
             }
         }
@@ -2499,7 +2859,7 @@ impl ChatStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT user_id, display_name FROM group_members
+                "SELECT user_id, display_name, avatar_url FROM group_members
                  WHERE account_id = ?1 AND group_id = ?2 ORDER BY display_name ASC",
             )
             .map_err(|e| format!("Prepare get_group_members failed: {e}"))?;
@@ -2508,6 +2868,7 @@ impl ChatStore {
                 Ok(GroupMember {
                     user_id: row.get(0)?,
                     display_name: row.get(1)?,
+                    avatar_url: row.get(2).unwrap_or_default(),
                 })
             })
             .map_err(|e| format!("Query get_group_members failed: {e}"))?;
@@ -2516,6 +2877,58 @@ impl ChatStore {
             out.push(r.map_err(|e| format!("Read group_member row failed: {e}"))?);
         }
         Ok(out)
+    }
+
+    /// Finds `(thread_type, thread_id, StoredMessageMeta)` matching `media_url` (including
+    /// its legacy `/jxl/...jxl` form if the UI already converted `/jxl/` -> `/jpg/`).
+    pub fn find_message_by_media_url(
+        &self,
+        account_id: &str,
+        media_url: &str,
+    ) -> Result<Option<(i32, String, StoredMessageMeta)>, String> {
+        let alt_jxl = if media_url.contains("/jpg/") {
+            media_url.replace("/jpg/", "/jxl/").replace(".jpg", ".jxl")
+        } else {
+            media_url.to_string()
+        };
+        let hit: Option<(i32, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT thread_type, thread_id, msg_id FROM messages
+                 WHERE account_id = ?1 AND (url = ?2 OR thumb = ?2 OR url = ?3 OR thumb = ?3)
+                 ORDER BY ts DESC LIMIT 1",
+                params![account_id, media_url, alt_jxl],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| format!("find_message_by_media_url failed: {e}"))?;
+        let Some((tt, tid, mid)) = hit else {
+            return Ok(None);
+        };
+        let Some(meta) = self.get_message_by_id(account_id, &mid)? else {
+            return Ok(None);
+        };
+        Ok(Some((tt, tid, meta)))
+    }
+
+    /// Updates `url` and/or `thumb` in SQLite after `/api/message/renewlink` returns fresh CDN links.
+    pub fn update_message_media_urls(
+        &self,
+        account_id: &str,
+        msg_id: &str,
+        new_url: &str,
+        new_thumb: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE messages
+                 SET url = CASE WHEN ?3 != '' THEN ?3 ELSE url END,
+                     thumb = CASE WHEN ?4 != '' THEN ?4 ELSE thumb END
+                 WHERE account_id = ?1 AND msg_id = ?2",
+                params![account_id, msg_id, new_url, new_thumb],
+            )
+            .map_err(|e| format!("update_message_media_urls failed: {e}"))?;
+        Ok(())
     }
 
     /// Releases freeable SQLite page cache memory while idle or hidden in System Tray.
@@ -2529,7 +2942,7 @@ impl ChatStore {
     }
 }
 
-fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
+fn map_message_row_with_layout(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ChatMessage, Option<String>)> {
     let quote_raw: String = row.get(13).unwrap_or_default();
     let quote = if quote_raw.trim().is_empty() {
         None
@@ -2537,15 +2950,23 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         serde_json::from_str::<QuoteInfo>(&quote_raw).ok()
     };
     let attach_raw: String = row.get(14).unwrap_or_default();
-    let attachments = if attach_raw.trim().is_empty() || attach_raw == "[]" {
+    let mut attachments = if attach_raw.trim().is_empty() || attach_raw == "[]" {
         Vec::new()
     } else {
         serde_json::from_str::<Vec<AttachmentItem>>(&attach_raw).unwrap_or_default()
     };
+    for att in &mut attachments {
+        if !att.url.is_empty() {
+            att.url = crate::zalo::api::jxl_to_jpg_url(&att.url);
+        }
+        if !att.thumb.is_empty() {
+            att.thumb = crate::zalo::api::jxl_to_jpg_url(&att.thumb);
+        }
+    }
     let mut kind: String = row.get(7)?;
     let mut text: String = row.get(8)?;
-    let url: String = row.get(9)?;
-    let thumb: String = row.get(10)?;
+    let mut url: String = row.get(9)?;
+    let mut thumb: String = row.get(10)?;
     let mut file_name: String = row.get(11)?;
     let msg_type: String = row.get(15).unwrap_or_default();
     let raw_json: String = row.get(16).unwrap_or_default();
@@ -2559,6 +2980,15 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
             text = "Cuộc bình chọn trong nhóm".to_string();
         }
     }
+    crate::zalo::ws::normalize_legacy_display_fields(
+        &mut kind,
+        &msg_type,
+        &mut text,
+        &mut url,
+        &mut thumb,
+        &mut file_name,
+        &raw_json,
+    );
     let (kind, rich) = crate::zalo::ws::parse_rich_card_meta(
         &kind,
         &msg_type,
@@ -2573,27 +3003,87 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     } else {
         0
     };
-    Ok(ChatMessage {
-        thread_type: row.get(0)?,
-        thread_id: row.get(1)?,
-        msg_id: row.get(2)?,
-        sender_id: row.get(3)?,
-        sender_name: row.get(4)?,
-        ts: row.get(5)?,
-        is_self: row.get::<_, i64>(6).unwrap_or(0) != 0,
-        kind,
-        text,
-        url,
-        thumb,
-        file_name,
-        deleted: row.get::<_, i64>(12).unwrap_or(0) != 0,
-        quote,
-        attachments,
-        reactions: Vec::new(),
-        poll_id,
-        rich,
-        ..Default::default()
-    })
+    let group_layout_id = crate::zalo::ws::extract_group_layout_id(&raw_json);
+    Ok((
+        ChatMessage {
+            thread_type: row.get(0)?,
+            thread_id: row.get(1)?,
+            msg_id: row.get(2)?,
+            sender_id: row.get(3)?,
+            sender_name: row.get(4)?,
+            ts: row.get(5)?,
+            is_self: row.get::<_, i64>(6).unwrap_or(0) != 0,
+            kind,
+            text,
+            url,
+            thumb,
+            file_name,
+            deleted: row.get::<_, i64>(12).unwrap_or(0) != 0,
+            quote,
+            attachments,
+            reactions: Vec::new(),
+            poll_id,
+            rich,
+            ..Default::default()
+        },
+        group_layout_id,
+    ))
+}
+
+#[allow(dead_code)]
+fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
+    map_message_row_with_layout(row).map(|(m, _)| m)
+}
+
+/// Merges consecutive `image` messages carrying the same `group_layout_id` into one album bubble.
+fn merge_group_layout_albums(rows: Vec<(ChatMessage, Option<String>)>) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(rows.len());
+    let mut prev_layout: Option<(String, String, bool)> = None;
+
+    for (msg, layout_opt) in rows {
+        let can_merge = !msg.deleted
+            && msg.kind == "image"
+            && (!msg.url.is_empty() || !msg.thumb.is_empty())
+            && layout_opt.is_some()
+            && prev_layout.as_ref().is_some_and(|(lid, sid, is_self)| {
+                layout_opt.as_deref() == Some(lid.as_str())
+                    && *sid == msg.sender_id
+                    && *is_self == msg.is_self
+            });
+        if can_merge {
+            if let Some(prev) = out.last_mut() {
+                if prev.attachments.is_empty() {
+                    prev.attachments.push(AttachmentItem {
+                        kind: "image".to_string(),
+                        url: prev.url.clone(),
+                        thumb: prev.thumb.clone(),
+                        file_name: prev.file_name.clone(),
+                        text: prev.text.clone(),
+                    });
+                }
+                if msg.attachments.is_empty() {
+                    prev.attachments.push(AttachmentItem {
+                        kind: "image".to_string(),
+                        url: msg.url,
+                        thumb: msg.thumb,
+                        file_name: msg.file_name,
+                        text: msg.text.clone(),
+                    });
+                } else {
+                    prev.attachments.extend(msg.attachments);
+                }
+                if prev.text.trim().is_empty() && !msg.text.trim().is_empty() {
+                    prev.text = msg.text;
+                }
+                continue;
+            }
+        }
+        prev_layout = layout_opt
+            .filter(|_| !msg.deleted && msg.kind == "image")
+            .map(|lid| (lid, msg.sender_id.clone(), msg.is_self));
+        out.push(msg);
+    }
+    out
 }
 
 /// Formats conversation sidebar preview with sender prefix for self (`"Bạn: ..."`)

@@ -143,24 +143,9 @@ pub fn update_account_setting(
     Ok(())
 }
 
-/// Lists conversation classification labels (`getLabels`).
-pub fn fetch_labels(agent: &ureq::Agent, session: &ZaloSession) -> Result<Vec<LabelItem>, String> {
-    let url = format!("{}/api/convlabel/get", session.service_url("label")?);
-    let data = call_zalo_api(
-        agent,
-        session,
-        "GET",
-        &url,
-        &[],
-        Some(&json!({ "imei": session.imei })),
-    )?;
-    let label_data = match data.get("labelData") {
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-        Some(v) => v.clone(),
-        None => data,
-    };
+fn parse_label_items(val: &Value) -> Vec<LabelItem> {
     let mut out = Vec::new();
-    if let Some(arr) = label_data.as_array() {
+    if let Some(arr) = val.as_array() {
         for item in arr {
             let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
             let text = item
@@ -186,7 +171,62 @@ pub fn fetch_labels(agent: &ureq::Agent, session: &ZaloSession) -> Result<Vec<La
             });
         }
     }
-    Ok(out)
+    out
+}
+
+fn fetch_raw_labels(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+) -> Result<(i64, Vec<Value>), String> {
+    let url = format!("{}/api/convlabel/get", session.service_url("label")?);
+    let data = call_zalo_api(
+        agent,
+        session,
+        "GET",
+        &url,
+        &[],
+        Some(&json!({ "imei": session.imei })),
+    )?;
+    let version = data.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+    let arr: Vec<Value> = match data.get("labelData") {
+        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s).unwrap_or_default(),
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    Ok((version, arr))
+}
+
+fn mutate_labels<F>(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    mutator: F,
+) -> Result<Vec<LabelItem>, String>
+where
+    F: FnOnce(&mut Vec<Value>) -> Result<(), String>,
+{
+    let (version, mut label_arr) = fetch_raw_labels(agent, session)?;
+    mutator(&mut label_arr)?;
+    let upd_url = format!("{}/api/convlabel/update", session.service_url("label")?);
+    let payload = json!({
+        "labelData": Value::Array(label_arr.clone()).to_string(),
+        "version": version,
+        "imei": session.imei,
+    });
+    let upd = call_zalo_api(agent, session, "POST", &upd_url, &[], Some(&payload))?;
+    let updated_val = match upd.get("labelData") {
+        Some(Value::String(s)) => {
+            serde_json::from_str::<Value>(s).unwrap_or(Value::Array(label_arr))
+        }
+        Some(v) if v.is_array() => v.clone(),
+        _ => Value::Array(label_arr),
+    };
+    Ok(parse_label_items(&updated_val))
+}
+
+/// Lists conversation classification labels (`getLabels`).
+pub fn fetch_labels(agent: &ureq::Agent, session: &ZaloSession) -> Result<Vec<LabelItem>, String> {
+    let (_, arr) = fetch_raw_labels(agent, session)?;
+    Ok(parse_label_items(&Value::Array(arr)))
 }
 
 /// Fetches pinned conversation keys (`getPinConversations`) and parses `"u<uid>"` / `"g<gid>"` into `(thread_type, thread_id)`.
@@ -315,76 +355,134 @@ pub fn toggle_conversation_label(
     label_id: i64,
     thread_id: &str,
 ) -> Result<Vec<LabelItem>, String> {
-    let get_url = format!("{}/api/convlabel/get", session.service_url("label")?);
-    let cur = call_zalo_api(
-        agent,
-        session,
-        "GET",
-        &get_url,
-        &[],
-        Some(&json!({ "imei": session.imei })),
-    )?;
-    let version = cur.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
-    let mut label_arr: Vec<Value> = match cur.get("labelData") {
-        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s).unwrap_or_default(),
-        Some(Value::Array(a)) => a.clone(),
-        _ => Vec::new(),
-    };
     let tid = thread_id.trim();
-    let mut found = false;
-    for item in &mut label_arr {
-        if item.get("id").and_then(|v| v.as_i64()) == Some(label_id) {
-            found = true;
-            let mut convs: Vec<String> = item
-                .get("conversations")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| value_to_string(Some(x))).collect())
-                .unwrap_or_default();
-            if let Some(pos) = convs.iter().position(|c| c == tid) {
-                convs.remove(pos);
-            } else {
-                convs.push(tid.to_string());
-            }
-            if let Some(obj) = item.as_object_mut() {
-                obj.insert("conversations".to_string(), json!(convs));
+    mutate_labels(agent, session, |label_arr| {
+        let mut found = false;
+        for item in label_arr.iter_mut() {
+            if item.get("id").and_then(|v| v.as_i64()) == Some(label_id) {
+                found = true;
+                let mut convs: Vec<String> = item
+                    .get("conversations")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| value_to_string(Some(x))).collect())
+                    .unwrap_or_default();
+                if let Some(pos) = convs.iter().position(|c| c == tid) {
+                    convs.remove(pos);
+                } else {
+                    convs.push(tid.to_string());
+                }
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("conversations".to_string(), json!(convs));
+                }
             }
         }
+        if !found {
+            return Err("Không tìm thấy nhãn phân loại cần cập nhật.".to_string());
+        }
+        Ok(())
+    })
+}
+
+/// Creates a new conversation classification label (`createLabel`).
+pub fn create_label(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    text: &str,
+    color: &str,
+) -> Result<Vec<LabelItem>, String> {
+    let clean_text = text.trim();
+    if clean_text.is_empty() || clean_text.chars().count() > 30 {
+        return Err("Tên nhãn phải từ 1–30 ký tự.".to_string());
     }
-    if !found {
-        return Err("Không tìm thấy nhãn phân loại cần cập nhật.".to_string());
-    }
-    let upd_url = format!("{}/api/convlabel/update", session.service_url("label")?);
-    let payload = json!({
-        "labelData": Value::Array(label_arr.clone()).to_string(),
-        "version": version,
-        "imei": session.imei,
-    });
-    let upd = call_zalo_api(agent, session, "POST", &upd_url, &[], Some(&payload))?;
-    let updated_val = match upd.get("labelData") {
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Array(label_arr)),
-        Some(v) if v.is_array() => v.clone(),
-        _ => Value::Array(label_arr),
+    let clean_color = if color.trim().starts_with('#') && color.trim().len() == 7 {
+        color.trim().to_string()
+    } else {
+        "#0068FF".to_string()
     };
-    let mut out = Vec::new();
-    if let Some(arr) = updated_val.as_array() {
-        for item in arr {
-            let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let color = item.get("color").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let conversations: Vec<String> = item
-                .get("conversations")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| value_to_string(Some(x))).collect())
-                .unwrap_or_default();
-            out.push(LabelItem {
-                id,
-                text,
-                color,
-                conversations,
-            });
+    mutate_labels(agent, session, |label_arr| {
+        let duplicate = label_arr.iter().any(|item| {
+            item.get("text")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case(clean_text))
+        });
+        if duplicate {
+            return Err("Nhãn phân loại này đã tồn tại.".to_string());
         }
+        let next_id = label_arr
+            .iter()
+            .filter_map(|item| item.get("id").and_then(|v| v.as_i64()))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        label_arr.push(json!({
+            "id": next_id,
+            "text": clean_text,
+            "color": clean_color,
+            "conversations": [],
+        }));
+        Ok(())
+    })
+}
+
+/// Renames or recolors an existing classification label (`renameLabel`).
+pub fn rename_label(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    label_id: i64,
+    new_text: &str,
+    new_color: Option<&str>,
+) -> Result<Vec<LabelItem>, String> {
+    let clean_text = new_text.trim();
+    if clean_text.is_empty() || clean_text.chars().count() > 30 {
+        return Err("Tên nhãn phải từ 1–30 ký tự.".to_string());
     }
-    Ok(out)
+    mutate_labels(agent, session, |label_arr| {
+        let duplicate = label_arr.iter().any(|item| {
+            item.get("id").and_then(|v| v.as_i64()) != Some(label_id)
+                && item
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case(clean_text))
+        });
+        if duplicate {
+            return Err("Tên nhãn trùng với nhãn đã có.".to_string());
+        }
+        let mut found = false;
+        for item in label_arr.iter_mut() {
+            if item.get("id").and_then(|v| v.as_i64()) == Some(label_id) {
+                found = true;
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("text".to_string(), json!(clean_text));
+                    if let Some(col) = new_color {
+                        let c = col.trim();
+                        if c.starts_with('#') && c.len() == 7 {
+                            obj.insert("color".to_string(), json!(c));
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            return Err("Không tìm thấy nhãn phân loại cần sửa.".to_string());
+        }
+        Ok(())
+    })
+}
+
+/// Deletes an existing classification label (`deleteLabel`).
+pub fn delete_label(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    label_id: i64,
+) -> Result<Vec<LabelItem>, String> {
+    mutate_labels(agent, session, |label_arr| {
+        let before = label_arr.len();
+        label_arr.retain(|item| item.get("id").and_then(|v| v.as_i64()) != Some(label_id));
+        if label_arr.len() == before {
+            return Err("Không tìm thấy nhãn phân loại cần xóa.".to_string());
+        }
+        Ok(())
+    })
 }
 
 /// Lists saved quick-reply messages (`getQuickMessageList`).
@@ -449,6 +547,67 @@ pub fn remove_quick_message(agent: &ureq::Agent, session: &ZaloSession, id: i64)
     Ok(())
 }
 
+/// Fetches server-stored last messages across 1:1 & group conversations via
+/// `/api/preloadconvers/get-last-msgs` (`commandId: 10053`, silent HTTP, 0 phone wake-up).
+pub fn fetch_preload_last_messages(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    known_group_ids: &HashSet<String>,
+) -> Result<Vec<IncomingMessage>, String> {
+    let url = format!(
+        "{}/api/preloadconvers/get-last-msgs",
+        session.service_url("conversation")?
+    );
+    let payload = json!({
+        "threadIdLocalMsgId": "{}",
+        "imei": session.imei,
+    });
+    let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_from_arr = |arr: &[Value], forced_group: Option<bool>| {
+        for raw in arr {
+            let id_to = value_to_string(raw.get("idTo")).unwrap_or_default();
+            let clean_id_to = id_to.strip_prefix('g').unwrap_or(&id_to);
+            let is_group = forced_group.unwrap_or_else(|| {
+                raw.get("isGroup").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || raw.get("isGroup").and_then(|v| v.as_i64()) == Some(1)
+                    || id_to.starts_with('g')
+                    || known_group_ids.contains(clean_id_to)
+            });
+            if let Some(mut inc) = normalize_ws_message_with_aliases(
+                raw,
+                is_group,
+                &session.uid,
+                &session.self_aliases,
+            ) {
+                if let Some(stripped) = inc.thread_id.strip_prefix('g') {
+                    if is_group && !stripped.is_empty() {
+                        inc.thread_id = stripped.to_string();
+                    }
+                }
+                let key = (inc.thread_type, inc.thread_id.clone(), inc.msg_id.clone());
+                if seen.insert(key) {
+                    out.push(inc);
+                }
+            }
+        }
+    };
+
+    for (key, forced) in [
+        ("msgs", Some(false)),
+        ("groupMsgs", Some(true)),
+        ("allmsgs", None),
+        ("allMsgs", None),
+    ] {
+        if let Some(arr) = data.get(key).and_then(|v| v.as_array()) {
+            push_from_arr(arr, forced);
+        }
+    }
+    Ok(out)
+}
+
 /// Fetches recent messages from "Cloud của tôi" (`getCloudMessage`).
 pub fn fetch_cloud_messages(
     agent: &ureq::Agent,
@@ -485,6 +644,75 @@ pub fn fetch_cloud_messages(
     Ok((session.uid.clone(), msgs))
 }
 
+/// Fetches one server-stored group history page (up to 50 messages) from `group_cloud_message`.
+/// Uses `/api/cm/getrecentv2` when `cursor` is empty/`"0"` and `/api/cm/getoldv2` otherwise.
+/// Returns `(messages, next_cursor, has_more)`.
+pub fn fetch_group_history_page(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_id: &str,
+    cursor: &str,
+) -> Result<(Vec<IncomingMessage>, Option<String>, bool), String> {
+    let gid = group_id.trim();
+    if gid.is_empty() || gid == "0" {
+        return Err("group_id không hợp lệ cho fetch_group_history_page".to_string());
+    }
+    let clean_cursor = cursor.trim();
+    let use_recent = clean_cursor.is_empty() || clean_cursor == "0";
+    let base = session.service_url("group_cloud_message")?;
+    let ep = if use_recent {
+        "api/cm/getrecentv2"
+    } else {
+        "api/cm/getoldv2"
+    };
+    let url = format!("{base}/{ep}");
+    let payload = json!({
+        "groupId": gid,
+        "globalMsgId": if use_recent { "0" } else { clean_cursor },
+        "count": 50,
+        "msgIds": [],
+        "imei": session.imei,
+        "src": -1,
+    });
+    // `nretry=0` is mandatory for `group_cloud_message` endpoints to prevent Zalo error 604.
+    let data = call_zalo_api(agent, session, "GET", &url, &[("nretry", "0")], Some(&payload))?;
+    let arr_opt = data
+        .get("groupMsgs")
+        .or_else(|| data.get("msgs"))
+        .or_else(|| data.get("messages"))
+        .and_then(|v| v.as_array());
+    let Some(arr) = arr_opt else {
+        return Ok((Vec::new(), None, false));
+    };
+    if arr.is_empty() {
+        return Ok((Vec::new(), None, false));
+    }
+
+    let mut msgs = Vec::with_capacity(arr.len());
+    for raw in arr {
+        if let Some(mut inc) =
+            normalize_ws_message_with_aliases(raw, true, &session.uid, &session.self_aliases)
+        {
+            inc.thread_id = gid.to_string();
+            msgs.push(inc);
+        }
+    }
+    let has_more = data
+        .get("hasMore")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let next_cursor = value_to_string(data.get("lastMsgId"))
+        .or_else(|| value_to_string(data.get("lastGlobalMsgId")))
+        .filter(|s| !s.is_empty() && s != "0")
+        .or_else(|| {
+            msgs.iter()
+                .map(|m| m.msg_id.clone())
+                .filter(|s| !s.is_empty() && s != "0" && s.chars().all(|c| c.is_ascii_digit()))
+                .min_by_key(|s| (s.len(), s.clone()))
+        });
+    Ok((msgs, next_cursor, has_more))
+}
+
 /// Paginates server-stored message history for a group via `group_cloud_message/api/cm/getrecentv2`
 /// and `/api/cm/getoldv2` (`nretry=0`), stopping cleanly on empty pages, stalled/cyclic cursors,
 /// `hasMore == false`, `max_pages`, or when `on_page` returns `false` (e.g. a page yielded no new rows).
@@ -502,69 +730,14 @@ pub fn fetch_group_history_pages(
     if max_pages == 0 {
         return Ok(());
     }
-    let base = session.service_url("group_cloud_message")?;
     let mut cursor = "0".to_string();
     let mut seen_cursors: HashSet<String> = HashSet::new();
 
-    for page_idx in 0..max_pages {
-        let ep = if page_idx == 0 {
-            "api/cm/getrecentv2"
-        } else {
-            "api/cm/getoldv2"
-        };
-        let url = format!("{base}/{ep}");
-        let payload = json!({
-            "groupId": gid,
-            "globalMsgId": cursor,
-            "count": 50,
-            "msgIds": [],
-            "imei": session.imei,
-            "src": -1,
-        });
-        // `nretry=0` is mandatory for `group_cloud_message` endpoints to prevent Zalo error 604.
-        let data = call_zalo_api(agent, session, "GET", &url, &[("nretry", "0")], Some(&payload))?;
-        let arr_opt = data
-            .get("groupMsgs")
-            .or_else(|| data.get("msgs"))
-            .or_else(|| data.get("messages"))
-            .and_then(|v| v.as_array());
-        let Some(arr) = arr_opt else {
-            break;
-        };
-        if arr.is_empty() {
+    for _ in 0..max_pages {
+        let (msgs, next_cursor, has_more) = fetch_group_history_page(agent, session, gid, &cursor)?;
+        if msgs.is_empty() || !on_page(&msgs) || !has_more {
             break;
         }
-
-        let mut msgs = Vec::with_capacity(arr.len());
-        for raw in arr {
-            if let Some(mut inc) =
-                normalize_ws_message_with_aliases(raw, true, &session.uid, &session.self_aliases)
-            {
-                inc.thread_id = gid.to_string();
-                msgs.push(inc);
-            }
-        }
-        if msgs.is_empty() || !on_page(&msgs) {
-            break;
-        }
-
-        let has_more = data
-            .get("hasMore")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !has_more {
-            break;
-        }
-
-        let next_cursor = value_to_string(data.get("lastMsgId"))
-            .or_else(|| value_to_string(data.get("lastGlobalMsgId")))
-            .filter(|s| !s.is_empty() && s != "0")
-            .or_else(|| {
-                msgs.iter()
-                    .map(|m| m.msg_id.clone())
-                    .filter(|s| !s.is_empty() && s != "0")
-                    .min_by_key(|s| (s.len(), s.clone()))
-            });
         let Some(next) = next_cursor else {
             break;
         };

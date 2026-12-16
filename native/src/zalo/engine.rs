@@ -1,6 +1,7 @@
 //! Pure Rust in-process `ZaloEngine` managing session lifecycle, QR login,
 //! SQLite WAL persistence, direct WSS listener, `PendingFileDoneRegistry`,
 //! and the complete A–Z Zalo API suite (0 Node.js, 0 localhost server).
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -13,14 +14,14 @@ use crate::models::{
     GroupInviteItem, GroupLinkInfo, GroupMember, LabelItem, LinkPreviewMeta, MentionSpan,
     OnlineFriend, OwnProfile, PendingMemberItem, PrivacySettings, QuickMessageItem, QuoteInfo,
     ReminderItem, SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState,
-    StickerCategory, StickerItem, UiEvent,
+    StickerCategory, StickerItem, ThreadDraftRecord, UiEvent,
 };
 use crate::zalo::api::{self, account, board, friends, groups, messaging};
 use crate::zalo::auth::{build_http_agent, login_qr, login_with_cookie, QrLoginEvent, ZaloSession};
 use crate::zalo::dpapi::{
     data_dir, delete_encrypted_session, load_encrypted_session, save_encrypted_session,
 };
-use crate::zalo::store::{ChatStore, ConversationSeed, IncomingMessage};
+use crate::zalo::store::{ChatStore, ConversationSeed, IncomingMessage, PersistedDraft};
 use crate::zalo::sync::{self, SyncProgressEvent, SyncV2Summary};
 use crate::zalo::ws::{spawn_zalo_ws_listener, PendingFileDoneRegistry, WsCommandHub};
 
@@ -58,6 +59,8 @@ pub struct ZaloEngine {
     sync_in_flight: Arc<AtomicBool>,
     sync_cancel: Arc<AtomicBool>,
     sync_contacts_lock: Mutex<()>,
+    group_history_exhausted: RwLock<HashSet<String>>,
+    renewed_media_attempted: RwLock<HashSet<String>>,
     ui_bridge: Arc<Mutex<Option<(Sender<UiEvent>, egui::Context, Arc<Mutex<SharedNotifyState>>)>>>,
 }
 
@@ -96,6 +99,8 @@ impl ZaloEngine {
             sync_in_flight: Arc::new(AtomicBool::new(false)),
             sync_cancel: Arc::new(AtomicBool::new(false)),
             sync_contacts_lock: Mutex::new(()),
+            group_history_exhausted: RwLock::new(HashSet::new()),
+            renewed_media_attempted: RwLock::new(HashSet::new()),
             ui_bridge: Arc::new(Mutex::new(None)),
         }))
     }
@@ -225,35 +230,65 @@ impl ZaloEngine {
                             first
                         })
                         .unwrap_or(false);
-                    let should_delta_sync = {
+                    let (run_silent_catchup, cached_extras) = {
                         self.store
                             .lock()
                             .ok()
                             .map(|mut db| {
                                 let _ = db.merge_self_alias_threads(&uid, &sess.self_aliases);
                                 let _ = db.ensure_self_cloud(&uid);
-                                if is_cold_start {
+                                let extras = if is_cold_start {
                                     self.ws_startup_backfill.store(true, Ordering::Release);
                                     let now_ms = chrono::Utc::now().timestamp_millis();
-                                    let was_unclean =
-                                        db.begin_runtime_session(&uid, now_ms).unwrap_or(false);
-                                    let had_pending = db.claim_resume_sync(&uid).unwrap_or(false);
-                                    was_unclean || had_pending
+                                    let _ = db.begin_runtime_session(&uid, now_ms);
+                                    let _ = db.claim_resume_sync(&uid);
+                                    let drafts: Vec<ThreadDraftRecord> = db
+                                        .load_thread_drafts(&uid)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|d| ThreadDraftRecord {
+                                            thread_type: d.thread_type,
+                                            thread_id: d.thread_id,
+                                            text: d.text,
+                                            reply_msg_id: d.reply_msg_id,
+                                            reply_sender: d.reply_sender,
+                                            reply_preview: d.reply_preview,
+                                        })
+                                        .collect();
+                                    let labels: Vec<LabelItem> = db
+                                        .load_cached_json(&uid, "labels")
+                                        .and_then(|s| serde_json::from_str(&s).ok())
+                                        .unwrap_or_default();
+                                    let quick_messages: Vec<QuickMessageItem> = db
+                                        .load_cached_json(&uid, "quick_messages")
+                                        .and_then(|s| serde_json::from_str(&s).ok())
+                                        .unwrap_or_default();
+                                    Some((drafts, labels, quick_messages))
                                 } else {
-                                    false
-                                }
+                                    None
+                                };
+                                (is_cold_start, extras)
                             })
-                            .unwrap_or(false)
+                            .unwrap_or((false, None))
                     };
+                    if let Some((drafts, labels, quick_messages)) = cached_extras {
+                        self.emit_event(UiEvent::CachedStartupExtras {
+                            drafts,
+                            labels,
+                            quick_messages,
+                        });
+                    }
+                    let sess_bg = sess.clone();
                     self.start_ws(sess);
                     self.emit_state("online", "Đã kết nối Zalo (100% Rust)", None);
                     let eng = Arc::clone(self);
                     thread::spawn(move || {
                         let _ = eng.sync_contacts();
-                        eng.emit_event(UiEvent::ContactsSynced);
-                        if should_delta_sync {
-                            eng.sync_delta_background();
+                        if run_silent_catchup {
+                            // Catch up group messages silently via server Group Cloud API (no cmd 590 phone prompt).
+                            eng.catchup_groups_recent_silent(&sess_bg);
                         }
+                        eng.emit_event(UiEvent::ContactsSynced);
                     });
                 }
                 Err(e) => {
@@ -384,6 +419,8 @@ impl ZaloEngine {
             if let Ok(db) = self.store.lock() {
                 let _ = db.clear_resume_sync(&uid);
                 let _ = db.clear_runtime_state(&uid);
+                let _ = db.clear_queue_cursors(&uid);
+                let _ = db.clear_account_ui_caches(&uid);
             }
         }
         if let Ok(mut g) = self.runtime_started_uid.lock() {
@@ -391,6 +428,12 @@ impl ZaloEngine {
         }
         if let Ok(mut g) = self.session.write() {
             *g = None;
+        }
+        if let Ok(mut g) = self.group_history_exhausted.write() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.renewed_media_attempted.write() {
+            g.clear();
         }
         if let Ok(mut a) = self.account.write() {
             *a = None;
@@ -459,6 +502,40 @@ impl ZaloEngine {
     /// every batch into `chat.db`. Never returns fake success when WS is offline or phone fails.
     pub fn sync_recent_messages(&self, days: i32) -> Result<SyncV2Summary, String> {
         self.run_sync_since_ms(sync::default_from_ms(days), Duration::from_secs(120), false)
+    }
+
+    /// Pulls full `from = 0` message history for a single conversation (`1-1` or `group`) via
+    /// `/api/gid/encrypt` + targeted `cmd 590` so old inactive threads can be loaded on demand.
+    pub fn sync_single_conversation_history(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+    ) -> Result<usize, String> {
+        let sess = self.require_session()?;
+        if self
+            .sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("Đang có một phiên đồng bộ tin nhắn khác, vui lòng đợi xong.".to_string());
+        }
+        let _flight_guard = SyncFlightGuard(&self.sync_in_flight);
+        self.sync_cancel.store(false, Ordering::Release);
+        let cache_dir = data_dir().join("zproto_cache");
+        let saved = sync::sync_single_thread_history(
+            &self.http,
+            &sess,
+            &self.ws_hub,
+            &self.store,
+            &cache_dir,
+            &self.sync_cancel,
+            thread_type,
+            thread_id,
+        )?;
+        if saved > 0 {
+            self.emit_event(UiEvent::ContactsSynced);
+        }
+        Ok(saved)
     }
 
     /// Automatically catches up any messages missed while the app was closed after an explicit
@@ -772,8 +849,115 @@ impl ZaloEngine {
         limit: i64,
     ) -> Result<(Vec<ChatMessage>, bool), String> {
         let uid = self.current_uid()?;
-        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        db.get_messages(&uid, thread_type, thread_id, before_ts, Some(limit))
+        let (msgs, local_has_more) = {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.get_messages(&uid, thread_type, thread_id, before_ts, Some(limit))?
+        };
+        if thread_type == 1 && !local_has_more {
+            let exhausted = self
+                .group_history_exhausted
+                .read()
+                .ok()
+                .is_some_and(|s| s.contains(thread_id));
+            if !exhausted {
+                if let Some(sess) = self.session.read().ok().and_then(|g| g.clone()) {
+                    if let Some((fetched, has_more)) = self.pull_group_history_on_demand(
+                        &sess,
+                        &uid,
+                        thread_id,
+                        before_ts,
+                        limit,
+                        msgs.is_empty(),
+                    ) {
+                        return Ok((fetched, has_more));
+                    }
+                }
+            }
+        }
+        Ok((msgs, local_has_more))
+    }
+
+    /// Pulls up to 2 server history pages (`/api/cm/getrecentv2` for empty groups or `/api/cm/getoldv2`
+    /// when local history ran out) without holding the SQLite lock across network requests.
+    fn pull_group_history_on_demand(
+        &self,
+        sess: &ZaloSession,
+        uid: &str,
+        group_id: &str,
+        before_ts: Option<i64>,
+        limit: i64,
+        was_empty: bool,
+    ) -> Option<(Vec<ChatMessage>, bool)> {
+        let mut cursor = if before_ts.is_none() && was_empty {
+            "0".to_string()
+        } else {
+            let db_cursor = self
+                .store
+                .lock()
+                .ok()
+                .and_then(|db| db.oldest_numeric_msg_id(uid, 1, group_id, before_ts).ok().flatten());
+            match db_cursor {
+                Some(id) => id,
+                None if before_ts.is_none() => "0".to_string(),
+                None => {
+                    if let Ok(mut ex) = self.group_history_exhausted.write() {
+                        ex.insert(group_id.to_string());
+                    }
+                    return None;
+                }
+            }
+        };
+
+        for _hop in 0..2 {
+            let (page, next_cursor, has_more_srv) =
+                match account::fetch_group_history_page(&self.http, sess, group_id, &cursor) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        sync::session::ws_log_sync_err(&format!(
+                            "[history] on-demand group fetch failed gid={group_id} cursor={cursor}: {err}"
+                        ));
+                        return None;
+                    }
+                };
+            if page.is_empty() {
+                if let Ok(mut ex) = self.group_history_exhausted.write() {
+                    ex.insert(group_id.to_string());
+                }
+                let db = self.store.lock().ok()?;
+                let (msgs, has_more) = db.get_messages(uid, 1, group_id, before_ts, Some(limit)).ok()?;
+                return Some((msgs, has_more));
+            }
+
+            let max_ts = page.iter().map(|m| m.ts).max().unwrap_or(0);
+            let touches = if was_empty {
+                vec![(1, group_id.to_string(), max_ts)]
+            } else {
+                Vec::new()
+            };
+            let (msgs, local_has_more) = {
+                let mut db = self.store.lock().ok()?;
+                let _ = db.save_synced_batch(uid, &touches, &page);
+                db.get_messages(uid, 1, group_id, before_ts, Some(limit)).ok()?
+            };
+
+            if !has_more_srv {
+                if let Ok(mut ex) = self.group_history_exhausted.write() {
+                    ex.insert(group_id.to_string());
+                }
+                return Some((msgs, local_has_more));
+            }
+            if !msgs.is_empty() {
+                return Some((msgs, local_has_more || has_more_srv));
+            }
+            let Some(next) = next_cursor.filter(|n| n != &cursor) else {
+                if let Ok(mut ex) = self.group_history_exhausted.write() {
+                    ex.insert(group_id.to_string());
+                }
+                return Some((msgs, false));
+            };
+            cursor = next;
+        }
+        None
     }
 
     /// Loads a historical window of messages centered around `target_ts` for search/notification jump-to-message,
@@ -1123,13 +1307,14 @@ impl ZaloEngine {
         Ok(())
     }
 
-    /// Returns cached group members when present, or fetches from Zalo when empty.
+    /// Returns cached group members when present (with avatars already populated),
+    /// or fetches from Zalo when empty or missing member avatar URLs.
     pub fn get_group_members(&self, group_id: &str) -> Result<Vec<GroupMember>, String> {
         let sess = self.require_session()?;
         {
             let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
             let cached = db.get_group_members(&sess.uid, group_id)?;
-            if !cached.is_empty() {
+            if !cached.is_empty() && cached.iter().any(|m| !m.avatar_url.is_empty()) {
                 return Ok(cached);
             }
         }
@@ -1178,9 +1363,13 @@ impl ZaloEngine {
         api::fetch_link_preview(&self.http, url)
     }
 
-    /// Fetches an image from Zalo CDN or a validated public URL (for OG link preview thumbnails).
+    /// Fetches an image from Zalo CDN (using the bounded disk cache) or a validated public URL
+    /// (for OG link preview thumbnails).
     pub fn fetch_preview_image_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
         let sess = self.session.read().ok().and_then(|g| g.clone());
+        if api::is_allowed_zalo_cdn_url(remote_url) {
+            return api::fetch_zalo_cdn_image_cached(&self.http, sess.as_ref(), &self.media_dir, remote_url);
+        }
         api::fetch_safe_preview_image(&self.http, sess.as_ref(), remote_url)
     }
 
@@ -1229,6 +1418,48 @@ impl ZaloEngine {
     pub fn fetch_file_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
         let sess = self.session.read().ok().and_then(|g| g.clone());
         api::fetch_zalo_cdn_file(&self.http, sess.as_ref(), remote_url)
+    }
+
+    /// Attempts at most once per session per message to refresh an expired Zalo CDN media URL
+    /// via `/api/message/renewlink` (`commandId: 12094`), persisting any new URLs to SQLite.
+    pub fn renew_message_media_by_url(&self, failed_url: &str) -> Option<(String, String, String)> {
+        if !api::is_allowed_zalo_cdn_url(failed_url)
+            || failed_url.contains("/api/emoticon/sticker/")
+        {
+            return None;
+        }
+        let sess = self.session.read().ok().and_then(|g| g.clone())?;
+        let (tt, tid, meta) = {
+            let db = self.store.lock().ok()?;
+            db.find_message_by_media_url(&sess.uid, failed_url).ok().flatten()?
+        };
+        let attempt_key = format!("{}:{}", sess.uid, meta.msg_id);
+        {
+            let mut tried = self.renewed_media_attempted.write().ok()?;
+            if !tried.insert(attempt_key) {
+                return None;
+            }
+        }
+        let (new_url, new_thumb) = match messaging::renew_media_link(
+            &self.http,
+            &sess,
+            tt,
+            &tid,
+            &meta,
+        ) {
+            Ok(urls) => urls,
+            Err(err) => {
+                sync::session::ws_log_sync_err(&format!(
+                    "[media] renewlink skipped msg_id={}: {err}",
+                    meta.msg_id
+                ));
+                return None;
+            }
+        };
+        if let Ok(db) = self.store.lock() {
+            let _ = db.update_message_media_urls(&sess.uid, &meta.msg_id, &new_url, &new_thumb);
+        }
+        Some((meta.msg_id, new_url, new_thumb))
     }
 
     /// Marks every unread conversation as read locally and sends remote `seen` best-effort.
@@ -1359,14 +1590,24 @@ impl ZaloEngine {
             db.get_message_by_id(&sess.uid, msg_id)?
                 .ok_or_else(|| "Không tìm thấy tin nhắn để chuyển tiếp".to_string())?
         };
-        if meta.text.trim().is_empty() {
-            return Err(
-                "Hiện chỉ hỗ trợ chuyển tiếp tin nhắn văn bản (chưa hỗ trợ ảnh/tệp/sticker)."
-                    .to_string(),
-            );
-        }
-        let count = messaging::forward_message(&self.http, &sess, &meta.text, dst_type, dst_ids)?;
+        let count = messaging::forward_rich_message(
+            &self.http,
+            &sess,
+            &meta,
+            dst_type,
+            dst_ids,
+        )?;
         let ts = chrono::Utc::now().timestamp_millis();
+        let fwd_kind = if meta.kind.trim().is_empty() {
+            "text".to_string()
+        } else {
+            meta.kind.clone()
+        };
+        let fwd_msg_type = if meta.msg_type.trim().is_empty() {
+            "webchat".to_string()
+        } else {
+            meta.msg_type.clone()
+        };
         for (idx, dst_id) in dst_ids.iter().enumerate() {
             // Consolidate forwarded copies targeting any self alias (`send2me_id`) under local `own_uid`.
             let local_dst = if dst_type == 0 && sess.is_self_alias(dst_id) {
@@ -1384,17 +1625,17 @@ impl ZaloEngine {
                 sender_name: "Bạn".to_string(),
                 ts,
                 is_self: true,
-                kind: "text".to_string(),
+                kind: fwd_kind.clone(),
                 text: meta.text.clone(),
-                url: String::new(),
-                thumb: String::new(),
-                file_name: String::new(),
+                url: meta.url.clone(),
+                thumb: meta.thumb.clone(),
+                file_name: meta.file_name.clone(),
                 deleted: false,
                 quote: None,
                 attachments: Vec::new(),
-                msg_type: "webchat".to_string(),
+                msg_type: fwd_msg_type.clone(),
                 ttl: 0,
-                raw_json: "{}".to_string(),
+                raw_json: meta.raw_json.clone(),
             };
             if let Ok(mut db) = self.store.lock() {
                 let _ = db.save_message(&sess.uid, &inc);
@@ -1408,11 +1649,11 @@ impl ZaloEngine {
                     sender_name: "Bạn".to_string(),
                     ts,
                     is_self: true,
-                    kind: "text".to_string(),
+                    kind: fwd_kind.clone(),
                     text: meta.text.clone(),
-                    url: String::new(),
-                    thumb: String::new(),
-                    file_name: String::new(),
+                    url: meta.url.clone(),
+                    thumb: meta.thumb.clone(),
+                    file_name: meta.file_name.clone(),
                     deleted: false,
                     quote: None,
                     attachments: Vec::new(),
@@ -1966,17 +2207,49 @@ impl ZaloEngine {
 
     pub fn get_labels(&self) -> Result<Vec<LabelItem>, String> {
         let sess = self.require_session()?;
-        account::fetch_labels(&self.http, &sess)
+        let items = account::fetch_labels(&self.http, &sess)?;
+        self.cache_account_list(&sess.uid, "labels", &items);
+        Ok(items)
     }
 
     pub fn toggle_conversation_label(&self, label_id: i64, thread_id: &str) -> Result<Vec<LabelItem>, String> {
         let sess = self.require_session()?;
-        account::toggle_conversation_label(&self.http, &sess, label_id, thread_id)
+        let items = account::toggle_conversation_label(&self.http, &sess, label_id, thread_id)?;
+        self.cache_account_list(&sess.uid, "labels", &items);
+        Ok(items)
+    }
+
+    pub fn create_label(&self, text: &str, color: &str) -> Result<Vec<LabelItem>, String> {
+        let sess = self.require_session()?;
+        let items = account::create_label(&self.http, &sess, text, color)?;
+        self.cache_account_list(&sess.uid, "labels", &items);
+        Ok(items)
+    }
+
+    pub fn rename_label(
+        &self,
+        label_id: i64,
+        new_text: &str,
+        new_color: Option<&str>,
+    ) -> Result<Vec<LabelItem>, String> {
+        let sess = self.require_session()?;
+        let items = account::rename_label(&self.http, &sess, label_id, new_text, new_color)?;
+        self.cache_account_list(&sess.uid, "labels", &items);
+        Ok(items)
+    }
+
+    pub fn delete_label(&self, label_id: i64) -> Result<Vec<LabelItem>, String> {
+        let sess = self.require_session()?;
+        let items = account::delete_label(&self.http, &sess, label_id)?;
+        self.cache_account_list(&sess.uid, "labels", &items);
+        Ok(items)
     }
 
     pub fn get_quick_messages(&self) -> Result<Vec<QuickMessageItem>, String> {
         let sess = self.require_session()?;
-        account::fetch_quick_messages(&self.http, &sess)
+        let items = account::fetch_quick_messages(&self.http, &sess)?;
+        self.cache_account_list(&sess.uid, "quick_messages", &items);
+        Ok(items)
     }
 
     pub fn add_quick_message(&self, keyword: &str, title: &str) -> Result<(), String> {
@@ -1987,6 +2260,110 @@ impl ZaloEngine {
     pub fn remove_quick_message(&self, id: i64) -> Result<(), String> {
         let sess = self.require_session()?;
         account::remove_quick_message(&self.http, &sess, id)
+    }
+
+    /// Persists a conversation draft to SQLite so un-sent text/replies survive full app exits.
+    pub fn save_thread_draft(&self, draft: &ThreadDraftRecord) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.save_thread_draft(
+            &sess.uid,
+            &PersistedDraft {
+                thread_type: draft.thread_type,
+                thread_id: draft.thread_id.clone(),
+                text: draft.text.clone(),
+                reply_msg_id: draft.reply_msg_id.clone(),
+                reply_sender: draft.reply_sender.clone(),
+                reply_preview: draft.reply_preview.clone(),
+                updated_at_ms: chrono::Utc::now().timestamp_millis(),
+            },
+        )
+    }
+
+    fn cache_account_list<T: serde::Serialize>(&self, uid: &str, kind: &str, items: &[T]) {
+        if let Ok(json_str) = serde_json::to_string(items) {
+            if let Ok(db) = self.store.lock() {
+                let _ = db.save_cached_json(
+                    uid,
+                    kind,
+                    &json_str,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
+        }
+    }
+
+    /// Silently pulls server-cached last messages (`/api/preloadconvers/get-last-msgs`) across
+    /// all conversations and `/api/cm/getrecentv2` for up to 25 active/recent groups on cold start
+    /// without waking the user's phone (`0` `cmd 590` requests).
+    fn catchup_groups_recent_silent(&self, sess: &ZaloSession) {
+        let convs: Vec<Conversation> = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|db| db.list_conversations(&sess.uid, "").ok())
+            .unwrap_or_default();
+
+        let known_group_ids: HashSet<String> = convs
+            .iter()
+            .filter(|c| c.thread_type == 1)
+            .map(|c| c.thread_id.clone())
+            .collect();
+        match account::fetch_preload_last_messages(&self.http, sess, &known_group_ids) {
+            Ok(msgs) if !msgs.is_empty() => {
+                let total = msgs.len();
+                let mut touches_map: std::collections::HashMap<(i32, String), i64> =
+                    std::collections::HashMap::new();
+                for m in &msgs {
+                    touches_map
+                        .entry((m.thread_type, m.thread_id.clone()))
+                        .and_modify(|ts| *ts = (*ts).max(m.ts))
+                        .or_insert(m.ts);
+                }
+                let touches: Vec<(i32, String, i64)> = touches_map
+                    .into_iter()
+                    .map(|((tt, tid), ts)| (tt, tid, ts))
+                    .collect();
+                if let Ok(mut db) = self.store.lock() {
+                    let saved = db.save_synced_batch(&sess.uid, &touches, &msgs).unwrap_or(0);
+                    sync::session::ws_log_sync_err(&format!(
+                        "[catchup] preloadconvers/get-last-msgs fetched={total} saved={saved}"
+                    ));
+                    if saved > 0 {
+                        self.emit_event(UiEvent::ContactsSynced);
+                    }
+                }
+            }
+            Ok(_) => {
+                sync::session::ws_log_sync_err("[catchup] preloadconvers/get-last-msgs empty");
+            }
+            Err(err) => {
+                sync::session::ws_log_sync_err(&format!(
+                    "[catchup] preloadconvers/get-last-msgs skipped: {err}"
+                ));
+            }
+        }
+
+        let group_ids: Vec<String> = convs
+            .into_iter()
+            .filter(|c| c.thread_type == 1 && !c.archived)
+            .take(25)
+            .map(|c| c.thread_id)
+            .collect();
+        for gid in group_ids {
+            if self.sync_cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let _ = account::fetch_group_history_pages(&self.http, sess, &gid, 1, |page| {
+                let max_ts = page.iter().map(|m| m.ts).max().unwrap_or(0);
+                let touches = [(1, gid.clone(), max_ts)];
+                if let Ok(mut db) = self.store.lock() {
+                    let _ = db.save_synced_batch(&sess.uid, &touches, &page);
+                }
+                false
+            });
+            thread::sleep(Duration::from_millis(80));
+        }
     }
 
     /// Ensures personal `"Cloud của tôi"` exists in SQLite and attempts to pull recent cloud

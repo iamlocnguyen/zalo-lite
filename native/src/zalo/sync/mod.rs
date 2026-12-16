@@ -552,17 +552,18 @@ pub fn sync_messages_since_ms(
             saved_so_far: total_saved,
         });
 
+        let idle_limit = if full_history { 5 } else { 2 };
         if outcome.phone_unavailable {
             consecutive_phone_idle += 1;
-            if consecutive_phone_idle >= 2 {
+            if consecutive_phone_idle >= idle_limit {
                 let remaining = total_convs.saturating_sub(done_convs);
                 total_errors += remaining;
                 ws_log_sync_err(&format!(
-                    "[sync] stopping cmd 590 message loop after 2 consecutive phone-idle chunks (remaining={remaining})"
+                    "[sync] stopping cmd 590 message loop after {consecutive_phone_idle} consecutive phone-idle chunks (remaining={remaining})"
                 ));
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1500));
+            std::thread::sleep(Duration::from_millis(if full_history { 2500 } else { 1500 }));
         } else {
             consecutive_phone_idle = 0;
             if full_history && done_convs < total_convs {
@@ -577,6 +578,184 @@ pub fn sync_messages_since_ms(
         saved_new_messages: total_saved,
         batch_errors: total_errors,
     })
+}
+
+/// Encrypts a plain `user_id` or `group_id` into Zalo's noised `globalUid` via `/api/gid/encrypt`.
+fn encrypt_single_global_uid(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    raw_uid: &str,
+) -> Option<String> {
+    let profile_base = session.service_url("profile").ok()?;
+    let endpoint = format!("{profile_base}/api/gid/encrypt");
+    for payload in [
+        json!({ "noiseUids": [raw_uid] }),
+        json!({ "noiseUids": serde_json::to_string(&[raw_uid]).unwrap_or_default() }),
+    ] {
+        let Ok(data) = call_zalo_api(agent, session, "GET", &endpoint, &[], Some(&payload)) else {
+            continue;
+        };
+        let obj = data
+            .get("data")
+            .and_then(|v| v.as_object())
+            .or_else(|| data.as_object());
+        if let Some(map) = obj {
+            if let Some(val) = map.get(raw_uid).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Pulls full `from = 0` `cmd 590` message history for a SINGLE conversation (`1-1` or `group`)
+/// directly from the phone without syncing every other thread, matching Zalo PC's on-demand sync.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_single_thread_history(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    ws_hub: &WsCommandHub,
+    store: &Arc<Mutex<ChatStore>>,
+    cache_dir: &std::path::Path,
+    cancel_flag: &AtomicBool,
+    thread_type: i32,
+    thread_id: &str,
+) -> Result<usize, String> {
+    wait_ws_ready(ws_hub, cancel_flag, WS_RECONNECT_WAIT_MAX)?;
+    session::dispose_stale_sync_if_any(ws_hub);
+
+    let zproto = ZProtoWasm::load_or_fetch(agent, cache_dir)?;
+    let identity_key = zproto.generate_key_pair()?;
+    let mut seq_index: u32 = 0;
+
+    let wire_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
+    let mut id_cache: HashMap<String, String> = HashMap::new();
+    let target_canonical = crate::zalo::auth::canonical_thread_id(
+        thread_type,
+        wire_id,
+        &session.uid,
+        &session.self_aliases,
+    );
+
+    let target_query = if let Some(global_uid) = encrypt_single_global_uid(agent, session, wire_id) {
+        id_cache.insert(global_uid.clone(), wire_id.to_string());
+        let prefix = if thread_type == 1 { "group" } else { "oneone" };
+        SyncQuery {
+            partition: format!("{prefix}_{global_uid}"),
+            from: 0,
+            to: MAX_SAFE_JS_INT,
+            limit: UNLIMITED,
+        }
+    } else {
+        // Fallback: ask phone for conversation list and locate matching decrypted thread_id.
+        let conv_query = [SyncQuery {
+            partition: String::new(),
+            from: 0,
+            to: MAX_SAFE_JS_INT,
+            limit: UNLIMITED,
+        }];
+        let conv_out = run_sync_session(
+            agent,
+            ws_hub,
+            &zproto,
+            &identity_key,
+            &SyncSessionSettings {
+                sync_type: "conversation",
+                priority: 0,
+                queries: &conv_query,
+                index: seq_index,
+                device_name: "Zalo Lite - Windows",
+                confirm_timeout: Duration::from_secs(40),
+                batch_timeout: Duration::from_secs(45),
+                cancel_flag,
+            },
+            |_| {},
+        )?;
+        seq_index = seq_index.wrapping_add(1);
+
+        let mut all_convs: Vec<(String, SyncProtoConversation)> = Vec::new();
+        for chunk_bytes in &conv_out.chunks {
+            let decoded = decode_conversation_chunk(chunk_bytes)?;
+            for c in decoded.conversations {
+                all_convs.push((c.partition_key(), c));
+            }
+        }
+        let _ = resolve_missing_ids_for_batch(agent, session, &all_convs, &[], &mut id_cache)?;
+        let Some((part, conv)) = all_convs.into_iter().find(|(_, c)| {
+            let Some(real) = id_cache.get(&c.conv_id) else {
+                return false;
+            };
+            let tt = c.thread_type();
+            let canonical = crate::zalo::auth::canonical_thread_id(
+                tt,
+                real,
+                &session.uid,
+                &session.self_aliases,
+            );
+            tt == thread_type && canonical == target_canonical
+        }) else {
+            return Ok(0);
+        };
+        SyncQuery {
+            partition: part,
+            from: 0,
+            to: conv.last_ts.max(1),
+            limit: UNLIMITED,
+        }
+    };
+
+    let outcome = run_message_queries_with_recovery(
+        agent,
+        ws_hub,
+        &zproto,
+        &identity_key,
+        &[target_query],
+        &mut seq_index,
+        Duration::from_secs(35),
+        Duration::from_secs(60),
+        cancel_flag,
+        0,
+    )?;
+
+    let dummy_slice: Vec<(String, SyncProtoConversation)> = Vec::new();
+    let _ = resolve_missing_ids_for_batch(
+        agent,
+        session,
+        &dummy_slice,
+        &outcome.partitions,
+        &mut id_cache,
+    )?;
+
+    let mut normalized_msgs = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut max_ts = 0i64;
+    for part in &outcome.partitions {
+        for m in &part.messages {
+            let inc = normalize_proto_message_with_aliases(
+                thread_type,
+                &target_canonical,
+                0,
+                m,
+                &session.uid,
+                &session.self_aliases,
+                &id_cache,
+            );
+            max_ts = max_ts.max(inc.ts);
+            if seen_ids.insert(inc.msg_id.clone()) {
+                normalized_msgs.push(inc);
+            }
+        }
+    }
+
+    if normalized_msgs.is_empty() {
+        return Ok(0);
+    }
+    let touches = [(thread_type, target_canonical, max_ts)];
+    let saved = store
+        .lock()
+        .map_err(|_| "DB lock poisoned trong sync_single_thread_history".to_string())?
+        .save_synced_batch(&session.uid, &touches, &normalized_msgs)?;
+    Ok(saved)
 }
 
 /// Resolves all noised IDs for a synced batch via `/api/gid/decrypt` (retrying each failed chunk once),
@@ -740,6 +919,16 @@ pub fn normalize_proto_message_with_aliases(
         }
     }
 
+    let raw_json = if let Some(Value::Object(_)) =
+        attach.and_then(|a| serde_json::from_str::<Value>(&a.params).ok())
+    {
+        attach
+            .map(|a| a.params.clone())
+            .unwrap_or_else(|| "{}".to_string())
+    } else {
+        "{}".to_string()
+    };
+
     let trimmed = text.trim();
     if trimmed == "[chat.delete]" || trimmed == "[chat.undo]" {
         deleted = true;
@@ -757,13 +946,6 @@ pub fn normalize_proto_message_with_aliases(
         if trimmed.is_empty() || trimmed == "[18]" || trimmed == "[32]" {
             text = "Vị trí được chia sẻ".to_string();
         }
-    } else if matches!(msg.msg_type, 3 | 10)
-        && kind == "text"
-        && (trimmed == "[Sticker]"
-            || (trimmed.starts_with("[^") && trimmed.ends_with("^]") && trimmed.len() < 32))
-    {
-        kind = "sticker".to_string();
-        text = "[Sticker]".to_string();
     } else if matches!(msg.msg_type, 20 | 26) && kind == "text" {
         kind = "system".to_string();
         if trimmed.is_empty() {
@@ -779,7 +961,9 @@ pub fn normalize_proto_message_with_aliases(
         }
     } else if msg.msg_type == 24
         && thread_type == 1
-        && !attach.is_some_and(|a| a.params.contains("zinstantdata_id"))
+        && !attach.is_some_and(|a| {
+            a.params.contains("zinstantdata_id") || a.params.contains("customMsg")
+        })
     {
         kind = "poll".to_string();
         if trimmed.is_empty() || trimmed == "[24]" || trimmed == "[group.poll]" {
@@ -797,17 +981,6 @@ pub fn normalize_proto_message_with_aliases(
                 })
                 .unwrap_or_else(|| "Cuộc bình chọn trong nhóm".to_string());
         }
-    } else if msg.msg_type == 24 {
-        kind = "system".to_string();
-        if trimmed.is_empty() || trimmed == "[24]" {
-            text = attach
-                .and_then(|a| {
-                    (!a.title.trim().is_empty())
-                        .then(|| a.title.trim().to_string())
-                        .or_else(|| (!a.description.trim().is_empty()).then(|| a.description.trim().to_string()))
-                })
-                .unwrap_or_else(|| "Thông báo từ Zalo".to_string());
-        }
     } else if kind == "text" && (trimmed.is_empty() || trimmed == "[webchat]") {
         if let Some(a) = attach {
             if !a.title.trim().is_empty() && a.href.trim().is_empty() {
@@ -816,6 +989,17 @@ pub fn normalize_proto_message_with_aliases(
             }
         }
     }
+
+    let mt_str = msg.msg_type.to_string();
+    crate::zalo::ws::normalize_legacy_display_fields(
+        &mut kind,
+        &mt_str,
+        &mut text,
+        &mut url,
+        &mut thumb,
+        &mut file_name,
+        &raw_json,
+    );
 
     // Preserve multi-attachment messages (albums/bundles) in `attachments_json` while keeping 1 DB row.
     let attachments = if raw_attachs.len() > 1 {
@@ -875,11 +1059,6 @@ pub fn normalize_proto_message_with_aliases(
     };
 
     let ttl = msg.meta.as_ref().map(|m| m.ttl).unwrap_or(0);
-    let raw_json = if let Some(Value::Object(_)) = attach.and_then(|a| serde_json::from_str::<Value>(&a.params).ok()) {
-        attach.map(|a| a.params.clone()).unwrap_or_else(|| "{}".to_string())
-    } else {
-        "{}".to_string()
-    };
 
     IncomingMessage {
         thread_type,
@@ -898,7 +1077,7 @@ pub fn normalize_proto_message_with_aliases(
         deleted,
         quote,
         attachments,
-        msg_type: msg.msg_type.to_string(),
+        msg_type: mt_str,
         ttl,
         raw_json,
     }

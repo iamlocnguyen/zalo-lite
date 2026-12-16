@@ -9,7 +9,7 @@ use crate::models::{
     GroupLinkInfo, GroupMember, LabelItem, LinkPreviewMeta, MentionSpan, OnlineFriend, OwnProfile,
     PendingMemberItem, PrivacySettings, QuickMessageItem, ReactionCount, ReminderItem,
     SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState, StickerCategory,
-    StickerItem, UiEvent,
+    StickerItem, ThreadDraftRecord, UiEvent,
 };
 use crate::zalo::engine::ZaloEngine;
 
@@ -178,6 +178,16 @@ impl ApiClient {
         self.engine.get_message_ts(msg_id)
     }
 
+    /// Pulls full `cmd 590` message history (`from = 0`) for one specific conversation on demand.
+    pub fn sync_single_conversation_history(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+    ) -> Result<usize, String> {
+        self.engine
+            .sync_single_conversation_history(thread_type, thread_id)
+    }
+
     pub fn send_text(
         &self,
         thread_type: i32,
@@ -292,6 +302,10 @@ impl ApiClient {
 
     pub fn fetch_preview_image_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
         self.engine.fetch_preview_image_bytes(remote_url)
+    }
+
+    pub fn renew_message_media_by_url(&self, failed_url: &str) -> Option<(String, String, String)> {
+        self.engine.renew_message_media_by_url(failed_url)
     }
 
     pub fn toggle_mute_duration(
@@ -625,6 +639,27 @@ impl ApiClient {
 
     pub fn toggle_conversation_label(&self, label_id: i64, thread_id: &str) -> Result<Vec<LabelItem>, String> {
         self.engine.toggle_conversation_label(label_id, thread_id)
+    }
+
+    pub fn create_label(&self, text: &str, color: &str) -> Result<Vec<LabelItem>, String> {
+        self.engine.create_label(text, color)
+    }
+
+    pub fn rename_label(
+        &self,
+        label_id: i64,
+        new_text: &str,
+        new_color: Option<&str>,
+    ) -> Result<Vec<LabelItem>, String> {
+        self.engine.rename_label(label_id, new_text, new_color)
+    }
+
+    pub fn delete_label(&self, label_id: i64) -> Result<Vec<LabelItem>, String> {
+        self.engine.delete_label(label_id)
+    }
+
+    pub fn save_thread_draft(&self, draft: &ThreadDraftRecord) -> Result<(), String> {
+        self.engine.save_thread_draft(draft)
     }
 
     pub fn get_quick_messages(&self) -> Result<Vec<QuickMessageItem>, String> {

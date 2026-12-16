@@ -436,10 +436,41 @@ fn prune_media_cache_if_needed(media_dir: &Path) {
     }
 }
 
+/// Converts Zalo JPEG-XL CDN URLs (`/jxl/...jxl`, optional `?jxlstatus=...`) into standard
+/// JPEG URLs (`/jpg/...jpg`) matching official Zalo PC (`QWlH` / `removeJxlSignature`).
+pub fn jxl_to_jpg_url(raw: &str) -> String {
+    let trimmed = raw.trim().strip_prefix("jxl://").unwrap_or(raw.trim());
+    if trimmed.contains("/jxl/") && trimmed.to_ascii_lowercase().contains(".jxl") {
+        if let Ok(mut parsed) = Url::parse(trimmed) {
+            let new_path = parsed
+                .path()
+                .replace("/jxl/", "/jpg/")
+                .replace(".jxl", ".jpg")
+                .replace(".JXL", ".jpg");
+            parsed.set_path(&new_path);
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| k != "jxlstatus")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            {
+                let mut qp = parsed.query_pairs_mut();
+                qp.clear();
+                if !pairs.is_empty() {
+                    qp.extend_pairs(pairs);
+                }
+            }
+            return parsed.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Fetches an allowed Zalo CDN image with a SHA-256 LRU disk cache under `media_dir`.
 ///
 /// Rejects non-Zalo-CDN URLs before touching disk, purges corrupt cached files automatically,
-/// and enforces atomic `.part` writes with bounded disk usage (`<= 96 MB`, `<= 1500` files).
+/// converts `/jxl/...jxl` URLs to `/jpg/...jpg`, and enforces atomic `.part` writes with bounded
+/// disk usage (`<= 96 MB`, `<= 1500` files).
 ///
 /// # Errors
 /// Returns an error if `remote_url` fails CDN allowlist checks, download fails, or image decoding check fails.
@@ -449,10 +480,11 @@ pub fn fetch_zalo_cdn_image_cached(
     media_dir: &Path,
     remote_url: &str,
 ) -> Result<Vec<u8>, String> {
-    if !is_allowed_zalo_cdn_url(remote_url) {
+    let fetch_url = jxl_to_jpg_url(remote_url);
+    if !is_allowed_zalo_cdn_url(&fetch_url) {
         return Err("URL tệp không nằm trong danh sách CDN Zalo được phép".to_string());
     }
-    let key = sha256_hex(remote_url);
+    let key = sha256_hex(&fetch_url);
     let cache_path = media_dir.join(format!("{key}.img"));
     if let Ok(bytes) = std::fs::read(&cache_path) {
         if !bytes.is_empty() && bytes.len() <= MAX_MEDIA_DOWNLOAD_BYTES && image::guess_format(&bytes).is_ok() {
@@ -461,7 +493,7 @@ pub fn fetch_zalo_cdn_image_cached(
         let _ = std::fs::remove_file(&cache_path);
     }
 
-    let bytes = fetch_zalo_cdn_image(agent, session, remote_url)?;
+    let bytes = fetch_zalo_cdn_image(agent, session, &fetch_url)?;
     if std::fs::create_dir_all(media_dir).is_ok() {
         let part_path = media_dir.join(format!("{key}.{}.part", std::process::id()));
         if std::fs::write(&part_path, &bytes).is_ok() {
