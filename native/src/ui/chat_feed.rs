@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Local, TimeZone};
 use egui;
 
-use crate::models::{ChatMessage, Conversation, DeliveryStatus, GroupMember};
+use crate::models::{BoardItem, ChatMessage, Conversation, DeliveryStatus, GroupMember};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
 
@@ -92,6 +92,7 @@ pub struct ChatFeedContext<'a> {
     pub search_highlight: Option<&'a str>,
     pub multi_select_mode: bool,
     pub selected_msg_ids: &'a HashSet<String>,
+    pub board_items: &'a [BoardItem],
 }
 
 /// Mutable overlay/menu/scroll state mutated cleanly during [`render_chat_feed`].
@@ -140,6 +141,15 @@ pub enum ChatFeedAction {
     CopyText(String),
     ToggleSelect(String),
     EnterMultiSelect(String),
+    PinMessage(String),
+    UnpinBoardItem(String),
+    ShowMessageDetail(String),
+    VotePoll {
+        poll_id: i64,
+        option_id: i64,
+    },
+    OpenPollModal(i64),
+    OpenGroupBoardPinned,
 }
 
 /// Returns `true` when `m` is a standalone sticker that should render borderless without a bubble frame.
@@ -863,6 +873,81 @@ pub fn render_chat_feed(
         .find(|m| m.is_self && !m.deleted && m.kind != "system" && m.delivery == DeliveryStatus::Sent)
         .map(|m| m.msg_id.as_str());
 
+    // Pinned Message Banner fixed at the top of the feed (Zalo PC style).
+    if feed.thread_type == 1 {
+        let pinned_list: Vec<&BoardItem> = feed
+            .board_items
+            .iter()
+            .filter(|b| b.board_type == 2)
+            .collect();
+        if let Some(top_pin) = pinned_list.first() {
+            let banner_resp = egui::Frame::NONE
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                        icons::paint_icon(ui.painter(), ir.center(), 14.0, Icon::Pin, p.primary);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            let hdr = if pinned_list.len() > 1 {
+                                format!("Tin nhắn ghim ({})", pinned_list.len())
+                            } else {
+                                "Tin nhắn".to_string()
+                            };
+                            ui.label(egui::RichText::new(hdr).size(11.5).strong().color(p.text));
+                            let body_txt = if top_pin.sender_name.is_empty() {
+                                top_pin.title.clone()
+                            } else {
+                                format!("{}: {}", top_pin.sender_name, top_pin.title)
+                            };
+                            let jump_lbl = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&body_txt).size(12.0).color(p.subtext),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Nhấn để đi tới tin nhắn đã ghim");
+                            if jump_lbl.clicked() {
+                                if !top_pin.msg_id.is_empty() {
+                                    actions.push(ChatFeedAction::JumpToQuote(top_pin.msg_id.clone()));
+                                } else {
+                                    actions.push(ChatFeedAction::OpenGroupBoardPinned);
+                                }
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.menu_button("•••", |ui| {
+                                if !top_pin.msg_id.is_empty() && ui.button("Xem tin nhắn gốc").clicked() {
+                                    actions.push(ChatFeedAction::JumpToQuote(top_pin.msg_id.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Sao chép nội dung").clicked() {
+                                    actions.push(ChatFeedAction::CopyText(top_pin.title.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Xem tất cả tin ghim").clicked() {
+                                    actions.push(ChatFeedAction::OpenGroupBoardPinned);
+                                    ui.close();
+                                }
+                                if !top_pin.id.is_empty() && ui.button("Bỏ ghim").clicked() {
+                                    actions.push(ChatFeedAction::UnpinBoardItem(top_pin.id.clone()));
+                                    ui.close();
+                                }
+                            });
+                        });
+                    });
+                });
+            let _ = banner_resp;
+            ui.add_space(6.0);
+        }
+    }
+
     let scroll_out = egui::ScrollArea::vertical()
         // Key by thread identity so scroll offsets stay isolated per conversation.
         .id_salt(("chat_feed_scroll", feed.thread_type, feed.thread_id))
@@ -923,6 +1008,48 @@ pub fn render_chat_feed(
                     };
                     render_centered_divider(ui, p, row_avail_w, sys_txt, false);
                     ui.add_space(6.0);
+                    continue;
+                }
+
+                if m.kind == "poll" && !m.deleted {
+                    ui.add_space(6.0);
+                    let matched_poll = feed
+                        .board_items
+                        .iter()
+                        .find(|b| {
+                            b.board_type == 3
+                                && ((m.poll_id > 0 && b.id == m.poll_id.to_string())
+                                    || (!m.text.is_empty() && b.title == m.text))
+                        })
+                        .or_else(|| {
+                            let mut polls = feed.board_items.iter().filter(|b| b.board_type == 3);
+                            let first = polls.next()?;
+                            if polls.next().is_none() {
+                                Some(first)
+                            } else {
+                                feed.board_items
+                                    .iter()
+                                    .filter(|b| b.board_type == 3)
+                                    .min_by_key(|b| {
+                                        let b_ms = if b.created_at < 10_000_000_000 {
+                                            b.created_at * 1000
+                                        } else {
+                                            b.created_at
+                                        };
+                                        (b_ms - m.ts).abs()
+                                    })
+                                    .filter(|b| {
+                                        let b_ms = if b.created_at < 10_000_000_000 {
+                                            b.created_at * 1000
+                                        } else {
+                                            b.created_at
+                                        };
+                                        (b_ms - m.ts).abs() < 300_000
+                                    })
+                            }
+                        });
+                    render_inline_poll_card(ui, p, row_avail_w, m, matched_poll, &mut actions);
+                    ui.add_space(8.0);
                     continue;
                 }
 
@@ -1183,11 +1310,19 @@ pub fn render_chat_feed(
                                         ui.add_space(4.0);
                                     }
 
-                                    if !m.text.is_empty() && m.kind != "sticker" {
+                                    if !m.text.is_empty() && m.kind != "sticker" && m.kind != "link" {
                                         render_message_text_with_links(
                                             ui,
                                             p,
                                             &m.text,
+                                            feed.search_highlight,
+                                            &mut actions,
+                                        );
+                                    } else if m.kind == "link" && !m.url.is_empty() {
+                                        render_message_text_with_links(
+                                            ui,
+                                            p,
+                                            &m.url,
                                             feed.search_highlight,
                                             &mut actions,
                                         );
@@ -1413,7 +1548,41 @@ pub fn render_chat_feed(
                                             }
                                         }
 
-                                        if !att_url.is_empty()
+                                        if att_kind == "link"
+                                            && (!att_url.is_empty() || !m.url.is_empty())
+                                        {
+                                            let link_url = if !att_url.is_empty() { att_url } else { m.url.as_str() };
+                                            let link_title = if !att_name.is_empty() {
+                                                att_name
+                                            } else if !m.file_name.is_empty() {
+                                                m.file_name.as_str()
+                                            } else {
+                                                link_url
+                                            };
+                                            let link_desc = if !m.text.is_empty() && m.text != link_url {
+                                                m.text.as_str()
+                                            } else {
+                                                ""
+                                            };
+                                            let link_thumb = if !att_thumb.is_empty() {
+                                                att_thumb
+                                            } else {
+                                                m.thumb.as_str()
+                                            };
+                                            render_rich_link_preview_card(
+                                                ui,
+                                                p,
+                                                link_url,
+                                                link_title,
+                                                link_desc,
+                                                link_thumb,
+                                                inner_max,
+                                                feed.image_cache,
+                                                feed.failed_image_urls,
+                                                ui_state.visible_image_urls,
+                                                &mut actions,
+                                            );
+                                        } else if !att_url.is_empty()
                                             && att_url.starts_with("https://")
                                             && att_kind != "sticker"
                                             && !(att_kind == "image"
@@ -1905,6 +2074,23 @@ pub fn render_chat_feed(
                                                 actions.push(ChatFeedAction::CopyText(copy_val));
                                                 close_menu_requested = true;
                                             }
+                                            if m.thread_type == 1
+                                                && !m.msg_id.is_empty()
+                                                && menu_row_button(ui, "Ghim tin nhắn", p.text)
+                                            {
+                                                actions.push(ChatFeedAction::PinMessage(
+                                                    m.msg_id.clone(),
+                                                ));
+                                                close_menu_requested = true;
+                                            }
+                                            if !m.msg_id.is_empty()
+                                                && menu_row_button(ui, "Xem chi tiết", p.text)
+                                            {
+                                                actions.push(ChatFeedAction::ShowMessageDetail(
+                                                    m.msg_id.clone(),
+                                                ));
+                                                close_menu_requested = true;
+                                            }
                                             if let Some(ref img_u) = bubble_image_url {
                                                 ui.separator();
                                                 if menu_row_button(ui, "Xem ảnh phóng to", p.text) {
@@ -2262,6 +2448,8 @@ fn compute_self_content_width(
                 };
                 cw = cw.max(skel_w + 2.0);
             }
+        } else if att_kind == "link" {
+            cw = cw.max(280.0_f32.min(inner_max));
         } else if !att_url.is_empty() && att_url.starts_with("https://") && att_kind != "sticker" {
             let n = if !att_name.is_empty() {
                 att_name.chars().count()
@@ -2345,6 +2533,218 @@ fn render_album_cell(
             actions.push(ChatFeedAction::FetchImage(cell.thumb.clone()));
         }
         render_media_skeleton(ui, p, cell.size, "Ảnh...");
+    }
+}
+
+/// Renders a centered Zalo PC-style Inline Poll Card inside the chat feed.
+fn render_inline_poll_card(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    row_avail_w: f32,
+    m: &ChatMessage,
+    board_poll: Option<&BoardItem>,
+    actions: &mut Vec<ChatFeedAction>,
+) {
+    let sys_title = if m.text.trim().is_empty() {
+        "Cuộc bình chọn trong nhóm"
+    } else {
+        m.text.trim()
+    };
+    let sender_lbl = if m.is_self {
+        "Bạn".to_string()
+    } else if !m.sender_name.is_empty() {
+        m.sender_name.clone()
+    } else {
+        "Thành viên".to_string()
+    };
+    render_centered_divider(
+        ui,
+        p,
+        row_avail_w,
+        &format!("{sender_lbl} tạo cuộc bình chọn mới: {sys_title}"),
+        false,
+    );
+    ui.add_space(6.0);
+
+    let card_w = 320.0_f32.min((row_avail_w - 24.0).max(220.0));
+    ui.vertical_centered(|ui| {
+        egui::Frame::NONE
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(card_w);
+                let title = board_poll.map(|b| b.title.as_str()).filter(|s| !s.is_empty()).unwrap_or(sys_title);
+                ui.label(egui::RichText::new(title).size(14.0).strong().color(p.text));
+                if let Some(bp) = board_poll {
+                    let sub = if bp.closed {
+                        "Đã kết thúc bình chọn"
+                    } else if bp.allow_multi_choices {
+                        "Chọn nhiều phương án"
+                    } else {
+                        "Chọn 1 phương án"
+                    };
+                    ui.colored_label(p.muted, egui::RichText::new(sub).size(11.5));
+                    ui.add_space(6.0);
+                    let total_votes: i64 = bp.options.iter().map(|o| o.votes.max(0)).sum();
+                    let poll_id = bp.id.parse::<i64>().unwrap_or(m.poll_id);
+                    for opt in &bp.options {
+                        let frac = if total_votes > 0 {
+                            (opt.votes as f32 / total_votes as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let bg = if opt.voted { p.primary_soft } else { p.input_bg };
+                        let border = if opt.voted { p.primary } else { p.border_soft };
+                        let row_resp = egui::Frame::NONE
+                            .fill(bg)
+                            .stroke(egui::Stroke::new(1.0_f32, border))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_width((card_w - 24.0).max(160.0));
+                                let r = ui.available_rect_before_wrap();
+                                if frac > 0.0 {
+                                    let bar = egui::Rect::from_min_size(
+                                        r.min,
+                                        egui::vec2(r.width() * frac, r.height()),
+                                    );
+                                    ui.painter().rect_filled(
+                                        bar,
+                                        4.0,
+                                        p.primary.gamma_multiply(0.16),
+                                    );
+                                }
+                                ui.horizontal(|ui| {
+                                    let mark = if opt.voted { "✓ " } else { "" };
+                                    ui.label(
+                                        egui::RichText::new(format!("{mark}{}", opt.content))
+                                            .size(12.5)
+                                            .color(p.text),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.colored_label(
+                                                p.subtext,
+                                                egui::RichText::new(opt.votes.to_string()).size(12.0),
+                                            );
+                                        },
+                                    );
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if row_resp.clicked() && !bp.closed && poll_id > 0 {
+                            actions.push(ChatFeedAction::VotePoll {
+                                poll_id,
+                                option_id: opt.option_id,
+                            });
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(2.0);
+                    if ui
+                        .add_sized(
+                            [card_w - 24.0, 28.0],
+                            egui::Button::new(
+                                egui::RichText::new(if bp.closed {
+                                    "Xem kết quả"
+                                } else {
+                                    "Bình chọn"
+                                })
+                                .color(p.primary),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ChatFeedAction::OpenPollModal(poll_id));
+                    }
+                } else {
+                    ui.add_space(6.0);
+                    if ui
+                        .add_sized(
+                            [card_w - 24.0, 28.0],
+                            egui::Button::new(egui::RichText::new("Xem bình chọn").color(p.primary))
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(ChatFeedAction::OpenPollModal(m.poll_id));
+                    }
+                }
+            });
+    });
+}
+
+/// Renders a Zalo PC-styled rich OpenGraph Link Preview Card inside a message bubble.
+#[allow(clippy::too_many_arguments)]
+fn render_rich_link_preview_card(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    url: &str,
+    title: &str,
+    desc: &str,
+    thumb: &str,
+    inner_max: f32,
+    image_cache: &HashMap<String, egui::TextureHandle>,
+    failed_image_urls: &HashMap<String, (Instant, u32)>,
+    visible_image_urls: &mut HashSet<String>,
+    actions: &mut Vec<ChatFeedAction>,
+) {
+    ui.add_space(4.0);
+    let card_w = (inner_max - 4.0).clamp(210.0, 310.0);
+    let card_resp = egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(card_w - 16.0);
+            if thumb.starts_with("https://") || thumb.starts_with("http://") {
+                visible_image_urls.insert(thumb.to_string());
+                if let Some(tex) = image_cache.get(thumb) {
+                    let raw = tex.size_vec2();
+                    let w = (card_w - 16.0).max(120.0);
+                    let h = (raw.y * (w / raw.x.max(1.0))).clamp(80.0, 170.0);
+                    ui.add(egui::Image::new((tex.id(), egui::vec2(w, h))).corner_radius(6.0));
+                    ui.add_space(6.0);
+                } else if !is_image_failed_cooling(failed_image_urls, thumb) {
+                    actions.push(ChatFeedAction::FetchImage(thumb.to_string()));
+                }
+            }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(title).size(12.5).strong().color(p.text),
+                )
+                .wrap(),
+            );
+            if !desc.trim().is_empty() {
+                ui.add_space(2.0);
+                let short_desc: String = desc.trim().chars().take(130).collect();
+                ui.add(
+                    egui::Label::new(egui::RichText::new(short_desc).size(11.5).color(p.subtext))
+                        .wrap(),
+                );
+            }
+            ui.add_space(3.0);
+            let domain = url::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| url.to_string());
+            ui.colored_label(p.primary, egui::RichText::new(domain).size(11.0));
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(url);
+    if card_resp.clicked() && (url.starts_with("https://") || url.starts_with("http://")) {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }
 }
 

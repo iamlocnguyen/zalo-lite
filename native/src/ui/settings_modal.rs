@@ -57,6 +57,11 @@ pub enum SettingsAction {
     RefreshLabels,
     ToggleNotifSound(bool),
     ChangeTheme(ThemeMode),
+    UpdateUtilityPrefs {
+        show_link_preview: bool,
+        show_at_suggest: bool,
+        show_sticker_suggest: bool,
+    },
     CheckForUpdates,
     ApplyReadyUpdate,
     OpenReleasesPage(String),
@@ -65,6 +70,7 @@ pub enum SettingsAction {
 }
 
 /// Renders the tabbed Profile / Privacy / Quick Messages / System modal.
+#[allow(clippy::too_many_arguments)]
 pub fn render_settings_modal(
     ctx: &egui::Context,
     p: &ThemePalette,
@@ -72,6 +78,7 @@ pub fn render_settings_modal(
     state: &mut SettingsModalState,
     quick_messages: &[QuickMessageItem],
     mute_notif_sound: bool,
+    ui_prefs: &theme::UiPreferences,
     update_status: &UpdateUiStatus,
     own_avatar_tex: Option<&egui::TextureHandle>,
 ) -> Vec<SettingsAction> {
@@ -380,20 +387,97 @@ pub fn render_settings_modal(
                 }
                 SettingsTab::System => {
                     ui.label(
-                        egui::RichText::new("Giao diện ứng dụng")
+                        egui::RichText::new("Cài đặt giao diện")
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                            let selected = theme_mode == mode;
+                            let is_dark_card = mode == ThemeMode::Dark;
+                            let card_bg = if is_dark_card {
+                                egui::Color32::from_rgb(28, 34, 44)
+                            } else {
+                                egui::Color32::from_rgb(241, 245, 251)
+                            };
+                            let card_stroke = if selected {
+                                egui::Stroke::new(2.0_f32, p.primary)
+                            } else {
+                                egui::Stroke::new(1.0_f32, p.border)
+                            };
+                            ui.vertical(|ui| {
+                                let (preview_r, resp) = ui.allocate_exact_size(
+                                    egui::vec2(124.0, 62.0),
+                                    egui::Sense::click(),
+                                );
+                                ui.painter().rect(
+                                    preview_r,
+                                    8.0,
+                                    card_bg,
+                                    card_stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                                // Miniature chat bubble preview inside card
+                                let b1 = egui::Rect::from_min_size(
+                                    preview_r.min + egui::vec2(14.0, 14.0),
+                                    egui::vec2(52.0, 14.0),
+                                );
+                                let b2 = egui::Rect::from_min_size(
+                                    preview_r.min + egui::vec2(62.0, 34.0),
+                                    egui::vec2(48.0, 14.0),
+                                );
+                                ui.painter().rect_filled(
+                                    b1,
+                                    4.0,
+                                    if is_dark_card {
+                                        egui::Color32::from_rgb(55, 64, 78)
+                                    } else {
+                                        egui::Color32::WHITE
+                                    },
+                                );
+                                ui.painter().rect_filled(b2, 4.0, p.primary);
+                                if resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                    && !selected
+                                {
+                                    actions.push(SettingsAction::ChangeTheme(mode));
+                                }
+                                ui.add_space(3.0);
+                                if ui.radio(selected, mode.label()).clicked() && !selected {
+                                    actions.push(SettingsAction::ChangeTheme(mode));
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Tiện ích khi soạn tin")
                             .strong()
                             .color(p.text),
                     );
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        for mode in [ThemeMode::Light, ThemeMode::Dark] {
-                            if theme::pill_tab(ui, p, theme_mode == mode, mode.label()).clicked()
-                                && theme_mode != mode
-                            {
-                                actions.push(SettingsAction::ChangeTheme(mode));
-                            }
-                        }
-                    });
+                    let mut link_prev = ui_prefs.show_link_preview;
+                    let mut at_sug = ui_prefs.show_at_suggest;
+                    let mut stk_sug = ui_prefs.show_sticker_suggest;
+                    let c1 = ui
+                        .checkbox(&mut link_prev, "Hiện gợi ý xem trước Link khi dán/nhập URL")
+                        .changed();
+                    let c2 = ui
+                        .checkbox(&mut at_sug, "Hiện gợi ý nhắc tên @ và @All khi gõ @")
+                        .changed();
+                    let c3 = ui
+                        .checkbox(&mut stk_sug, "Hiện gợi ý Sticker phù hợp")
+                        .changed();
+                    if c1 || c2 || c3 {
+                        actions.push(SettingsAction::UpdateUtilityPrefs {
+                            show_link_preview: link_prev,
+                            show_at_suggest: at_sug,
+                            show_sticker_suggest: stk_sug,
+                        });
+                    }
                     ui.add_space(10.0);
                     ui.label(
                         egui::RichText::new("Thông báo & Âm thanh")

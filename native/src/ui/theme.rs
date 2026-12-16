@@ -29,13 +29,35 @@ impl ThemeMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persisted UI preferences stored in `<data_dir>/ui_prefs.json`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPreferences {
     #[serde(default)]
     pub theme: ThemeMode,
     #[serde(default)]
     pub mute_notif_sound: bool,
+    #[serde(default = "default_true")]
+    pub show_link_preview: bool,
+    #[serde(default = "default_true")]
+    pub show_at_suggest: bool,
+    #[serde(default = "default_true")]
+    pub show_sticker_suggest: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Light,
+            mute_notif_sound: false,
+            show_link_preview: true,
+            show_at_suggest: true,
+            show_sticker_suggest: true,
+        }
+    }
 }
 
 /// Loads `ui_prefs.json` from `data_dir`, falling back to defaults if missing or malformed.

@@ -777,6 +777,30 @@ pub fn normalize_proto_message_with_aliases(
                 text = "Thông báo nhóm".to_string();
             }
         }
+    } else if msg.msg_type == 24 {
+        kind = "poll".to_string();
+        if trimmed.is_empty() || trimmed == "[24]" || trimmed == "[group.poll]" {
+            text = attach
+                .and_then(|a| {
+                    serde_json::from_str::<Value>(&a.params)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("question")
+                                .or_else(|| v.get("title"))
+                                .and_then(|s| s.as_str())
+                                .map(str::to_string)
+                        })
+                        .or_else(|| (!a.title.is_empty()).then(|| a.title.clone()))
+                })
+                .unwrap_or_else(|| "Cuộc bình chọn trong nhóm".to_string());
+        }
+    } else if kind == "text" && (trimmed.is_empty() || trimmed == "[webchat]") {
+        if let Some(a) = attach {
+            if !a.title.trim().is_empty() && a.href.trim().is_empty() {
+                kind = "system".to_string();
+                text = a.title.trim().to_string();
+            }
+        }
     }
 
     // Preserve multi-attachment messages (albums/bundles) in `attachments_json` while keeping 1 DB row.

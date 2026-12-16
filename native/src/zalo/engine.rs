@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use crate::models::{
     AccountInfo, BackendState, BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem,
-    GroupInviteItem, GroupLinkInfo, GroupMember, LabelItem, MentionSpan, OnlineFriend, OwnProfile,
-    PendingMemberItem, PrivacySettings, QuickMessageItem, QuoteInfo, ReminderItem, SearchResult,
-    SentFriendRequest, SharedMediaItem, SharedNotifyState, StickerItem, UiEvent,
+    GroupInviteItem, GroupLinkInfo, GroupMember, LabelItem, LinkPreviewMeta, MentionSpan,
+    OnlineFriend, OwnProfile, PendingMemberItem, PrivacySettings, QuickMessageItem, QuoteInfo,
+    ReminderItem, SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState,
+    StickerItem, UiEvent,
 };
 use crate::zalo::api::{self, account, board, friends, groups, messaging};
 use crate::zalo::auth::{build_http_agent, login_qr, login_with_cookie, QrLoginEvent, ZaloSession};
@@ -1153,6 +1154,32 @@ impl ZaloEngine {
         db.search_messages(&uid, query, thread_type, thread_id, 50)
     }
 
+    pub fn search_messages_filtered(
+        &self,
+        query: &str,
+        thread_type: Option<i32>,
+        thread_id: Option<&str>,
+        sender_id: Option<&str>,
+        from_ts: Option<i64>,
+        to_ts: Option<i64>,
+        kind_filter: Option<&str>,
+    ) -> Result<Vec<SearchResult>, String> {
+        let uid = self.current_uid()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.search_messages_filtered(&uid, query, thread_type, thread_id, sender_id, from_ts, to_ts, kind_filter, 80)
+    }
+
+    /// Fetches OpenGraph preview metadata for a public `http://`/`https://` URL (anti-SSRF).
+    pub fn fetch_link_preview(&self, url: &str) -> Result<LinkPreviewMeta, String> {
+        api::fetch_link_preview(&self.http, url)
+    }
+
+    /// Fetches an image from Zalo CDN or a validated public URL (for OG link preview thumbnails).
+    pub fn fetch_preview_image_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
+        let sess = self.session.read().ok().and_then(|g| g.clone());
+        api::fetch_safe_preview_image(&self.http, sess.as_ref(), remote_url)
+    }
+
     pub fn get_shared_media(
         &self,
         thread_type: i32,
@@ -1200,6 +1227,30 @@ impl ZaloEngine {
         api::fetch_zalo_cdn_file(&self.http, sess.as_ref(), remote_url)
     }
 
+    /// Marks every unread conversation as read locally and sends remote `seen` best-effort.
+    pub fn mark_all_read(&self) -> Result<usize, String> {
+        let sess = self.require_session()?;
+        let pairs = {
+            let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            db.mark_all_conversations_read(&sess.uid)?
+        };
+        let count = pairs.len();
+        for (tt, tid) in pairs {
+            if tt == 0 && sess.is_self_alias(&tid) {
+                continue;
+            }
+            let latest = self
+                .store
+                .lock()
+                .ok()
+                .and_then(|db| db.get_latest_message(&sess.uid, tt, &tid).ok().flatten());
+            if let Some(meta) = latest.filter(|m| !m.is_self && !m.msg_id.is_empty()) {
+                let _ = messaging::send_seen(&self.http, &sess, tt, &tid, &meta);
+            }
+        }
+        Ok(count)
+    }
+
     pub fn mark_read(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
         let uid = self.current_uid()?;
         let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
@@ -1221,12 +1272,28 @@ impl ZaloEngine {
         Ok(pinned)
     }
 
-    pub fn toggle_mute(&self, thread_type: i32, thread_id: &str, muted: bool) -> Result<bool, String> {
+    pub fn toggle_mute_duration(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        duration_sec: i64,
+    ) -> Result<bool, String> {
         let sess = self.require_session()?;
-        let _ = messaging::set_mute_remote(&self.http, &sess, thread_type, thread_id, muted);
+        let muted = duration_sec != 0;
+        let _ = messaging::set_mute_remote_duration(
+            &self.http,
+            &sess,
+            thread_type,
+            thread_id,
+            duration_sec,
+        );
         let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
         db.set_conversation_muted(&sess.uid, thread_type, thread_id, muted)?;
         Ok(muted)
+    }
+
+    pub fn toggle_mute(&self, thread_type: i32, thread_id: &str, muted: bool) -> Result<bool, String> {
+        self.toggle_mute_duration(thread_type, thread_id, if muted { -1 } else { 0 })
     }
 
     pub fn toggle_archive(&self, thread_type: i32, thread_id: &str, archived: bool) -> Result<(), String> {
@@ -1490,12 +1557,39 @@ impl ZaloEngine {
         Ok(())
     }
 
-    pub fn send_link(&self, thread_type: i32, thread_id: &str, link: &str, msg: &str) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_link_with_preview(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        link: &str,
+        msg: &str,
+        title: &str,
+        desc: &str,
+        thumb: &str,
+    ) -> Result<(), String> {
         let sess = self.require_session()?;
-        messaging::send_link(&self.http, &sess, thread_type, thread_id, link, msg)?;
+        messaging::send_link_with_preview(
+            &self.http,
+            &sess,
+            thread_type,
+            thread_id,
+            link,
+            msg,
+            title,
+            desc,
+            thumb,
+        )?;
         let ts = chrono::Utc::now().timestamp_millis();
         let msg_id = format!("lnk-{ts}");
-        let body = if msg.trim().is_empty() {
+        let eff_title = if title.trim().is_empty() {
+            link.trim().to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let body = if !desc.trim().is_empty() {
+            desc.trim().to_string()
+        } else if msg.trim().is_empty() {
             link.trim().to_string()
         } else {
             format!("{} {}", msg.trim(), link.trim())
@@ -1512,8 +1606,8 @@ impl ZaloEngine {
             kind: "link".to_string(),
             text: body.clone(),
             url: link.trim().to_string(),
-            thumb: String::new(),
-            file_name: String::new(),
+            thumb: thumb.trim().to_string(),
+            file_name: eff_title.clone(),
             deleted: false,
             quote: None,
             attachments: Vec::new(),
@@ -1537,8 +1631,8 @@ impl ZaloEngine {
                 kind: "link".to_string(),
                 text: body,
                 url: link.trim().to_string(),
-                thumb: String::new(),
-                file_name: String::new(),
+                thumb: thumb.trim().to_string(),
+                file_name: eff_title,
                 deleted: false,
                 quote: None,
                 attachments: Vec::new(),
@@ -1548,6 +1642,10 @@ impl ZaloEngine {
             live: true,
         });
         Ok(())
+    }
+
+    pub fn send_link(&self, thread_type: i32, thread_id: &str, link: &str, msg: &str) -> Result<(), String> {
+        self.send_link_with_preview(thread_type, thread_id, link, msg, link, "", "")
     }
 
     // --- Groups ---
@@ -1648,9 +1746,69 @@ impl ZaloEngine {
         board::create_group_note(&self.http, &sess, group_id, title, pin_act)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_poll_ex(
+        &self,
+        group_id: &str,
+        question: &str,
+        options: &[String],
+        allow_multi_choices: bool,
+        allow_add_new_option: bool,
+        is_anonymous: bool,
+        pin_act: bool,
+    ) -> Result<(), String> {
+        let sess = self.require_session()?;
+        board::create_poll_ex(
+            &self.http,
+            &sess,
+            group_id,
+            question,
+            options,
+            allow_multi_choices,
+            allow_add_new_option,
+            is_anonymous,
+            pin_act,
+        )
+    }
+
     pub fn create_poll(&self, group_id: &str, question: &str, options: &[String]) -> Result<(), String> {
         let sess = self.require_session()?;
         board::create_poll(&self.http, &sess, group_id, question, options)
+    }
+
+    pub fn get_poll_detail(&self, poll_id: i64) -> Result<BoardItem, String> {
+        let sess = self.require_session()?;
+        board::get_poll_detail(&self.http, &sess, poll_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pin_message(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        msg_id: &str,
+        sender_id: &str,
+        sender_name: &str,
+        text: &str,
+        ts: i64,
+    ) -> Result<(), String> {
+        let sess = self.require_session()?;
+        board::pin_message(
+            &self.http,
+            &sess,
+            thread_type,
+            thread_id,
+            msg_id,
+            sender_id,
+            sender_name,
+            text,
+            ts,
+        )
+    }
+
+    pub fn unpin_board_item(&self, group_id: &str, topic_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        board::unpin_board_item(&self.http, &sess, group_id, topic_id)
     }
 
     pub fn vote_poll(&self, poll_id: i64, option_ids: &[i64]) -> Result<(), String> {
@@ -1666,6 +1824,18 @@ impl ZaloEngine {
     pub fn get_reminders(&self, thread_type: i32, thread_id: &str) -> Result<Vec<ReminderItem>, String> {
         let sess = self.require_session()?;
         board::get_reminders(&self.http, &sess, thread_type, thread_id)
+    }
+
+    pub fn create_reminder_ex(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        title: &str,
+        start_ms: i64,
+        repeat: i32,
+    ) -> Result<(), String> {
+        let sess = self.require_session()?;
+        board::create_reminder_ex(&self.http, &sess, thread_type, thread_id, title, start_ms, repeat)
     }
 
     pub fn create_reminder(&self, thread_type: i32, thread_id: &str, title: &str) -> Result<(), String> {
@@ -1703,6 +1873,11 @@ impl ZaloEngine {
     pub fn reject_friend_request(&self, user_id: &str) -> Result<(), String> {
         let sess = self.require_session()?;
         friends::reject_friend_request(&self.http, &sess, user_id)
+    }
+
+    pub fn undo_friend_request(&self, user_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        friends::undo_friend_request(&self.http, &sess, user_id)
     }
 
     pub fn remove_friend(&self, user_id: &str) -> Result<(), String> {

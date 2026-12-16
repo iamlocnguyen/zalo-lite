@@ -676,6 +676,29 @@ pub fn set_pinned_remote(
     Ok(())
 }
 
+/// Mutes or unmutes a conversation remotely with an explicit duration in seconds
+/// (`-1` = forever, `0` = unmute, `> 0` = timed mute in seconds).
+pub fn set_mute_remote_duration(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    duration_sec: i64,
+) -> Result<(), String> {
+    let url = format!("{}/api/social/profile/setmute", session.service_url("profile")?);
+    let muted = duration_sec != 0;
+    let payload = json!({
+        "toid": thread_id,
+        "duration": duration_sec,
+        "action": if muted { 1 } else { 3 },
+        "startTime": chrono::Utc::now().timestamp(),
+        "muteType": if thread_type == 1 { 2 } else { 1 },
+        "imei": session.imei,
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
 /// Mutes or unmutes a conversation remotely (`setMute`).
 pub fn set_mute_remote(
     agent: &ureq::Agent,
@@ -684,17 +707,7 @@ pub fn set_mute_remote(
     thread_id: &str,
     muted: bool,
 ) -> Result<(), String> {
-    let url = format!("{}/api/social/profile/setmute", session.service_url("profile")?);
-    let payload = json!({
-        "toid": thread_id,
-        "duration": if muted { -1 } else { 0 },
-        "action": if muted { 1 } else { 3 },
-        "startTime": chrono::Utc::now().timestamp(),
-        "muteType": if thread_type == 1 { 2 } else { 1 },
-        "imei": session.imei,
-    });
-    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
-    Ok(())
+    set_mute_remote_duration(agent, session, thread_type, thread_id, if muted { -1 } else { 0 })
 }
 
 /// Marks a conversation as unread remotely (`addUnreadMark`).
@@ -884,14 +897,18 @@ pub fn send_card(
     Ok(())
 }
 
-/// Sends a link message (`sendLink`).
-pub fn send_link(
+/// Sends a link message (`sendLink`) with explicit OpenGraph preview metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn send_link_with_preview(
     agent: &ureq::Agent,
     session: &ZaloSession,
     thread_type: i32,
     thread_id: &str,
     link: &str,
     msg: &str,
+    title: &str,
+    desc: &str,
+    thumb: &str,
 ) -> Result<(), String> {
     let trimmed = link.trim();
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
@@ -906,13 +923,14 @@ pub fn send_link(
     } else {
         format!("{} {}", msg.trim(), trimmed)
     };
+    let eff_title = if title.trim().is_empty() { trimmed } else { title.trim() };
     let mut params = serde_json::Map::new();
     params.insert("msg".to_string(), json!(body_msg));
     params.insert("href".to_string(), json!(trimmed));
     params.insert("src".to_string(), json!(trimmed));
-    params.insert("title".to_string(), json!(trimmed));
-    params.insert("desc".to_string(), json!(""));
-    params.insert("thumb".to_string(), json!(""));
+    params.insert("title".to_string(), json!(eff_title));
+    params.insert("desc".to_string(), json!(desc.trim()));
+    params.insert("thumb".to_string(), json!(thumb.trim()));
     params.insert("type".to_string(), json!(2));
     params.insert("media".to_string(), json!("{}"));
     params.insert("ttl".to_string(), json!(0));
@@ -931,4 +949,16 @@ pub fn send_link(
     };
     let _ = call_zalo_api(agent, session, "POST", &url, &[("nretry", "0")], Some(&Value::Object(params)))?;
     Ok(())
+}
+
+/// Sends a link message (`sendLink`).
+pub fn send_link(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    link: &str,
+    msg: &str,
+) -> Result<(), String> {
+    send_link_with_preview(agent, session, thread_type, thread_id, link, msg, link, "", "")
 }

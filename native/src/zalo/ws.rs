@@ -1424,6 +1424,39 @@ fn extract_content_full(
                     "{}".to_string(),
                 );
             }
+            if mt_lower == "group.poll" || mt_lower == "24" {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    let q = parsed
+                        .get("question")
+                        .or_else(|| parsed.get("title"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Cuộc bình chọn trong nhóm")
+                        .to_string();
+                    return (
+                        "poll".to_string(),
+                        q,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        false,
+                        trimmed.to_string(),
+                    );
+                }
+                let q = if trimmed.is_empty() || trimmed == "[group.poll]" {
+                    "Cuộc bình chọn trong nhóm".to_string()
+                } else {
+                    s.clone()
+                };
+                return (
+                    "poll".to_string(),
+                    q,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    "{}".to_string(),
+                );
+            }
             (
                 "text".to_string(),
                 s.clone(),
@@ -1435,7 +1468,7 @@ fn extract_content_full(
             )
         }
         Some(Value::Object(obj)) => {
-            let title = obj.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut title = obj.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let desc = obj.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let href = obj.get("href").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let thumb = obj.get("thumb").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1452,13 +1485,21 @@ fn extract_content_full(
                 })
                 .unwrap_or_else(|| "{}".to_string());
             let params_obj = serde_json::from_str::<Value>(&params_str).ok();
+            let is_group_poll = mt_lower == "group.poll" || mt_lower == "24";
+            let is_webchat_system = mt_lower == "webchat"
+                && obj.get("msg").is_none()
+                && href.is_empty()
+                && !title.is_empty();
             let is_group_event = mt_lower == "group.event"
                 || mt_lower == "event"
                 || mt_lower == "20"
-                || mt_lower == "26";
+                || mt_lower == "26"
+                || is_webchat_system;
             let is_location = mt_lower.contains("location") || mt_lower == "18" || mt_lower == "32";
 
-            let kind = if is_group_event {
+            let kind = if is_group_poll {
+                "poll"
+            } else if is_group_event {
                 "system"
             } else if is_location {
                 "location"
@@ -1478,15 +1519,29 @@ fn extract_content_full(
                 "text"
             };
 
-            let mut text = if !desc.is_empty() {
+            let mut text = if kind == "poll" {
+                params_obj
+                    .as_ref()
+                    .and_then(|p| p.get("question").or_else(|| p.get("title")).and_then(|v| v.as_str()))
+                    .or_else(|| obj.get("question").and_then(|v| v.as_str()))
+                    .or_else(|| if !title.is_empty() { Some(title.as_str()) } else { None })
+                    .or_else(|| if !desc.is_empty() { Some(desc.as_str()) } else { None })
+                    .unwrap_or("Cuộc bình chọn trong nhóm")
+                    .to_string()
+            } else if !desc.is_empty() {
                 desc
             } else if kind == "system" {
-                params_obj
+                let sys_txt = params_obj
                     .as_ref()
                     .and_then(|p| p.get("msg").and_then(|v| v.as_str()))
                     .or_else(|| obj.get("msg").and_then(|v| v.as_str()))
+                    .or_else(|| if !title.is_empty() { Some(title.as_str()) } else { None })
                     .unwrap_or("Thông báo nhóm")
-                    .to_string()
+                    .to_string();
+                if is_webchat_system {
+                    title.clear();
+                }
+                sys_txt
             } else if kind == "voice" {
                 "[Tin nhắn thoại]".to_string()
             } else if kind == "location" {
@@ -1795,7 +1850,27 @@ fn process_clear_unreads_and_receipts(
     changed
 }
 
+/// Extracts a numeric poll ID from a stored `raw_json` / `params` payload when present.
+pub(crate) fn extract_poll_id_from_raw_json(raw_json: &str) -> i64 {
+    let Ok(v) = serde_json::from_str::<Value>(raw_json) else {
+        return 0;
+    };
+    v.get("poll_id")
+        .or_else(|| v.get("pollId"))
+        .or_else(|| v.get("id"))
+        .and_then(|x| {
+            x.as_i64()
+                .or_else(|| x.as_str().and_then(|s| s.parse::<i64>().ok()))
+        })
+        .unwrap_or(0)
+}
+
 fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
+    let poll_id = if inc.kind == "poll" {
+        extract_poll_id_from_raw_json(&inc.raw_json)
+    } else {
+        0
+    };
     ChatMessage {
         thread_type: inc.thread_type,
         thread_id: inc.thread_id.clone(),
@@ -1813,6 +1888,7 @@ fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
         quote: inc.quote.clone(),
         attachments: inc.attachments.clone(),
         reactions: Vec::new(),
+        poll_id,
         ..Default::default()
     }
 }

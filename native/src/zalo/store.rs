@@ -1465,7 +1465,8 @@ impl ChatStore {
                 .conn
                 .prepare(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
-                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json
+                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json,
+                            msg_type, raw_json
                      FROM messages
                      WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND ts < ?4
                      ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC
@@ -1483,7 +1484,8 @@ impl ChatStore {
                 .conn
                 .prepare(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
-                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json
+                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json,
+                            msg_type, raw_json
                      FROM messages
                      WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
                      ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC
@@ -1553,7 +1555,8 @@ impl ChatStore {
                 .conn
                 .prepare(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
-                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json
+                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json,
+                            msg_type, raw_json
                      FROM messages
                      WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND ts <= ?4
                      ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC
@@ -1582,7 +1585,8 @@ impl ChatStore {
                 .conn
                 .prepare(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
-                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json
+                            kind, text, url, thumb, file_name, deleted, quote_json, attachments_json,
+                            msg_type, raw_json
                      FROM messages
                      WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND ts > ?4
                      ORDER BY ts ASC, length(msg_id) ASC, msg_id ASC
@@ -2064,51 +2068,115 @@ impl ChatStore {
         thread_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<SearchResult>, String> {
+        self.search_messages_filtered(account_id, query, thread_type, thread_id, None, None, None, None, limit)
+    }
+
+    /// Searches local message history with optional sender, time range (`from_ts..=to_ts`),
+    /// and message `kind` filtering (e.g. `"file"` for the global File search tab).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_messages_filtered(
+        &self,
+        account_id: &str,
+        query: &str,
+        thread_type: Option<i32>,
+        thread_id: Option<&str>,
+        sender_id: Option<&str>,
+        from_ts: Option<i64>,
+        to_ts: Option<i64>,
+        kind_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<SearchResult>, String> {
         let q = query.trim();
-        if q.is_empty() {
+        let has_filters = sender_id.is_some_and(|s| !s.trim().is_empty())
+            || from_ts.is_some()
+            || to_ts.is_some()
+            || kind_filter.is_some_and(|k| !k.trim().is_empty());
+        if q.is_empty() && !has_filters {
             return Ok(Vec::new());
         }
-        let like = format!("%{q}%");
+        let like = if q.is_empty() {
+            "%".to_string()
+        } else {
+            format!("%{q}%")
+        };
         let lim = limit.clamp(1, 100);
         let tt = thread_type.unwrap_or(-1);
         let tid = thread_id.unwrap_or("");
+        let sid = sender_id.unwrap_or("").trim();
+        let min_ts = from_ts.unwrap_or(0);
+        let max_ts = to_ts.unwrap_or(i64::MAX);
+        let kf = kind_filter.unwrap_or("").trim();
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT m.thread_type, m.thread_id, COALESCE(c.name, m.thread_id),
-                        m.msg_id, m.sender_name, m.ts, m.text, m.file_name
+                        m.msg_id, m.sender_id, m.sender_name, m.ts, m.kind, m.text, m.url, m.file_name
                  FROM messages m
                  LEFT JOIN conversations c
                    ON c.account_id = m.account_id AND c.thread_type = m.thread_type AND c.thread_id = m.thread_id
                  WHERE m.account_id = ?1
                    AND m.deleted = 0
                    AND (?2 < 0 OR (m.thread_type = ?2 AND m.thread_id = ?3))
-                   AND (m.text LIKE ?4 OR m.file_name LIKE ?4)
+                   AND (?4 = '' OR m.sender_id = ?4)
+                   AND m.ts >= ?5 AND m.ts <= ?6
+                   AND (?7 = '' OR m.kind = ?7 OR (?7 = 'file' AND m.kind IN ('file', 'video')))
+                   AND (?8 = '%' OR m.text LIKE ?8 OR m.file_name LIKE ?8 OR m.url LIKE ?8)
                  ORDER BY m.ts DESC
-                 LIMIT ?5",
+                 LIMIT ?9",
             )
-            .map_err(|e| format!("Prepare search_messages failed: {e}"))?;
+            .map_err(|e| format!("Prepare search_messages_filtered failed: {e}"))?;
 
         let rows = stmt
-            .query_map(params![account_id, tt, tid, like, lim], |row| {
-                Ok(SearchResult {
-                    thread_type: row.get(0)?,
-                    thread_id: row.get(1)?,
-                    conv_name: row.get(2)?,
-                    msg_id: row.get(3)?,
-                    sender_name: row.get(4)?,
-                    ts: row.get(5)?,
-                    text: row.get(6)?,
-                    file_name: row.get(7)?,
-                })
-            })
-            .map_err(|e| format!("Query search_messages failed: {e}"))?;
+            .query_map(
+                params![account_id, tt, tid, sid, min_ts, max_ts, kf, like, lim],
+                |row| {
+                    Ok(SearchResult {
+                        thread_type: row.get(0)?,
+                        thread_id: row.get(1)?,
+                        conv_name: row.get(2)?,
+                        msg_id: row.get(3)?,
+                        sender_id: row.get(4)?,
+                        sender_name: row.get(5)?,
+                        ts: row.get(6)?,
+                        kind: row.get(7)?,
+                        text: row.get(8)?,
+                        url: row.get(9)?,
+                        file_name: row.get(10)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("Query search_messages_filtered failed: {e}"))?;
 
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(|e| format!("Read search row failed: {e}"))?);
         }
         Ok(out)
+    }
+
+    /// Marks every non-archived conversation for `account_id` as read locally and returns
+    /// `(thread_type, thread_id)` pairs that previously had `unread_count > 0`.
+    pub fn mark_all_conversations_read(&mut self, account_id: &str) -> Result<Vec<(i32, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT thread_type, thread_id FROM conversations
+                 WHERE account_id = ?1 AND unread_count > 0 AND archived = 0",
+            )
+            .map_err(|e| format!("Prepare mark_all_read list failed: {e}"))?;
+        let pairs: Vec<(i32, String)> = stmt
+            .query_map(params![account_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| format!("Query mark_all_read list failed: {e}"))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        self.conn
+            .execute(
+                "UPDATE conversations SET unread_count = 0 WHERE account_id = ?1 AND unread_count > 0",
+                params![account_id],
+            )
+            .map_err(|e| format!("Update mark_all_read failed: {e}"))?;
+        Ok(pairs)
     }
 
     /// Queries shared Images / Files / Links locally from SQLite (0 Zalo network calls).
@@ -2229,6 +2297,28 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     } else {
         serde_json::from_str::<Vec<AttachmentItem>>(&attach_raw).unwrap_or_default()
     };
+    let mut kind: String = row.get(7)?;
+    let mut text: String = row.get(8)?;
+    let mut file_name: String = row.get(11)?;
+    let msg_type: String = row.get(15).unwrap_or_default();
+    let raw_json: String = row.get(16).unwrap_or_default();
+    if text == "[webchat]" && !file_name.trim().is_empty() {
+        kind = "system".to_string();
+        text = file_name.clone();
+        file_name.clear();
+    } else if msg_type.eq_ignore_ascii_case("chat.recommended") {
+        kind = "link".to_string();
+    } else if msg_type.eq_ignore_ascii_case("group.poll") || text == "[group.poll]" {
+        kind = "poll".to_string();
+        if text == "[group.poll]" || text.is_empty() {
+            text = "Cuộc bình chọn trong nhóm".to_string();
+        }
+    }
+    let poll_id = if kind == "poll" {
+        crate::zalo::ws::extract_poll_id_from_raw_json(&raw_json)
+    } else {
+        0
+    };
     Ok(ChatMessage {
         thread_type: row.get(0)?,
         thread_id: row.get(1)?,
@@ -2237,15 +2327,16 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         sender_name: row.get(4)?,
         ts: row.get(5)?,
         is_self: row.get::<_, i64>(6).unwrap_or(0) != 0,
-        kind: row.get(7)?,
-        text: row.get(8)?,
+        kind,
+        text,
         url: row.get(9)?,
         thumb: row.get(10)?,
-        file_name: row.get(11)?,
+        file_name,
         deleted: row.get::<_, i64>(12).unwrap_or(0) != 0,
         quote,
         attachments,
         reactions: Vec::new(),
+        poll_id,
         ..Default::default()
     })
 }
@@ -2259,12 +2350,20 @@ fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversatio
     } else {
         serde_json::from_str(&seen_uids_raw).unwrap_or_default()
     };
+    let raw_preview: String = row.get(4)?;
+    let last_message_preview = if raw_preview.contains("[webchat]") {
+        raw_preview.replace("[webchat]", "📌 Tin ghim / Thông báo")
+    } else if raw_preview.contains("[group.poll]") {
+        raw_preview.replace("[group.poll]", "📊 Bình chọn nhóm")
+    } else {
+        raw_preview
+    };
     Ok(Conversation {
         thread_type: row.get(0)?,
         thread_id: row.get(1)?,
         name: row.get(2)?,
         avatar_url: row.get(3)?,
-        last_message_preview: row.get(4)?,
+        last_message_preview,
         last_message_ts: row.get(5)?,
         unread_count: row.get(6)?,
         pinned: row.get::<_, i64>(7).unwrap_or(0) != 0,

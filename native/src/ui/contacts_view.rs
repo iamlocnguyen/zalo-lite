@@ -20,6 +20,8 @@ pub enum ContactsTab {
 pub struct ContactsState {
     pub tab: ContactsTab,
     pub search: String,
+    pub friends_sort_desc: bool,
+    pub groups_sort_name: bool,
     pub join_link_input: String,
     pub incoming_requests: Vec<FriendRecommItem>,
     pub suggestions: Vec<FriendRecommItem>,
@@ -33,6 +35,8 @@ impl Default for ContactsState {
         Self {
             tab: ContactsTab::Friends,
             search: String::new(),
+            friends_sort_desc: false,
+            groups_sort_name: false,
             join_link_input: String::new(),
             incoming_requests: Vec::new(),
             suggestions: Vec::new(),
@@ -53,6 +57,7 @@ pub enum ContactsAction {
     RefreshGroupInvites,
     AcceptFriend(String),
     RejectFriend(String),
+    UndoFriendRequest(String),
     SendFriendRequest(String),
     JoinGroupInvite(String),
     JoinGroupByLink(String),
@@ -256,10 +261,19 @@ fn render_friends_tab(
         .iter()
         .map(|o| o.user_id.as_str())
         .collect();
-    let friends: Vec<&Conversation> = conversations
+    let mut friends: Vec<&Conversation> = conversations
         .iter()
         .filter(|c| c.is_friend_peer(own_id))
         .collect();
+    friends.sort_by(|a, b| {
+        let da = theme::fold_vietnamese_ascii(&a.display_name(own_id));
+        let db = theme::fold_vietnamese_ascii(&b.display_name(own_id));
+        if state.friends_sort_desc {
+            db.cmp(&da)
+        } else {
+            da.cmp(&db)
+        }
+    });
 
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -271,11 +285,19 @@ fn render_friends_tab(
         ui.add_space(8.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.search)
-                .hint_text("Tìm bạn bè...")
-                .desired_width(210.0),
+                .hint_text("Tìm bạn...")
+                .desired_width(200.0),
         );
         if !state.search.is_empty() && theme::ghost_button(ui, p, "×").clicked() {
             state.search.clear();
+        }
+        let sort_lbl = if state.friends_sort_desc {
+            "Tên (Z-A) ▾"
+        } else {
+            "Tên (A-Z) ▾"
+        };
+        if theme::secondary_button(ui, p, sort_lbl).clicked() {
+            state.friends_sort_desc = !state.friends_sort_desc;
         }
         if theme::secondary_button(ui, p, "Kiểm tra Online").clicked() {
             actions.push(ContactsAction::RefreshOnline);
@@ -291,13 +313,29 @@ fn render_friends_tab(
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             let mut shown = 0usize;
+            let mut last_letter = String::new();
         for f in friends {
             let disp = f.display_name(own_id);
+            let folded = theme::fold_vietnamese_ascii(&disp);
             if !q.is_empty()
-                && !theme::fold_vietnamese_ascii(&disp).contains(&q)
+                && !folded.contains(&q)
                 && !f.thread_id.contains(&q)
             {
                 continue;
+            }
+            let letter = folded
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_uppercase().to_string())
+                .unwrap_or_else(|| "#".to_string());
+            if letter != last_letter {
+                last_letter = letter.clone();
+                if shown > 0 {
+                    ui.add_space(4.0);
+                }
+                ui.label(egui::RichText::new(&letter).strong().size(13.0).color(p.subtext));
+                ui.add_space(2.0);
             }
             shown += 1;
             let is_on = online_set.contains(f.thread_id.as_str());
@@ -357,17 +395,33 @@ fn render_groups_tab(
     queued_avatars: &mut HashSet<String>,
     actions: &mut Vec<ContactsAction>,
 ) {
-    let groups: Vec<&Conversation> = conversations
+    let mut groups: Vec<&Conversation> = conversations
         .iter()
         .filter(|c| c.thread_type == 1)
         .collect();
-    ui.horizontal(|ui| {
+    if state.groups_sort_name {
+        groups.sort_by(|a, b| {
+            theme::fold_vietnamese_ascii(&a.display_name(own_id))
+                .cmp(&theme::fold_vietnamese_ascii(&b.display_name(own_id)))
+        });
+    } else {
+        groups.sort_by(|a, b| b.last_message_ts.cmp(&a.last_message_ts));
+    }
+    ui.horizontal_wrapped(|ui| {
         ui.label(
-            egui::RichText::new(format!("Nhóm trò chuyện ({})", groups.len()))
+            egui::RichText::new(format!("Nhóm và cộng đồng ({})", groups.len()))
                 .strong()
                 .size(16.5)
                 .color(p.text),
         );
+        let sort_lbl = if state.groups_sort_name {
+            "Tên (A-Z) ▾"
+        } else {
+            "Hoạt động (mới → cũ) ▾"
+        };
+        if theme::secondary_button(ui, p, sort_lbl).clicked() {
+            state.groups_sort_name = !state.groups_sort_name;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if theme::primary_button(ui, p, "+ Tạo nhóm mới").clicked() {
                 actions.push(ContactsAction::OpenCreateGroup);
@@ -419,12 +473,21 @@ fn render_groups_tab(
                     );
                     theme::draw_avatar_ex(ui, p, &disp, 34.0, true, false, av_tex, None);
                     ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(disp.as_ref()).strong().color(p.text),
-                        )
-                        .truncate(),
-                    );
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(disp.as_ref()).strong().color(p.text),
+                            )
+                            .truncate(),
+                        );
+                        if g.member_count > 0 {
+                            ui.colored_label(
+                                p.muted,
+                                egui::RichText::new(format!("{} thành viên", g.member_count))
+                                    .small(),
+                            );
+                        }
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::secondary_button(ui, p, "Mở nhóm").clicked() {
                             actions.push(ContactsAction::OpenConversation(
@@ -597,15 +660,24 @@ fn render_requests_tab(
                         None,
                     );
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(egui::RichText::new(&s.display_name).strong()).truncate());
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&s.message)
-                                .small()
-                                .color(p.muted),
-                        )
-                        .truncate(),
-                    );
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&s.display_name).strong()).truncate());
+                        if !s.message.trim().is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&s.message)
+                                        .small()
+                                        .color(p.muted),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::secondary_button(ui, p, "Thu hồi lời mời").clicked() {
+                            actions.push(ContactsAction::UndoFriendRequest(s.user_id.clone()));
+                        }
+                    });
                 });
             });
             ui.add_space(4.0);

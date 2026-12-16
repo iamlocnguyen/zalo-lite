@@ -5,7 +5,7 @@
 //! - 1:1 Friend actions (alias, unfriend, block/unblock) & Conversation settings (archive, auto-delete, delete history)
 use crate::models::{
     BoardItem, ChatMessage, Conversation, GroupLinkInfo, GroupMember, PendingMemberItem,
-    ReminderItem, SharedMediaItem,
+    ReminderItem, SearchResult, SharedMediaItem,
 };
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
@@ -35,18 +35,24 @@ pub enum DrawerTab {
     Info,
     Media,
     Board,
+    Search,
 }
 
 /// Narrow UI state for the right-side Conversation Info Drawer.
 pub struct DrawerState {
     pub open: bool,
     pub tab: DrawerTab,
+    pub board_filter: usize, // 0 = Tất cả, 1 = Tin ghim, 2 = Ghi chú, 3 = Bình chọn
     pub media_kind: String, // "images" | "files" | "links"
     pub shared_media: Vec<SharedMediaItem>,
     pub group_link: Option<GroupLinkInfo>,
     pub board_items: Vec<BoardItem>,
     pub reminders: Vec<ReminderItem>,
     pub pending_members: Vec<PendingMemberItem>,
+    pub search_query: String,
+    pub search_sender_id: String,
+    pub search_date_range: usize, // 0 = Tất cả, 1 = Hôm nay, 2 = 7 ngày, 3 = 30 ngày
+    pub search_results: Vec<SearchResult>,
     pub rename_input: String,
     pub add_member_id: String,
     pub member_search: String,
@@ -67,12 +73,17 @@ impl Default for DrawerState {
         Self {
             open: false,
             tab: DrawerTab::Info,
+            board_filter: 0,
             media_kind: "images".to_string(),
             shared_media: Vec::new(),
             group_link: None,
             board_items: Vec::new(),
             reminders: Vec::new(),
             pending_members: Vec::new(),
+            search_query: String::new(),
+            search_sender_id: String::new(),
+            search_date_range: 0,
+            search_results: Vec::new(),
             rename_input: String::new(),
             add_member_id: String::new(),
             member_search: String::new(),
@@ -102,6 +113,12 @@ impl DrawerState {
         self.reminders.shrink_to_fit();
         self.pending_members.clear();
         self.pending_members.shrink_to_fit();
+        self.search_query.clear();
+        self.search_sender_id.clear();
+        self.search_date_range = 0;
+        self.search_results.clear();
+        self.search_results.shrink_to_fit();
+        self.board_filter = 0;
         self.rename_input = name.to_string();
         self.alias_input = name.to_string();
         self.add_member_id.clear();
@@ -148,6 +165,12 @@ pub enum DrawerAction {
     OpenLightbox(String),
     FetchImage(String),
     FetchAvatar(String),
+    UnpinBoardItem(String),
+    JumpToQuote(String),
+    OpenCreatePoll,
+    RunThreadSearch,
+    JumpToSearchResult { msg_id: String, ts: i64 },
+    CloseSearch,
 }
 
 /// Renders the collapsible right-side Conversation Info Drawer and returns any user actions.
@@ -183,7 +206,30 @@ pub fn render_info_drawer(
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if state.tab != DrawerTab::Info {
+                if state.tab == DrawerTab::Search {
+                    ui.label(
+                        egui::RichText::new("Tìm kiếm trong trò chuyện")
+                            .strong()
+                            .size(15.0)
+                            .color(p.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::icon_button(
+                            ui,
+                            p,
+                            Icon::Close,
+                            14.0,
+                            egui::vec2(26.0, 26.0),
+                            p.subtext,
+                            false,
+                            "Đóng tìm kiếm",
+                        )
+                        .clicked()
+                        {
+                            actions.push(DrawerAction::CloseSearch);
+                        }
+                    });
+                } else if state.tab != DrawerTab::Info {
                     if icons::icon_button(
                         ui,
                         p,
@@ -201,8 +247,8 @@ pub fn render_info_drawer(
                     ui.label(
                         egui::RichText::new(match state.tab {
                             DrawerTab::Media => "Kho lưu trữ",
-                            DrawerTab::Board => "Bảng tin & Nhắc hẹn",
-                            DrawerTab::Info => "Thông tin hội thoại",
+                            DrawerTab::Board => "Bảng tin nhóm",
+                            DrawerTab::Info | DrawerTab::Search => "Thông tin hội thoại",
                         })
                         .strong()
                         .size(15.0)
@@ -241,6 +287,15 @@ pub fn render_info_drawer(
                     ),
                     DrawerTab::Media => render_media_tab(ui, p, state, &mut actions),
                     DrawerTab::Board => render_board_tab(ui, p, state, conv, &mut actions),
+                    DrawerTab::Search => render_search_tab(
+                        ui,
+                        p,
+                        state,
+                        members,
+                        avatar_cache,
+                        &mut queued_avatars,
+                        &mut actions,
+                    ),
                 }
             });
         });
@@ -400,7 +455,7 @@ fn render_info_tab(
     ui.add_space(10.0);
     ui.separator();
 
-    // Reminders quick row ("Danh sách nhắc hẹn")
+    // Reminders & Group Board quick rows ("Danh sách nhắc hẹn", "Ghi chú, ghim, bình chọn")
     let rem_resp = ui
         .horizontal(|ui| {
             let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), egui::Sense::hover());
@@ -420,6 +475,28 @@ fn render_info_tab(
             actions.push(DrawerAction::LoadGroupBoard);
         }
         actions.push(DrawerAction::LoadReminders);
+    }
+    if conv.thread_type == 1 {
+        let board_resp = ui
+            .horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), egui::Sense::hover());
+                icons::paint_icon(ui.painter(), ir.center(), 14.5, Icon::Pin, p.subtext);
+                ui.label(egui::RichText::new("Ghi chú, ghim, bình chọn").color(p.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (cr, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    icons::paint_icon(ui.painter(), cr.center(), 11.0, Icon::ChevronRight, p.muted);
+                });
+            })
+            .response
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if board_resp.clicked() {
+            state.tab = DrawerTab::Board;
+            state.board_filter = 0;
+            actions.push(DrawerAction::LoadGroupBoard);
+            actions.push(DrawerAction::LoadReminders);
+        }
     }
     ui.separator();
 
@@ -1190,24 +1267,43 @@ fn render_board_tab(
 ) {
     if conv.thread_type == 1 {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Bảng tin & Bình chọn").strong());
+            ui.label(egui::RichText::new("Bảng tin nhóm").strong());
             if theme::ghost_button(ui, p, "Tải lại").clicked() {
                 actions.push(DrawerAction::LoadGroupBoard);
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::pill_tab(ui, p, true, "+ Bình chọn").clicked() {
+                    actions.push(DrawerAction::OpenCreatePoll);
+                }
+            });
         });
         ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (idx, lbl) in [
+                (0_usize, "Tất cả"),
+                (1, "Tin ghim"),
+                (2, "Ghi chú"),
+                (3, "Bình chọn"),
+            ] {
+                if theme::underline_tab(ui, p, state.board_filter == idx, lbl).clicked() {
+                    state.board_filter = idx;
+                }
+            }
+        });
+        ui.add_space(6.0);
         let note_text = state.note_input.trim().to_string();
         let can_note = !note_text.is_empty();
         ui.horizontal(|ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut state.note_input)
                     .hint_text("Tạo ghi chú mới...")
-                    .desired_width((ui.available_width() - 64.0).max(110.0)),
+                    .desired_width((ui.available_width() - 78.0).max(100.0)),
             );
             let submit_enter =
                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let clicked = ui
-                .add_enabled_ui(can_note, |ui| theme::primary_button(ui, p, "Ghim"))
+                .add_enabled_ui(can_note, |ui| theme::primary_button(ui, p, "Tạo ghi chú"))
                 .inner
                 .clicked();
             if (clicked || submit_enter) && can_note {
@@ -1217,21 +1313,62 @@ fn render_board_tab(
         });
         ui.add_space(8.0);
 
-        if state.board_items.is_empty() {
+        let visible_items: Vec<&BoardItem> = state
+            .board_items
+            .iter()
+            .filter(|item| match state.board_filter {
+                1 => item.board_type == 2,
+                2 => item.board_type != 2 && item.board_type != 3,
+                3 => item.board_type == 3,
+                _ => true,
+            })
+            .collect();
+
+        if visible_items.is_empty() {
             ui.colored_label(
                 p.muted,
-                egui::RichText::new("Chưa có ghi chú hay bình chọn nào trong nhóm.").small(),
+                egui::RichText::new("Chưa có mục nào trong thẻ này.").small(),
             );
         }
 
-        for item in &state.board_items {
+        for item in visible_items {
             theme::card_frame(p).show(ui, |ui| {
+                let tag = match item.board_type {
+                    2 => "Tin ghim",
+                    3 => "Bình chọn",
+                    _ => "Ghi chú",
+                };
+                ui.horizontal(|ui| {
+                    theme::badge_pill(ui, tag, p.primary);
+                    if !item.sender_name.is_empty() {
+                        ui.colored_label(p.subtext, egui::RichText::new(&item.sender_name).small());
+                    }
+                    let ts_lbl = format_drawer_ts(item.created_at);
+                    if !ts_lbl.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.colored_label(p.muted, egui::RichText::new(ts_lbl).size(10.5));
+                        });
+                    }
+                });
+                ui.add_space(3.0);
                 ui.label(
                     egui::RichText::new(&item.title)
                         .strong()
                         .color(p.text),
                 );
-                if !item.options.is_empty() {
+                if item.board_type == 2 {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if !item.msg_id.is_empty()
+                            && theme::ghost_button(ui, p, "Xem tin nhắn gốc").clicked()
+                        {
+                            actions.push(DrawerAction::JumpToQuote(item.msg_id.clone()));
+                        }
+                        if !item.id.is_empty() && theme::ghost_button(ui, p, "Bỏ ghim").clicked() {
+                            actions.push(DrawerAction::UnpinBoardItem(item.id.clone()));
+                        }
+                    });
+                } else if !item.options.is_empty() {
                     ui.add_space(4.0);
                     let poll_id = item.id.parse::<i64>().unwrap_or(0);
                     for opt in &item.options {
@@ -1402,4 +1539,163 @@ fn drawer_section_header(
         ui.add_space(6.0);
     }
     *open
+}
+
+fn render_search_tab(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    state: &mut DrawerState,
+    members: &[GroupMember],
+    _avatar_cache: &HashMap<String, egui::TextureHandle>,
+    _queued_avatars: &mut HashSet<String>,
+    actions: &mut Vec<DrawerAction>,
+) {
+    let mut trigger_search = false;
+    ui.horizontal(|ui| {
+        let has_q = !state.search_query.is_empty();
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut state.search_query)
+                .hint_text("Nhập từ khóa tìm kiếm...")
+                .desired_width(if has_q {
+                    (ui.available_width() - 48.0).max(110.0)
+                } else {
+                    ui.available_width()
+                }),
+        );
+        if resp.changed() {
+            trigger_search = true;
+        }
+        if has_q && theme::ghost_button(ui, p, "Xóa").clicked() {
+            state.search_query.clear();
+            state.search_results.clear();
+            trigger_search = true;
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(p.subtext, egui::RichText::new("Lọc theo:").small());
+        let sender_lbl = if state.search_sender_id.is_empty() {
+            "Người gửi ▾".to_string()
+        } else {
+            let name = members
+                .iter()
+                .find(|m| m.user_id == state.search_sender_id)
+                .map(|m| m.display_name.as_str())
+                .unwrap_or("Đã chọn");
+            format!("{name} ▾")
+        };
+        ui.menu_button(egui::RichText::new(sender_lbl).small(), |ui| {
+            if ui
+                .selectable_label(state.search_sender_id.is_empty(), "Tất cả người gửi")
+                .clicked()
+            {
+                state.search_sender_id.clear();
+                trigger_search = true;
+                ui.close();
+            }
+            for m in members.iter().take(40) {
+                let sel = state.search_sender_id == m.user_id;
+                if ui.selectable_label(sel, &m.display_name).clicked() {
+                    state.search_sender_id = m.user_id.clone();
+                    trigger_search = true;
+                    ui.close();
+                }
+            }
+        });
+
+        let date_lbl = match state.search_date_range {
+            1 => "Hôm nay ▾",
+            2 => "7 ngày qua ▾",
+            3 => "30 ngày qua ▾",
+            _ => "Ngày gửi ▾",
+        };
+        ui.menu_button(egui::RichText::new(date_lbl).small(), |ui| {
+            for (idx, lbl) in [
+                (0_usize, "Mọi thời điểm"),
+                (1, "Hôm nay"),
+                (2, "7 ngày qua"),
+                (3, "30 ngày qua"),
+            ] {
+                if ui
+                    .selectable_label(state.search_date_range == idx, lbl)
+                    .clicked()
+                {
+                    state.search_date_range = idx;
+                    trigger_search = true;
+                    ui.close();
+                }
+            }
+        });
+    });
+
+    if trigger_search {
+        actions.push(DrawerAction::RunThreadSearch);
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    if state.search_query.trim().is_empty()
+        && state.search_sender_id.is_empty()
+        && state.search_date_range == 0
+    {
+        ui.colored_label(
+            p.muted,
+            egui::RichText::new("Nhập từ khóa hoặc chọn bộ lọc để tìm trong hội thoại này.").small(),
+        );
+        return;
+    }
+
+    if state.search_results.is_empty() {
+        ui.colored_label(p.muted, egui::RichText::new("Không tìm thấy tin nhắn phù hợp.").small());
+        return;
+    }
+
+    ui.colored_label(
+        p.subtext,
+        egui::RichText::new(format!("Tin nhắn ({})", state.search_results.len())).small().strong(),
+    );
+    ui.add_space(4.0);
+
+    for hit in &state.search_results {
+        let sender = if hit.sender_name.is_empty() {
+            "Thành viên"
+        } else {
+            hit.sender_name.as_str()
+        };
+        let snippet = if !hit.text.is_empty() {
+            hit.text.as_str()
+        } else if !hit.file_name.is_empty() {
+            hit.file_name.as_str()
+        } else {
+            hit.url.as_str()
+        };
+        let card_resp = theme::card_frame(p)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(sender).small().strong().color(p.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.colored_label(
+                            p.muted,
+                            egui::RichText::new(format_drawer_ts(hit.ts)).size(10.5),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+                let short: String = snippet.chars().take(120).collect();
+                ui.add(egui::Label::new(egui::RichText::new(short).small().color(p.subtext)).wrap());
+            })
+            .response
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if card_resp.clicked() {
+            actions.push(DrawerAction::JumpToSearchResult {
+                msg_id: hit.msg_id.clone(),
+                ts: hit.ts,
+            });
+        }
+        ui.add_space(4.0);
+    }
 }

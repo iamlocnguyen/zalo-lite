@@ -198,6 +198,8 @@ pub struct ChatMessage {
     pub attachments: Vec<AttachmentItem>,
     #[serde(default)]
     pub reactions: Vec<ReactionCount>,
+    #[serde(default)]
+    pub poll_id: i64,
     #[serde(skip)]
     pub delivery: DeliveryStatus,
     #[serde(skip)]
@@ -252,13 +254,28 @@ pub struct SearchResult {
     #[serde(default)]
     pub msg_id: String,
     #[serde(default)]
+    pub sender_id: String,
+    #[serde(default)]
     pub sender_name: String,
     #[serde(default)]
     pub ts: i64,
     #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
     pub text: String,
     #[serde(default)]
+    pub url: String,
+    #[serde(default)]
     pub file_name: String,
+}
+
+/// OpenGraph metadata fetched for a URL typed/pasted in the composer.
+#[derive(Debug, Clone, Default)]
+pub struct LinkPreviewMeta {
+    pub url: String,
+    pub title: String,
+    pub description: String,
+    pub thumb_url: String,
 }
 
 /// User returned by `POST /api/users/find`.
@@ -347,6 +364,12 @@ pub struct BoardItem {
     pub created_at: i64,
     #[serde(default)]
     pub closed: bool,
+    #[serde(default)]
+    pub allow_multi_choices: bool,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub msg_id: String,
     #[serde(default)]
     pub options: Vec<PollOptionItem>,
 }
@@ -657,6 +680,25 @@ pub enum UiEvent {
         seen_ts: i64,
         seen_uids: Vec<String>,
     },
+    LinkPreviewReady {
+        url: String,
+        result: Result<LinkPreviewMeta, String>,
+    },
+    ThreadSearchResults {
+        gen: u64,
+        thread_type: i32,
+        thread_id: String,
+        results: Vec<SearchResult>,
+    },
+    GlobalSearchResults {
+        gen: u64,
+        results: Vec<SearchResult>,
+    },
+    PollDetailLoaded(Result<BoardItem, String>),
+    MessagePinDone(Result<String, String>),
+    UndoFriendRequestDone(Result<String, String>),
+    AllConversationsRead,
+    ConversationMuted(i32, String, bool),
     UpdateStatus(crate::updater::UpdateUiStatus),
     UpdateApplyResult(Result<crate::updater::UpdateApplyOutcome, String>),
     Toast(String),

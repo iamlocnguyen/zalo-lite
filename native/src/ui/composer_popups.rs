@@ -117,6 +117,7 @@ pub enum ComposerPopup {
     None,
     Emoji,
     Sticker,
+    More,
 }
 
 /// Narrow UI state for the composer-anchored Emoji/Sticker popover.
@@ -169,6 +170,9 @@ pub enum ComposerPopupAction {
     SearchStickers(String),
     SendSticker(StickerItem),
     FetchStickerImage(String),
+    OpenCreatePoll,
+    OpenCreateReminder,
+    OpenCreateNote,
 }
 
 const EMOJI_CATEGORIES: &[(&str, &[(&str, &str)])] = &[
@@ -257,6 +261,7 @@ pub fn render_composer_popover(
     image_cache: &HashMap<String, egui::TextureHandle>,
     failed_image_urls: &HashMap<String, (Instant, u32)>,
     visible_image_urls: &mut HashSet<String>,
+    is_group: bool,
     is_modal_open: bool,
     esc_consumed: bool,
     actions: &mut Vec<ComposerPopupAction>,
@@ -271,18 +276,23 @@ pub fn render_composer_popover(
     }
 
     let screen = ctx.content_rect();
-    let pop_w = if state.active == ComposerPopup::Sticker {
-        356.0_f32
-    } else {
-        336.0_f32
+    let pop_w = match state.active {
+        ComposerPopup::Sticker => 356.0_f32,
+        ComposerPopup::More => 206.0_f32,
+        _ => 336.0_f32,
     };
-    let est_h = if state.active == ComposerPopup::Sticker {
-        304.0_f32
+    let est_h = match state.active {
+        ComposerPopup::Sticker => 304.0_f32,
+        ComposerPopup::More => if is_group { 128.0_f32 } else { 54.0_f32 },
+        _ => 274.0_f32,
+    };
+    let anchor_x = if state.active == ComposerPopup::More {
+        (toolbar_left_x + 150.0).min(screen.right() - pop_w - 8.0)
     } else {
-        274.0_f32
+        toolbar_left_x
     };
     let pos = egui::pos2(
-        toolbar_left_x.clamp(8.0, (screen.right() - pop_w - 8.0).max(8.0)),
+        anchor_x.clamp(8.0, (screen.right() - pop_w - 8.0).max(8.0)),
         (composer_top_y - est_h - 6.0).max(52.0),
     );
 
@@ -304,6 +314,30 @@ pub fn render_composer_popover(
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_width(pop_w - 20.0);
+                    if state.active == ComposerPopup::More {
+                        let item_btn = |ui: &mut egui::Ui, label: &str| -> bool {
+                            ui.add_sized(
+                                [ui.available_width(), 30.0],
+                                egui::Button::new(egui::RichText::new(label).color(p.text))
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE),
+                            )
+                            .clicked()
+                        };
+                        if is_group && item_btn(ui, "📊  Tạo bình chọn") {
+                            actions.push(ComposerPopupAction::OpenCreatePoll);
+                            close_now = true;
+                        }
+                        if item_btn(ui, "⏰  Tạo nhắc hẹn") {
+                            actions.push(ComposerPopupAction::OpenCreateReminder);
+                            close_now = true;
+                        }
+                        if is_group && item_btn(ui, "📝  Tạo ghi chú") {
+                            actions.push(ComposerPopupAction::OpenCreateNote);
+                            close_now = true;
+                        }
+                        return;
+                    }
                     // Header tabs: Emoji | Sticker + close button
                     ui.horizontal(|ui| {
                         if theme::underline_tab(
@@ -608,7 +642,7 @@ pub fn render_composer_popover(
                                 }
                             });
                         }
-                        ComposerPopup::None => {}
+                        ComposerPopup::None | ComposerPopup::More => {}
                     }
                 });
         })

@@ -138,6 +138,17 @@ pub fn reject_friend_request(agent: &ureq::Agent, session: &ZaloSession, user_id
     Ok(())
 }
 
+/// Cancels/undoes an outgoing friend request (`undoFriendRequest`).
+pub fn undo_friend_request(agent: &ureq::Agent, session: &ZaloSession, user_id: &str) -> Result<(), String> {
+    if user_id.trim().is_empty() {
+        return Err("Thiếu userId".to_string());
+    }
+    let url = format!("{}/api/friend/requested/undo", session.service_url("friend")?);
+    let payload = json!({ "fid": user_id.trim(), "imei": session.imei });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
 /// Unfriends a user (`removeFriend`).
 pub fn remove_friend(agent: &ureq::Agent, session: &ZaloSession, user_id: &str) -> Result<(), String> {
     if user_id.trim().is_empty() {

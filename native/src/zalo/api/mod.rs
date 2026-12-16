@@ -8,15 +8,19 @@ pub mod messaging;
 
 use std::collections::HashSet;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 
 use serde_json::Value;
 use url::Url;
 
+use crate::models::LinkPreviewMeta;
 use crate::zalo::auth::{zalo_http_request, ZaloSession};
 use crate::zalo::crypto::{decode_api_aes, encode_api_aes};
 
 const MAX_MEDIA_DOWNLOAD_BYTES: usize = 5 * 1024 * 1024;
 const MAX_FILE_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
+const MAX_LINK_HTML_BYTES: usize = 256 * 1024;
+const MAX_PREVIEW_IMG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CDN_REDIRECT_HOPS: usize = 5;
 const ALLOWED_CDN_DOMAINS: [&str; 4] = ["zdn.vn", "zadn.vn", "zaloapp.com", "zalo.me"];
 const ALLOWED_COOKIE_DOMAINS: [&str; 1] = ["zalo.me"];
@@ -64,6 +68,301 @@ pub fn is_allowed_zalo_cdn_url(remote_url: &str) -> bool {
         return false;
     };
     host_matches_domain(&domain, &ALLOWED_CDN_DOMAINS)
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    !ip.is_loopback()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !ip.is_documentation()
+        && !is_cgnat
+        && !is_benchmark
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !is_ula && !is_link_local
+        }
+    }
+}
+
+/// Validates that `raw_url` is a public `http://` or `https://` URL whose hostname resolves
+/// strictly to non-private, non-loopback, non-link-local IP addresses (anti-SSRF).
+///
+/// # Errors
+/// Returns an error if the scheme, credentials, host, or resolved IP addresses are disallowed.
+pub fn validate_public_http_url(raw_url: &str) -> Result<Url, String> {
+    let parsed = Url::parse(raw_url.trim())
+        .map_err(|_| "URL không hợp lệ".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Chỉ hỗ trợ liên kết http:// hoặc https:// công khai".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Liên kết thiếu tên miền".to_string())?;
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return Err("Chặn truy cập địa chỉ nội bộ".to_string());
+    }
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err("Chặn truy cập IP nội bộ / loopback".to_string());
+        }
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<_> = (host_lower.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Không phân giải được tên miền: {e}"))?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+        return Err("Tên miền phân giải về địa chỉ nội bộ bị chặn".to_string());
+    }
+    Ok(parsed)
+}
+
+fn decode_basic_html_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    for quote in ['"', '\''] {
+        let pat = format!("{attr_name}={quote}");
+        if let Some(pos) = lower.find(&pat) {
+            let start = pos + pat.len();
+            if let Some(end) = tag[start..].find(quote) {
+                return Some(decode_basic_html_entities(tag[start..start + end].trim()));
+            }
+        }
+    }
+    None
+}
+
+fn parse_opengraph_metadata(final_url: &Url, html: &str) -> LinkPreviewMeta {
+    let mut og_title = String::new();
+    let mut meta_title = String::new();
+    let mut og_desc = String::new();
+    let mut meta_desc = String::new();
+    let mut og_image = String::new();
+    let mut tw_image = String::new();
+
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("<meta") {
+        let start = cursor + rel;
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let tag = &html[start..=start + end_rel];
+        let prop = extract_html_attr(tag, "property")
+            .or_else(|| extract_html_attr(tag, "name"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let content = extract_html_attr(tag, "content").unwrap_or_default();
+        if !content.is_empty() {
+            match prop.as_str() {
+                "og:title" if og_title.is_empty() => og_title = content,
+                "twitter:title" | "title" if meta_title.is_empty() => meta_title = content,
+                "og:description" if og_desc.is_empty() => og_desc = content,
+                "description" | "twitter:description" if meta_desc.is_empty() => {
+                    meta_desc = content
+                }
+                "og:image" | "og:image:secure_url" if og_image.is_empty() => og_image = content,
+                "twitter:image" if tw_image.is_empty() => tw_image = content,
+                _ => {}
+            }
+        }
+        cursor = start + end_rel + 1;
+    }
+
+    let doc_title = if og_title.is_empty() && meta_title.is_empty() {
+        if let Some(t_open) = lower.find("<title") {
+            if let Some(gt) = lower[t_open..].find('>') {
+                let inner_start = t_open + gt + 1;
+                if let Some(t_close) = lower[inner_start..].find("</title>") {
+                    decode_basic_html_entities(
+                        html[inner_start..inner_start + t_close].trim(),
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let title = [og_title, meta_title, doc_title]
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            final_url
+                .host_str()
+                .unwrap_or(final_url.as_str())
+                .to_string()
+        });
+    let description = [og_desc, meta_desc]
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or_default();
+    let raw_img = [og_image, tw_image]
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or_default();
+    let thumb_url = if raw_img.is_empty() {
+        String::new()
+    } else {
+        final_url
+            .join(&raw_img)
+            .map(|u| u.to_string())
+            .unwrap_or(raw_img)
+    };
+
+    LinkPreviewMeta {
+        url: final_url.to_string(),
+        title: title.chars().take(180).collect(),
+        description: description.chars().take(280).collect(),
+        thumb_url,
+    }
+}
+
+/// Fetches OpenGraph title, description, and thumbnail URL for a public web link.
+/// Never sends Zalo cookies and checks every redirect hop against private/loopback IPs.
+///
+/// # Errors
+/// Returns an error if the URL is invalid/internal, redirects exceed 3 hops, or HTTP fails.
+pub fn fetch_link_preview(agent: &ureq::Agent, raw_url: &str) -> Result<LinkPreviewMeta, String> {
+    let mut cur_url = validate_public_http_url(raw_url)?;
+    let mut visited = HashSet::new();
+
+    for hop in 0..=3 {
+        let valid = validate_public_http_url(cur_url.as_str())?;
+        if !visited.insert(valid.as_str().to_string()) {
+            return Err("Phát hiện vòng lặp chuyển hướng".to_string());
+        }
+        let resp = agent
+            .get(valid.as_str())
+            .timeout(std::time::Duration::from_secs(4))
+            .set("User-Agent", crate::zalo::auth::DEFAULT_USER_AGENT)
+            .set("Accept", "text/html,application/xhtml+xml")
+            .call()
+            .map_err(|e| format!("Không tải được xem trước liên kết: {e}"))?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == 3 {
+                return Err("Liên kết chuyển hướng quá nhiều lần".to_string());
+            }
+            let loc = resp
+                .header("Location")
+                .ok_or_else(|| "Thiếu Location khi chuyển hướng".to_string())?;
+            cur_url = valid
+                .join(loc)
+                .map_err(|_| "URL chuyển hướng không hợp lệ".to_string())?;
+            continue;
+        }
+        if status >= 400 {
+            return Err(format!("Liên kết trả về HTTP {status}"));
+        }
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take((MAX_LINK_HTML_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Đọc nội dung liên kết lỗi: {e}"))?;
+        if buf.len() > MAX_LINK_HTML_BYTES {
+            buf.truncate(MAX_LINK_HTML_BYTES);
+        }
+        let html = String::from_utf8_lossy(&buf);
+        return Ok(parse_opengraph_metadata(&valid, &html));
+    }
+    Err("Liên kết chuyển hướng quá nhiều lần".to_string())
+}
+
+/// Fetches an image either from Zalo CDN (allowlist) or a validated public URL (for link preview
+/// thumbnails) without ever sending Zalo cookies to non-Zalo origins.
+///
+/// # Errors
+/// Returns an error on private/internal IPs, unsupported content, or sizes above 2 MB / 5 MB.
+pub fn fetch_safe_preview_image(
+    agent: &ureq::Agent,
+    session: Option<&ZaloSession>,
+    remote_url: &str,
+) -> Result<Vec<u8>, String> {
+    if is_allowed_zalo_cdn_url(remote_url) {
+        return fetch_zalo_cdn_image(agent, session, remote_url);
+    }
+    let mut cur_url = validate_public_http_url(remote_url)?;
+    let mut visited = HashSet::new();
+    for hop in 0..=3 {
+        let valid = validate_public_http_url(cur_url.as_str())?;
+        if !visited.insert(valid.as_str().to_string()) {
+            return Err("Vòng lặp chuyển hướng ảnh xem trước".to_string());
+        }
+        let resp = agent
+            .get(valid.as_str())
+            .timeout(std::time::Duration::from_secs(4))
+            .set("User-Agent", crate::zalo::auth::DEFAULT_USER_AGENT)
+            .call()
+            .map_err(|e| format!("Tải ảnh xem trước lỗi: {e}"))?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == 3 {
+                return Err("Chuyển hướng ảnh xem trước quá nhiều lần".to_string());
+            }
+            let loc = resp
+                .header("Location")
+                .ok_or_else(|| "Thiếu Location ảnh xem trước".to_string())?;
+            cur_url = valid
+                .join(loc)
+                .map_err(|_| "URL ảnh xem trước không hợp lệ".to_string())?;
+            continue;
+        }
+        if status >= 400 {
+            return Err(format!("Ảnh xem trước HTTP {status}"));
+        }
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take((MAX_PREVIEW_IMG_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Đọc ảnh xem trước lỗi: {e}"))?;
+        if buf.len() > MAX_PREVIEW_IMG_BYTES || image::guess_format(&buf).is_err() {
+            return Err("Ảnh xem trước không hợp lệ hoặc quá 2 MB".to_string());
+        }
+        return Ok(buf);
+    }
+    Err("Chuyển hướng ảnh xem trước quá nhiều lần".to_string())
 }
 
 /// Downloads an image directly from Zalo's CDN, following up to 5 HTTP redirects with

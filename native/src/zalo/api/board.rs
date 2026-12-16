@@ -83,6 +83,10 @@ pub fn get_group_board(
                 // Poll
                 let question = d.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let closed = d.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
+                let allow_multi = d
+                    .get("allow_multi_choices")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let mut options = Vec::new();
                 if let Some(opts) = d.get("options").and_then(|v| v.as_array()) {
                     for o in opts {
@@ -100,10 +104,18 @@ pub fn get_group_board(
                     title: question,
                     created_at,
                     closed,
+                    allow_multi_choices: allow_multi,
+                    sender_name: d
+                        .get("creator_name")
+                        .or_else(|| d.get("creatorName"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    msg_id: String::new(),
                     options,
                 });
             } else {
-                // Note / Topic
+                // Note / Topic (board_type == 1) or Pinned Message (board_type == 2)
                 let params_val = match d.get("params") {
                     Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
                     Some(v) => v.clone(),
@@ -111,15 +123,38 @@ pub fn get_group_board(
                 };
                 let title = params_val
                     .get("title")
+                    .or_else(|| params_val.get("msg"))
+                    .or_else(|| d.get("title"))
+                    .or_else(|| d.get("msg"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let sender_name = params_val
+                    .get("senderName")
+                    .or_else(|| params_val.get("dName"))
+                    .or_else(|| d.get("creatorName"))
+                    .or_else(|| d.get("senderName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let msg_id = value_to_string(
+                    params_val
+                        .get("globalMsgId")
+                        .or_else(|| params_val.get("msgId"))
+                        .or_else(|| params_val.get("clientId"))
+                        .or_else(|| d.get("globalMsgId"))
+                        .or_else(|| d.get("msgId")),
+                )
+                .unwrap_or_default();
                 out.push(BoardItem {
                     board_type,
                     id,
                     title,
                     created_at,
                     closed: false,
+                    allow_multi_choices: false,
+                    sender_name,
+                    msg_id,
                     options: Vec::new(),
                 });
             }
@@ -157,13 +192,18 @@ pub fn create_group_note(
     Ok(())
 }
 
-/// Creates a group poll (`createPoll`).
-pub fn create_poll(
+/// Creates a group poll (`createPoll`) with configurable multi-choice, add-option, and anonymity flags.
+#[allow(clippy::too_many_arguments)]
+pub fn create_poll_ex(
     agent: &ureq::Agent,
     session: &ZaloSession,
     group_id: &str,
     question: &str,
     options: &[String],
+    allow_multi_choices: bool,
+    allow_add_new_option: bool,
+    is_anonymous: bool,
+    pin_act: bool,
 ) -> Result<(), String> {
     let clean_opts: Vec<&str> = options.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     if question.trim().is_empty() || clean_opts.len() < 2 {
@@ -175,13 +215,139 @@ pub fn create_poll(
         "question": question.trim(),
         "options": clean_opts,
         "expired_time": 0,
-        "pinAct": false,
-        "allow_multi_choices": true,
-        "allow_add_new_option": true,
+        "pinAct": pin_act,
+        "allow_multi_choices": allow_multi_choices,
+        "allow_add_new_option": allow_add_new_option,
         "is_hide_vote_preview": false,
-        "is_anonymous": false,
+        "is_anonymous": is_anonymous,
         "poll_type": 0,
         "src": 1,
+        "imei": session.imei,
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Creates a group poll (`createPoll`) using default Zalo multi-choice options.
+pub fn create_poll(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_id: &str,
+    question: &str,
+    options: &[String],
+) -> Result<(), String> {
+    create_poll_ex(agent, session, group_id, question, options, true, true, false, false)
+}
+
+/// Fetches detailed state and option counts for a single poll (`getPollDetail`).
+pub fn get_poll_detail(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    poll_id: i64,
+) -> Result<BoardItem, String> {
+    if poll_id <= 0 {
+        return Err("pollId không hợp lệ".to_string());
+    }
+    let url = format!("{}/api/poll/detail", session.service_url("group")?);
+    let payload = json!({ "poll_id": poll_id, "imei": session.imei });
+    let d = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    let question = d.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let closed = d.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
+    let allow_multi = d
+        .get("allow_multi_choices")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let created_at = d
+        .get("created_time")
+        .or_else(|| d.get("createTime"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let mut options = Vec::new();
+    if let Some(opts) = d.get("options").and_then(|v| v.as_array()) {
+        for o in opts {
+            options.push(PollOptionItem {
+                option_id: o.get("option_id").and_then(|v| v.as_i64()).unwrap_or(0),
+                content: o.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                votes: o.get("votes").and_then(|v| v.as_i64()).unwrap_or(0),
+                voted: o.get("voted").and_then(|v| v.as_bool()).unwrap_or(false),
+            });
+        }
+    }
+    Ok(BoardItem {
+        board_type: 3,
+        id: poll_id.to_string(),
+        title: question,
+        created_at,
+        closed,
+        allow_multi_choices: allow_multi,
+        sender_name: String::new(),
+        msg_id: String::new(),
+        options,
+    })
+}
+
+/// Pins a chat message onto the group board (`boardType = 2`, `pinAct = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn pin_message(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    msg_id: &str,
+    sender_id: &str,
+    sender_name: &str,
+    text: &str,
+    ts: i64,
+) -> Result<(), String> {
+    if thread_type != 1 {
+        return Err("Hiện hỗ trợ ghim tin nhắn trong nhóm trò chuyện".to_string());
+    }
+    if thread_id.trim().is_empty() || msg_id.trim().is_empty() {
+        return Err("Thiếu mã nhóm hoặc mã tin nhắn cần ghim".to_string());
+    }
+    let url = format!("{}/api/board/topic/createv2", session.service_url("group_board")?);
+    let preview: String = text.trim().chars().take(180).collect();
+    let params_json = json!({
+        "title": if preview.is_empty() { "[Tin nhắn]" } else { &preview },
+        "msg": preview,
+        "globalMsgId": msg_id.trim(),
+        "msgId": msg_id.trim(),
+        "senderUid": sender_id.trim(),
+        "senderName": sender_name.trim(),
+        "ts": ts,
+    })
+    .to_string();
+    let payload = json!({
+        "grid": thread_id.trim(),
+        "type": 2,
+        "color": -16777216,
+        "emoji": "",
+        "startTime": -1,
+        "duration": -1,
+        "params": params_json,
+        "repeat": 0,
+        "src": 1,
+        "imei": session.imei,
+        "pinAct": 1,
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Unpins/removes a pinned message or group note from the board (`removeTopic`).
+pub fn unpin_board_item(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_id: &str,
+    topic_id: &str,
+) -> Result<(), String> {
+    if group_id.trim().is_empty() || topic_id.trim().is_empty() {
+        return Err("Thiếu mã nhóm hoặc mã mục ghim".to_string());
+    }
+    let url = format!("{}/api/board/topic/remove", session.service_url("group_board")?);
+    let payload = json!({
+        "grid": group_id.trim(),
+        "topicId": topic_id.trim(),
         "imei": session.imei,
     });
     let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
@@ -270,20 +436,26 @@ pub fn get_reminders(
     Ok(out)
 }
 
-/// Creates a reminder in a user or group thread (`createReminder`).
-pub fn create_reminder(
+/// Creates a reminder in a user or group thread with an explicit trigger timestamp and repeat mode.
+pub fn create_reminder_ex(
     agent: &ureq::Agent,
     session: &ZaloSession,
     thread_type: i32,
     thread_id: &str,
     title: &str,
+    start_ms: i64,
+    repeat: i32,
 ) -> Result<(), String> {
     if title.trim().is_empty() {
         return Err("Nội dung nhắc hẹn không được để trống".to_string());
     }
     let base = session.service_url("group_board")?;
     let is_group = thread_type == 1;
-    let start_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    let effective_start = if start_ms > 0 {
+        start_ms
+    } else {
+        chrono::Utc::now().timestamp_millis() + 1_800_000
+    };
     let (url, payload) = if is_group {
         (
             format!("{base}/api/board/topic/createv2"),
@@ -292,10 +464,10 @@ pub fn create_reminder(
                 "type": 1,
                 "color": -16777216,
                 "emoji": "⏰",
-                "startTime": start_ms,
+                "startTime": effective_start,
                 "duration": -1,
                 "params": json!({ "title": title.trim(), "setTitle": true }).to_string(),
-                "repeat": 0,
+                "repeat": repeat,
                 "src": 1,
                 "imei": session.imei,
                 "pinAct": 0,
@@ -313,11 +485,11 @@ pub fn create_reminder(
                     "clientId": chrono::Utc::now().timestamp_millis().to_string(),
                     "reminderId": "",
                     "emoji": "⏰",
-                    "startTime": start_ms,
+                    "startTime": effective_start,
                     "duration": -1,
                     "params": { "title": title.trim() },
                     "needPin": false,
-                    "repeat": 0,
+                    "repeat": repeat,
                     "creatorUid": session.uid,
                     "src": 1,
                 }).to_string()
@@ -326,6 +498,18 @@ pub fn create_reminder(
     };
     let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
     Ok(())
+}
+
+/// Creates a reminder in a user or group thread (`createReminder`, default 1 hour later).
+pub fn create_reminder(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    title: &str,
+) -> Result<(), String> {
+    let start_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    create_reminder_ex(agent, session, thread_type, thread_id, title, start_ms, 0)
 }
 
 /// Removes a reminder (`removeReminder`).

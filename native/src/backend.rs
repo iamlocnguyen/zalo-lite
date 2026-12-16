@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::models::{
     BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem, GroupInviteItem,
-    GroupLinkInfo, GroupMember, LabelItem, MentionSpan, OnlineFriend, OwnProfile,
+    GroupLinkInfo, GroupMember, LabelItem, LinkPreviewMeta, MentionSpan, OnlineFriend, OwnProfile,
     PendingMemberItem, PrivacySettings, QuickMessageItem, ReactionCount, ReminderItem,
     SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState, StickerItem, UiEvent,
 };
@@ -263,6 +263,50 @@ impl ApiClient {
         self.engine.toggle_pin(thread_type, thread_id, pinned)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_messages_filtered(
+        &self,
+        query: &str,
+        thread_type: Option<i32>,
+        thread_id: Option<&str>,
+        sender_id: Option<&str>,
+        from_ts: Option<i64>,
+        to_ts: Option<i64>,
+        kind_filter: Option<&str>,
+    ) -> Result<Vec<SearchResult>, String> {
+        self.engine.search_messages_filtered(
+            query,
+            thread_type,
+            thread_id,
+            sender_id,
+            from_ts,
+            to_ts,
+            kind_filter,
+        )
+    }
+
+    pub fn fetch_link_preview(&self, url: &str) -> Result<LinkPreviewMeta, String> {
+        self.engine.fetch_link_preview(url)
+    }
+
+    pub fn fetch_preview_image_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
+        self.engine.fetch_preview_image_bytes(remote_url)
+    }
+
+    pub fn toggle_mute_duration(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        duration_sec: i64,
+    ) -> Result<bool, String> {
+        self.engine
+            .toggle_mute_duration(thread_type, thread_id, duration_sec)
+    }
+
+    pub fn mark_all_read(&self) -> Result<usize, String> {
+        self.engine.mark_all_read()
+    }
+
     pub fn toggle_mute(&self, thread_type: i32, thread_id: &str, muted: bool) -> Result<bool, String> {
         self.engine.toggle_mute(thread_type, thread_id, muted)
     }
@@ -294,12 +338,72 @@ impl ApiClient {
         self.engine.send_friend_request(user_id, message)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_poll_ex(
+        &self,
+        group_id: &str,
+        question: &str,
+        options: &[String],
+        allow_multi_choices: bool,
+        allow_add_new_option: bool,
+        is_anonymous: bool,
+        pin_act: bool,
+    ) -> Result<(), String> {
+        self.engine.create_poll_ex(
+            group_id,
+            question,
+            options,
+            allow_multi_choices,
+            allow_add_new_option,
+            is_anonymous,
+            pin_act,
+        )
+    }
+
     pub fn create_poll(&self, group_id: &str, question: &str, options: &[String]) -> Result<(), String> {
         self.engine.create_poll(group_id, question, options)
     }
 
+    pub fn get_poll_detail(&self, poll_id: i64) -> Result<BoardItem, String> {
+        self.engine.get_poll_detail(poll_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pin_message(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        msg_id: &str,
+        sender_id: &str,
+        sender_name: &str,
+        text: &str,
+        ts: i64,
+    ) -> Result<(), String> {
+        self.engine
+            .pin_message(thread_type, thread_id, msg_id, sender_id, sender_name, text, ts)
+    }
+
+    pub fn unpin_board_item(&self, group_id: &str, topic_id: &str) -> Result<(), String> {
+        self.engine.unpin_board_item(group_id, topic_id)
+    }
+
     pub fn send_card(&self, thread_type: i32, thread_id: &str, target_user_id: &str) -> Result<(), String> {
         self.engine.send_card(thread_type, thread_id, target_user_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_link_with_preview(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        link: &str,
+        msg: &str,
+        title: &str,
+        desc: &str,
+        thumb: &str,
+    ) -> Result<(), String> {
+        self.engine
+            .send_link_with_preview(thread_type, thread_id, link, msg, title, desc, thumb)
     }
 
     pub fn send_link(&self, thread_type: i32, thread_id: &str, link: &str, msg: &str) -> Result<(), String> {
@@ -410,6 +514,18 @@ impl ApiClient {
         self.engine.get_reminders(thread_type, thread_id)
     }
 
+    pub fn create_reminder_ex(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        title: &str,
+        start_ms: i64,
+        repeat: i32,
+    ) -> Result<(), String> {
+        self.engine
+            .create_reminder_ex(thread_type, thread_id, title, start_ms, repeat)
+    }
+
     pub fn create_reminder(&self, thread_type: i32, thread_id: &str, title: &str) -> Result<(), String> {
         self.engine.create_reminder(thread_type, thread_id, title)
     }
@@ -428,6 +544,10 @@ impl ApiClient {
 
     pub fn reject_friend_request(&self, user_id: &str) -> Result<(), String> {
         self.engine.reject_friend_request(user_id)
+    }
+
+    pub fn undo_friend_request(&self, user_id: &str) -> Result<(), String> {
+        self.engine.undo_friend_request(user_id)
     }
 
     pub fn remove_friend(&self, user_id: &str) -> Result<(), String> {
