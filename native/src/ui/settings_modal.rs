@@ -110,13 +110,14 @@ pub fn render_settings_modal(
     let mut open = state.open;
     let close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     egui::Window::new("Tài khoản & Cài đặt Zalo Lite")
+        .order(egui::Order::Foreground)
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(500.0)
+        .default_width(516.0)
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+            // Keep navigation tabs pinned above ScrollArea so switching tabs never shifts tab positions.
             ui.horizontal_wrapped(|ui| {
                 for (tab, lbl) in [
                     (SettingsTab::Profile, "Hồ sơ & QR"),
@@ -141,6 +142,11 @@ pub fn render_settings_modal(
             ui.separator();
             ui.add_space(6.0);
 
+            egui::ScrollArea::vertical()
+                .min_scrolled_height(390.0)
+                .max_height(420.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
             match state.tab {
                 SettingsTab::Profile => {
                     if let Some(prof) = &state.profile {
@@ -218,7 +224,11 @@ pub fn render_settings_modal(
                                 .corner_radius(12.0)
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
-                                    ui.image((tex.id(), egui::vec2(176.0, 176.0)));
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .max_size(egui::vec2(240.0, 185.0))
+                                            .maintain_aspect_ratio(true),
+                                    );
                                 });
                         });
                     } else if let Some(ref err) = state.qr_error {
@@ -235,9 +245,13 @@ pub fn render_settings_modal(
                             // Giãn thẻ hết bề rộng khả dụng của modal để không bị co lệch về bên trái.
                             ui.set_min_width(ui.available_width());
                             let mut show_online = priv_cfg.show_online_status == 1;
-                            if ui
-                                .checkbox(&mut show_online, "Hiển thị trạng thái truy cập (Online)")
-                                .changed()
+                            if theme::toggle_switch(
+                                ui,
+                                p,
+                                &mut show_online,
+                                "Hiển thị trạng thái truy cập (Online)",
+                            )
+                            .changed()
                             {
                                 priv_cfg.show_online_status = if show_online { 1 } else { 0 };
                                 actions.push(SettingsAction::UpdatePrivacy(
@@ -245,10 +259,15 @@ pub fn render_settings_modal(
                                     priv_cfg.show_online_status,
                                 ));
                             }
+                            ui.add_space(4.0);
                             let mut show_seen = priv_cfg.display_seen_status == 1;
-                            if ui
-                                .checkbox(&mut show_seen, "Hiển thị trạng thái Đã xem")
-                                .changed()
+                            if theme::toggle_switch(
+                                ui,
+                                p,
+                                &mut show_seen,
+                                "Hiển thị trạng thái Đã xem",
+                            )
+                            .changed()
                             {
                                 priv_cfg.display_seen_status = if show_seen { 1 } else { 0 };
                                 actions.push(SettingsAction::UpdatePrivacy(
@@ -256,13 +275,15 @@ pub fn render_settings_modal(
                                     priv_cfg.display_seen_status,
                                 ));
                             }
+                            ui.add_space(4.0);
                             let mut by_phone = priv_cfg.add_friend_via_phone == 1;
-                            if ui
-                                .checkbox(
-                                    &mut by_phone,
-                                    "Cho phép tìm & kết bạn qua Số điện thoại",
-                                )
-                                .changed()
+                            if theme::toggle_switch(
+                                ui,
+                                p,
+                                &mut by_phone,
+                                "Cho phép tìm & kết bạn qua Số điện thoại",
+                            )
+                            .changed()
                             {
                                 priv_cfg.add_friend_via_phone = if by_phone { 1 } else { 0 };
                                 actions.push(SettingsAction::UpdatePrivacy(
@@ -270,10 +291,15 @@ pub fn render_settings_modal(
                                     priv_cfg.add_friend_via_phone,
                                 ));
                             }
+                            ui.add_space(4.0);
                             let mut by_qr = priv_cfg.add_friend_via_qr == 1;
-                            if ui
-                                .checkbox(&mut by_qr, "Cho phép kết bạn qua Mã QR")
-                                .changed()
+                            if theme::toggle_switch(
+                                ui,
+                                p,
+                                &mut by_qr,
+                                "Cho phép kết bạn qua Mã QR",
+                            )
+                            .changed()
                             {
                                 priv_cfg.add_friend_via_qr = if by_qr { 1 } else { 0 };
                                 actions.push(SettingsAction::UpdatePrivacy(
@@ -281,13 +307,15 @@ pub fn render_settings_modal(
                                     priv_cfg.add_friend_via_qr,
                                 ));
                             }
+                            ui.add_space(4.0);
                             let mut allow_stranger = priv_cfg.receive_message == 1;
-                            if ui
-                                .checkbox(
-                                    &mut allow_stranger,
-                                    "Cho phép nhận tin nhắn từ người lạ",
-                                )
-                                .changed()
+                            if theme::toggle_switch(
+                                ui,
+                                p,
+                                &mut allow_stranger,
+                                "Cho phép nhận tin nhắn từ người lạ",
+                            )
+                            .changed()
                             {
                                 priv_cfg.receive_message = if allow_stranger { 1 } else { 2 };
                                 actions.push(SettingsAction::UpdatePrivacy(
@@ -295,10 +323,15 @@ pub fn render_settings_modal(
                                     priv_cfg.receive_message,
                                 ));
                             }
+                            ui.add_space(4.0);
                             let mut qm_on = priv_cfg.quick_message == 1;
-                            if ui
-                                .checkbox(&mut qm_on, "Bật tính năng Tin nhắn nhanh (/)")
-                                .changed()
+                            if theme::toggle_switch(
+                                ui,
+                                p,
+                                &mut qm_on,
+                                "Bật tính năng Tin nhắn nhanh (/)",
+                            )
+                            .changed()
                             {
                                 priv_cfg.quick_message = if qm_on { 1 } else { 0 };
                                 actions.push(SettingsAction::UpdatePrivacy(

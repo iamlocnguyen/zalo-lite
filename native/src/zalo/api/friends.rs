@@ -41,11 +41,16 @@ pub fn fetch_all_friends(agent: &ureq::Agent, session: &ZaloSession) -> Result<V
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let is_oa = uid == "418510880572375244"
+                || f.get("type").and_then(|v| v.as_i64()) == Some(1)
+                || f.get("oaInfo").is_some_and(|v| !v.is_null())
+                || f.get("oaName").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
             out.push(ConversationSeed {
                 thread_type: 0,
                 thread_id: uid,
                 name,
                 avatar_url: avatar,
+                is_oa,
             });
         }
     }
@@ -338,12 +343,20 @@ pub fn fetch_profiles_by_ids(
                                 .unwrap_or("")
                                 .trim()
                                 .to_string();
-                            if !name.is_empty() || !avatar.is_empty() {
+                            let is_oa = uid == "418510880572375244"
+                                || prof.get("type").and_then(|v| v.as_i64()) == Some(1)
+                                || prof.get("oaInfo").is_some_and(|v| !v.is_null())
+                                || prof
+                                    .get("oaName")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| !s.trim().is_empty());
+                            if !name.is_empty() || !avatar.is_empty() || is_oa {
                                 out.push(ConversationSeed {
                                     thread_type: 0,
                                     thread_id: uid,
                                     name,
                                     avatar_url: avatar,
+                                    is_oa,
                                 });
                             }
                         }

@@ -76,10 +76,11 @@ pub fn render_contacts_workspace(
     let mut actions = Vec::new();
     let mut queued_avatars: HashSet<String> = HashSet::new();
 
-    // Left sub-navigation matching official Zalo PC Contacts sidebar
+    // Left sub-navigation matching official Zalo PC Contacts sidebar (304px)
     egui::SidePanel::left("contacts_sidebar")
-        .exact_width(276.0)
+        .exact_width(304.0)
         .resizable(false)
+        .show_separator_line(false)
         .frame(
             egui::Frame::NONE
                 .fill(p.sidebar)
@@ -129,11 +130,11 @@ pub fn render_contacts_workspace(
 
             let req_badge = state.incoming_requests.len();
             let inv_badge = state.group_invites.len();
-            for (tab, title, badge_cnt) in [
-                (ContactsTab::Friends, "Danh sách bạn bè", 0usize),
-                (ContactsTab::Groups, "Danh sách nhóm", 0usize),
-                (ContactsTab::FriendRequests, "Lời mời kết bạn", req_badge),
-                (ContactsTab::GroupInvites, "Lời mời vào nhóm", inv_badge),
+            for (tab, icon, title, badge_cnt) in [
+                (ContactsTab::Friends, Icon::Contacts, "Danh sách bạn bè", 0usize),
+                (ContactsTab::Groups, Icon::UsersPlus, "Danh sách nhóm", 0usize),
+                (ContactsTab::FriendRequests, Icon::UserPlus, "Lời mời kết bạn", req_badge),
+                (ContactsTab::GroupInvites, Icon::Pin, "Lời mời vào nhóm", inv_badge),
             ] {
                 let selected = state.tab == tab;
                 let (rect, resp) = ui.allocate_exact_size(
@@ -155,12 +156,20 @@ pub fn render_contacts_workspace(
                 } else {
                     title.to_string()
                 };
+                let color = if selected { p.primary } else { p.text };
+                icons::paint_icon(
+                    ui.painter(),
+                    egui::pos2(rect.left() + 20.0, rect.center().y),
+                    15.5,
+                    icon,
+                    if selected { p.primary } else { p.subtext },
+                );
                 ui.painter().text(
-                    egui::pos2(rect.left() + 14.0, rect.center().y),
+                    egui::pos2(rect.left() + 38.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     lbl,
                     egui::FontId::proportional(13.5),
-                    if selected { p.primary } else { p.text },
+                    color,
                 );
                 if resp.clicked() {
                     state.tab = tab;
@@ -407,12 +416,24 @@ fn render_groups_tab(
     } else {
         groups.sort_by(|a, b| b.last_message_ts.cmp(&a.last_message_ts));
     }
+    let q = theme::fold_vietnamese_ascii(state.search.trim());
+    if !q.is_empty() {
+        groups.retain(|g| {
+            theme::fold_vietnamese_ascii(g.display_name(own_id).as_ref()).contains(&q)
+                || g.thread_id.contains(&q)
+        });
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new(format!("Nhóm và cộng đồng ({})", groups.len()))
                 .strong()
                 .size(16.5)
                 .color(p.text),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut state.search)
+                .hint_text("Tìm nhóm theo tên...")
+                .desired_width(190.0),
         );
         let sort_lbl = if state.groups_sort_name {
             "Tên (A-Z) ▾"
@@ -430,11 +451,12 @@ fn render_groups_tab(
     });
 
     ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
+        let link_w = (ui.available_width() - 160.0).clamp(220.0, 440.0);
         let lr = ui.add(
             egui::TextEdit::singleline(&mut state.join_link_input)
                 .hint_text("Dán link nhóm https://zalo.me/g/... để tham gia")
-                .desired_width(280.0),
+                .desired_width(link_w),
         );
         let enter = lr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let trimmed = state.join_link_input.trim().to_string();
@@ -594,44 +616,6 @@ fn render_requests_tab(
 
         ui.add_space(12.0);
         ui.label(egui::RichText::new(format!(
-            "Gợi ý kết bạn ({})",
-            state.suggestions.len()
-        )).strong());
-        ui.add_space(4.0);
-        for s in state.suggestions.iter().take(15) {
-            theme::card_frame(p).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
-                    let av_tex = queue_avatar_if_missing(
-                        av_url,
-                        avatar_cache,
-                        queued_avatars,
-                        actions,
-                    );
-                    theme::draw_avatar_ex(
-                        ui,
-                        p,
-                        &s.display_name,
-                        30.0,
-                        false,
-                        false,
-                        av_tex,
-                        None,
-                    );
-                    ui.add_space(4.0);
-                    ui.label(&s.display_name);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::primary_button(ui, p, "Kết bạn").clicked() {
-                            actions.push(ContactsAction::SendFriendRequest(s.user_id.clone()));
-                        }
-                    });
-                });
-            });
-            ui.add_space(4.0);
-        }
-
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new(format!(
             "Lời mời đã gửi ({})",
             state.sent_requests.len()
         )).strong());
@@ -676,6 +660,44 @@ fn render_requests_tab(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::secondary_button(ui, p, "Thu hồi lời mời").clicked() {
                             actions.push(ContactsAction::UndoFriendRequest(s.user_id.clone()));
+                        }
+                    });
+                });
+            });
+            ui.add_space(4.0);
+        }
+
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new(format!(
+            "Gợi ý kết bạn ({})",
+            state.suggestions.len()
+        )).strong());
+        ui.add_space(4.0);
+        for s in state.suggestions.iter().take(15) {
+            theme::card_frame(p).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
+                    let av_tex = queue_avatar_if_missing(
+                        av_url,
+                        avatar_cache,
+                        queued_avatars,
+                        actions,
+                    );
+                    theme::draw_avatar_ex(
+                        ui,
+                        p,
+                        &s.display_name,
+                        30.0,
+                        false,
+                        false,
+                        av_tex,
+                        None,
+                    );
+                    ui.add_space(4.0);
+                    ui.label(&s.display_name);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::primary_button(ui, p, "Kết bạn").clicked() {
+                            actions.push(ContactsAction::SendFriendRequest(s.user_id.clone()));
                         }
                     });
                 });

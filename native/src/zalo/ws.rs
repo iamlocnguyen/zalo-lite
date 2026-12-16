@@ -1338,7 +1338,7 @@ pub fn normalize_ws_message_with_aliases(
     let ttl = raw.get("ttl").and_then(|v| v.as_i64()).unwrap_or(0);
 
     let (kind, text, url, thumb, file_name, deleted, raw_json) =
-        extract_content_full(raw.get("content"), &msg_type);
+        extract_content_full(raw.get("content"), &msg_type, i32::from(is_group));
     let quote = raw.get("quote").and_then(|q| {
         if q.is_null() {
             return None;
@@ -1386,6 +1386,7 @@ pub fn normalize_ws_message_with_aliases(
 fn extract_content_full(
     content: Option<&Value>,
     msg_type: &str,
+    thread_type: i32,
 ) -> (String, String, String, String, String, bool, String) {
     let mt_lower = msg_type.to_ascii_lowercase();
     if mt_lower == "chat.delete" || mt_lower == "chat.undo" {
@@ -1424,7 +1425,9 @@ fn extract_content_full(
                     "{}".to_string(),
                 );
             }
-            if mt_lower == "group.poll" || mt_lower == "24" {
+            if (mt_lower == "group.poll" || (mt_lower == "24" && thread_type == 1))
+                && !trimmed.contains("zinstantdata_id")
+            {
                 if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
                     let q = parsed
                         .get("question")
@@ -1485,7 +1488,9 @@ fn extract_content_full(
                 })
                 .unwrap_or_else(|| "{}".to_string());
             let params_obj = serde_json::from_str::<Value>(&params_str).ok();
-            let is_group_poll = mt_lower == "group.poll" || mt_lower == "24";
+            let is_zinstant = params_str.contains("zinstantdata_id") || obj.contains_key("zinstantdata_id");
+            let is_group_poll = !is_zinstant
+                && (mt_lower == "group.poll" || (mt_lower == "24" && thread_type == 1));
             let is_webchat_system = mt_lower == "webchat"
                 && obj.get("msg").is_none()
                 && href.is_empty()
@@ -1494,6 +1499,7 @@ fn extract_content_full(
                 || mt_lower == "event"
                 || mt_lower == "20"
                 || mt_lower == "26"
+                || (mt_lower == "24" && !is_group_poll)
                 || is_webchat_system;
             let is_location = mt_lower.contains("location") || mt_lower == "18" || mt_lower == "32";
 

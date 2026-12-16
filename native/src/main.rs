@@ -3979,22 +3979,25 @@ impl ZaloLiteApp {
         egui::SidePanel::left("sidebar")
             .exact_width(304.0)
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(p.sidebar)
                     .inner_margin(egui::Margin::symmetric(10, 12)),
             )
             .show(ctx, |ui| {
-                // Draw a single clean 1px right-edge divider so the sidebar meets the NavRail seamlessly.
+                // Draw a single clean 1px right-edge divider so the sidebar meets the chat panel seamlessly.
                 let panel_rect = ui.max_rect().expand2(egui::vec2(10.0, 12.0));
+                ui.expand_to_include_rect(ui.max_rect());
                 ui.painter().vline(
-                    panel_rect.right(),
+                    panel_rect.right() - 0.5,
                     panel_rect.y_range(),
                     egui::Stroke::new(1.0_f32, p.border),
                 );
                 // Keep all sidebar children strictly bounded inside 304px so nothing pushes
                 // CentralPanel right or leaves an unpainted strip between panels.
                 let sidebar_inner_w = ui.available_width().min(284.0);
+                ui.set_min_width(sidebar_inner_w);
                 ui.set_max_width(sidebar_inner_w);
                 // Reconnect alert shown ONLY when disconnected
                 if self.state.status != "online" {
@@ -4078,8 +4081,8 @@ impl ZaloLiteApp {
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
-                            // Reserve space for 2 buttons (UserPlus, UsersPlus) within 284px sidebar width.
-                            let search_w = (sidebar_inner_w - 76.0).max(110.0);
+                            // Reserve space for Frame horizontal margin (16px) + 2 icon buttons + spacing inside 284px.
+                            let search_w = (sidebar_inner_w - 94.0).max(100.0);
                             ui.set_width(search_w);
                             ui.horizontal(|ui| {
                                 let (icon_r, _) = ui.allocate_exact_size(
@@ -5145,12 +5148,18 @@ impl ZaloLiteApp {
                                                             },
                                                         );
                                                     });
-                                                    let sub = if r.sender_name.is_empty() {
+                                                    let clean_sender = if r.sender_name.trim().is_empty()
+                                                        || r.sender_name.trim() == r.thread_id
+                                                    {
+                                                        ""
+                                                    } else {
+                                                        r.sender_name.trim()
+                                                    };
+                                                    let sub = if clean_sender.is_empty() {
                                                         truncate_chars(preview_raw, 42)
                                                     } else {
                                                         format!(
-                                                            "{}: {}",
-                                                            r.sender_name,
+                                                            "{clean_sender}: {}",
                                                             truncate_chars(preview_raw, 34)
                                                         )
                                                     };
@@ -5435,6 +5444,7 @@ impl ZaloLiteApp {
 
         // Top header bar (60px clean Zalo PC style: crisp white surface + bottom hairline divider)
         egui::TopBottomPanel::top("chat_header")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(p.surface)
@@ -5448,6 +5458,13 @@ impl ZaloLiteApp {
                     egui::Stroke::new(1.0_f32, p.border),
                 );
                 ui.horizontal(|ui| {
+                    // Reserve exact right-cluster width so long titles/tags truncate cleanly instead of colliding with icons.
+                    let right_cluster_w = 118.0_f32;
+                    let left_max_w = (ui.available_width() - right_cluster_w).max(110.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_max_w, 42.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
                     let own_uid = self
                         .state
                         .account
@@ -5479,6 +5496,7 @@ impl ZaloLiteApp {
                     );
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
+                        ui.set_max_width((left_max_w - 52.0).max(60.0));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Label::new(
@@ -5572,6 +5590,9 @@ impl ZaloLiteApp {
                                     .account
                                     .as_ref()
                                     .is_some_and(|a| !a.user_id.is_empty() && a.user_id == active_tid);
+                            let is_oa_header = active_meta
+                                .as_ref()
+                                .is_some_and(Conversation::is_official_account);
                             let is_stranger = active_meta.as_ref().is_some_and(|c| {
                                 let own_uid = self
                                     .state
@@ -5596,6 +5617,8 @@ impl ZaloLiteApp {
                                 }
                             } else if is_personal_cloud {
                                 "Lưu trữ cá nhân".to_string()
+                            } else if is_oa_header {
+                                "Tài khoản chính thức (OA)".to_string()
                             } else if is_stranger {
                                 "Người lạ".to_string()
                             } else {
@@ -5603,7 +5626,13 @@ impl ZaloLiteApp {
                             };
                             if !kind.is_empty() {
                                 ui.colored_label(
-                                    if is_stranger { p.warn } else { p.subtext },
+                                    if is_stranger {
+                                        p.warn
+                                    } else if is_oa_header {
+                                        p.primary
+                                    } else {
+                                        p.subtext
+                                    },
                                     egui::RichText::new(kind).small(),
                                 );
                             }
@@ -5619,6 +5648,8 @@ impl ZaloLiteApp {
                             }
                         });
                     });
+                        },
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // Overflow menu (•••): flat borderless trigger matching header icon buttons
@@ -5745,12 +5776,20 @@ impl ZaloLiteApp {
                             17.0,
                             egui::vec2(32.0, 32.0),
                             p.subtext,
-                            self.drawer.open,
+                            self.drawer.open && self.drawer.tab != DrawerTab::Search,
                             "Thông tin hội thoại",
                         )
                         .clicked()
                         {
-                            self.drawer.open = !self.drawer.open;
+                            // Clicking Info Drawer from Search switches directly to Info instead of hiding the drawer.
+                            if self.drawer.open && self.drawer.tab == DrawerTab::Search {
+                                self.drawer.tab = DrawerTab::Info;
+                            } else {
+                                self.drawer.open = !self.drawer.open;
+                                if self.drawer.open {
+                                    self.drawer.tab = DrawerTab::Info;
+                                }
+                            }
                             if self.drawer.open {
                                 if self.drawer.rename_input.is_empty() {
                                     self.drawer.rename_input = active_name.clone();
@@ -5850,12 +5889,24 @@ impl ZaloLiteApp {
                         .inner_margin(egui::Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.colored_label(
-                                    p.warn,
-                                    egui::RichText::new(
-                                        "Người lạ chưa kết bạn — Gửi lời mời để đồng bộ tên & quyền riêng tư",
-                                    )
-                                    .small(),
+                                // Bound the left label so Kết bạn / Chặn remain fully visible even with Drawer open.
+                                let btn_reserve_w = 136.0_f32;
+                                let label_max_w = (ui.available_width() - btn_reserve_w).max(60.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(label_max_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(
+                                                    "Người lạ chưa kết bạn — Gửi lời mời để đồng bộ tên & quyền riêng tư",
+                                                )
+                                                .small()
+                                                .color(p.warn),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -6112,6 +6163,7 @@ impl ZaloLiteApp {
         // Official Zalo PC 2-tier bottom composer bar (or Multi-Select Action Bar)
         let mut comp_top_y = ctx.content_rect().bottom() - 80.0;
         let mut toolbar_rect = egui::Rect::NOTHING;
+        let mut comp_panel_rect = egui::Rect::NOTHING;
         let can_send_global = self.state.status == "online";
         let composer_id = egui::Id::new("chat_composer");
         let mut active_inline_trigger: Option<InlineTrigger> = None;
@@ -6119,6 +6171,7 @@ impl ZaloLiteApp {
         let mut pending_inline_pick: Option<(InlineTrigger, InlineCandidate)> = None;
 
         egui::TopBottomPanel::bottom("composer")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(p.surface)
@@ -6132,6 +6185,7 @@ impl ZaloLiteApp {
             .show(ctx, |ui| {
                 let comp_rect = ui.max_rect().expand2(egui::vec2(14.0, 8.0));
                 comp_top_y = comp_rect.top();
+                comp_panel_rect = comp_rect;
                 ui.painter().hline(
                     comp_rect.x_range(),
                     comp_rect.top() + 2.0,
@@ -6907,9 +6961,14 @@ impl ZaloLiteApp {
                             ui.horizontal(|ui| {
                                 let hint = if !self.staged_attachments.is_empty() {
                                     "Chú thích đính kèm (tùy chọn), Enter gửi, Esc hủy...".to_string()
-                                } else {
+                                } else if active_tt == 1 {
                                     format!(
                                         "Nhập @, tin nhắn tới {}",
+                                        truncate_chars(&active_name, 26)
+                                    )
+                                } else {
+                                    format!(
+                                        "Nhập tin nhắn tới {}",
                                         truncate_chars(&active_name, 26)
                                     )
                                 };
@@ -7120,7 +7179,7 @@ impl ZaloLiteApp {
             &mut self.composer_popup,
             comp_top_y,
             toolbar_rect.left(),
-            toolbar_rect,
+            if comp_panel_rect == egui::Rect::NOTHING { toolbar_rect } else { comp_panel_rect },
             &self.image_cache,
             &self.failed_image_urls,
             &mut self.visible_image_urls,
@@ -7667,6 +7726,7 @@ impl ZaloLiteApp {
             let mut open_chat: Option<(String, String)> = None;
             egui::Window::new("Tìm người qua số điện thoại")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -7786,6 +7846,7 @@ impl ZaloLiteApp {
             };
             egui::Window::new(fwd_title)
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -7909,6 +7970,7 @@ impl ZaloLiteApp {
             }
             egui::Window::new("Tạo bình chọn nhóm")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -8014,6 +8076,7 @@ impl ZaloLiteApp {
                 .cloned();
             egui::Window::new("Chi tiết bình chọn")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -8150,6 +8213,7 @@ impl ZaloLiteApp {
             let mut cancel = false;
             egui::Window::new("Tạo nhắc hẹn")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -8244,6 +8308,7 @@ impl ZaloLiteApp {
             let mut cancel = false;
             egui::Window::new("Tạo ghi chú")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -8304,6 +8369,7 @@ impl ZaloLiteApp {
             let members = self.group_members.get(&m.thread_id);
             egui::Window::new("Thông tin tin nhắn")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -8442,6 +8508,7 @@ impl ZaloLiteApp {
             let mut cancel = false;
             egui::Window::new("Gửi danh thiếp bạn bè")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -8607,6 +8674,7 @@ impl ZaloLiteApp {
             let mut submit = false;
             egui::Window::new("Gửi liên kết có xem trước")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -9442,15 +9510,7 @@ impl ZaloLiteApp {
                 }
                 NavRailAction::OpenSettings => {
                     self.settings_modal.open = true;
-                    self.settings_modal.tab = SettingsTab::Privacy;
-                    self.spawn_task(ctx, |api, tx| match api.get_account_settings() {
-                        Ok(cfg) => {
-                            let _ = tx.send(UiEvent::PrivacySettingsLoaded(cfg));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiEvent::Toast(e));
-                        }
-                    });
+                    self.settings_modal.tab = SettingsTab::System;
                 }
             }
         }
@@ -9868,6 +9928,7 @@ impl ZaloLiteApp {
 
         egui::Window::new(&cfg.title)
             .open(&mut open)
+            .order(egui::Order::Tooltip)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -10683,6 +10744,7 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
                             thread_id: cloud_acc.to_string(),
                             name: "Ten Ca Nhan Bi Ghi De".to_string(),
                             avatar_url: String::new(),
+                            is_oa: false,
                         }],
                     );
                     let mut bulk_convs: Vec<zalo::store::ConversationSeed> = Vec::with_capacity(505);
@@ -10694,6 +10756,7 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
                             thread_id: tid.clone(),
                             name: format!("Peer {idx}"),
                             avatar_url: String::new(),
+                            is_oa: false,
                         });
                         bulk_touches.push((0, tid, 1_765_600_000_000 + idx));
                     }

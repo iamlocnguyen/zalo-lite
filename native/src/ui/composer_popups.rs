@@ -286,10 +286,10 @@ pub fn render_composer_popover(
         ComposerPopup::More => if is_group { 128.0_f32 } else { 54.0_f32 },
         _ => 274.0_f32,
     };
-    let anchor_x = if state.active == ComposerPopup::More {
-        (toolbar_left_x + 150.0).min(screen.right() - pop_w - 8.0)
-    } else {
-        toolbar_left_x
+    let anchor_x = match state.active {
+        ComposerPopup::More => (toolbar_left_x + 150.0).min(screen.right() - pop_w - 8.0),
+        ComposerPopup::Emoji => (toolbar_rect.right() - pop_w - 14.0).max(toolbar_left_x),
+        _ => toolbar_left_x,
     };
     let pos = egui::pos2(
         anchor_x.clamp(8.0, (screen.right() - pop_w - 8.0).max(8.0)),
@@ -963,11 +963,15 @@ pub fn render_inline_autocomplete_popup(
                                 }
                                 InlineCandidate::Emoji { emoji, tags } => {
                                     ui.label(egui::RichText::new(*emoji).size(16.0));
-                                    let primary_tag =
-                                        tags.split_whitespace().next().unwrap_or(*tags);
+                                    let mut tag_parts = tags.split_whitespace();
+                                    let shortcode = match (tag_parts.next(), tag_parts.next()) {
+                                        (Some(a), Some(b)) => format!(":{a}_{b}:"),
+                                        (Some(a), None) => format!(":{a}:"),
+                                        _ => String::new(),
+                                    };
                                     ui.colored_label(
                                         if is_sel { p.primary } else { p.text },
-                                        egui::RichText::new(format!(":{primary_tag}:")).small(),
+                                        egui::RichText::new(shortcode).small(),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),

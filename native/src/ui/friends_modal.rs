@@ -44,6 +44,7 @@ pub fn render_friends_modal(
     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     egui::Window::new("Bạn bè & Lời mời kết bạn")
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])

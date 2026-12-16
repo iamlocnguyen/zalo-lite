@@ -195,6 +195,7 @@ pub fn render_info_drawer(
 
     egui::SidePanel::right("info_drawer")
         .resizable(true)
+        .show_separator_line(false)
         .default_width(304.0)
         .min_width(272.0)
         .max_width(360.0)
@@ -254,7 +255,24 @@ pub fn render_info_drawer(
                         .size(15.0)
                         .color(p.text),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::icon_button(
+                            ui,
+                            p,
+                            Icon::Close,
+                            14.0,
+                            egui::vec2(26.0, 26.0),
+                            p.subtext,
+                            false,
+                            "Đóng bảng thông tin",
+                        )
+                        .clicked()
+                        {
+                            state.open = false;
+                        }
+                    });
                 } else {
+                    ui.add_space(26.0);
                     ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
                         ui.label(
                             egui::RichText::new("Thông tin hội thoại")
@@ -262,6 +280,22 @@ pub fn render_info_drawer(
                                 .size(15.0)
                                 .color(p.text),
                         );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::icon_button(
+                            ui,
+                            p,
+                            Icon::Close,
+                            14.0,
+                            egui::vec2(26.0, 26.0),
+                            p.subtext,
+                            false,
+                            "Đóng bảng thông tin",
+                        )
+                        .clicked()
+                        {
+                            state.open = false;
+                        }
                     });
                 }
             });
@@ -285,7 +319,7 @@ pub fn render_info_drawer(
                         &mut queued_avatars,
                         &mut actions,
                     ),
-                    DrawerTab::Media => render_media_tab(ui, p, state, &mut actions),
+                    DrawerTab::Media => render_media_tab(ui, p, state, image_cache, &mut actions),
                     DrawerTab::Board => render_board_tab(ui, p, state, conv, &mut actions),
                     DrawerTab::Search => render_search_tab(
                         ui,
@@ -336,6 +370,7 @@ fn render_info_tab(
     actions: &mut Vec<DrawerAction>,
 ) {
     let is_cloud = conv.is_personal_cloud(own_id);
+    let is_oa = conv.is_official_account();
     let conv_disp = conv.display_name(own_id);
 
     // Profile header + 3 Zalo PC circular quick-action buttons
@@ -359,8 +394,10 @@ fn render_info_tab(
             theme::draw_avatar_ex(ui, p, &conv_disp, 58.0, false, is_cloud, av_tex, None);
         }
         ui.add_space(8.0);
+        let show_edit_pencil = !is_cloud && !is_oa && !conv.is_confirmed_stranger(own_id);
         ui.horizontal(|ui| {
-            let w_est = (conv_disp.chars().count() as f32 * 8.0 + 30.0).min(ui.available_width());
+            let pencil_pad = if show_edit_pencil { 30.0 } else { 0.0 };
+            let w_est = (conv_disp.chars().count() as f32 * 8.0 + pencil_pad).min(ui.available_width());
             let side_pad = ((ui.available_width() - w_est) * 0.5).max(0.0);
             ui.add_space(side_pad);
             ui.add(
@@ -372,8 +409,7 @@ fn render_info_tab(
                 )
                 .truncate(),
             );
-            if !is_cloud
-                && !conv.is_confirmed_stranger(own_id)
+            if show_edit_pencil
                 && icons::icon_button(
                     ui,
                     p,
@@ -389,7 +425,7 @@ fn render_info_tab(
                 state.editing_name = !state.editing_name;
             }
         });
-        if state.editing_name && !is_cloud {
+        if state.editing_name && !is_cloud && !is_oa {
             ui.add_space(4.0);
             let buf = if conv.thread_type == 1 {
                 &mut state.rename_input
@@ -417,40 +453,59 @@ fn render_info_tab(
         }
         if is_cloud {
             ui.colored_label(p.subtext, egui::RichText::new("Lưu trữ cá nhân").small());
+        } else if is_oa {
+            ui.colored_label(p.primary, egui::RichText::new("Tài khoản chính thức (OA)").small());
         } else if conv.is_confirmed_stranger(own_id) {
             ui.colored_label(p.warn, egui::RichText::new("Người lạ • Chưa kết bạn").small());
         }
     });
 
     ui.add_space(12.0);
-    // 3 Zalo PC circular quick-action buttons (Tắt thông báo, Ghim hội thoại, Tạo nhóm / Bảng tin)
-    ui.columns(3, |cols| {
-        let mute_lbl = if conv.muted {
-            "Bật\nthông báo"
-        } else {
-            "Tắt\nthông báo"
-        };
-        if drawer_round_action(&mut cols[0], p, Icon::Mute, conv.muted, mute_lbl) {
-            actions.push(DrawerAction::ToggleMute(!conv.muted));
-        }
-        let pin_lbl = if conv.pinned {
-            "Bỏ ghim\nhội thoại"
-        } else {
-            "Ghim\nhội thoại"
-        };
-        if drawer_round_action(&mut cols[1], p, Icon::Pin, conv.pinned, pin_lbl) {
-            actions.push(DrawerAction::TogglePin(!conv.pinned));
-        }
-        if conv.thread_type == 1 {
-            if drawer_round_action(&mut cols[2], p, Icon::Contacts, false, "Bảng tin\nnhóm") {
-                state.tab = DrawerTab::Board;
-                actions.push(DrawerAction::LoadGroupBoard);
-                actions.push(DrawerAction::LoadReminders);
+    // Quick-action circular buttons adapt cleanly to Cloud, OA, Peer, and Group threads.
+    let pin_lbl = if conv.pinned {
+        "Bỏ ghim\nhội thoại"
+    } else {
+        "Ghim\nhội thoại"
+    };
+    let mute_lbl = if conv.muted {
+        "Bật\nthông báo"
+    } else {
+        "Tắt\nthông báo"
+    };
+    if is_cloud {
+        ui.vertical_centered(|ui| {
+            if drawer_round_action(ui, p, Icon::Pin, conv.pinned, pin_lbl) {
+                actions.push(DrawerAction::TogglePin(!conv.pinned));
             }
-        } else if drawer_round_action(&mut cols[2], p, Icon::UsersPlus, false, "Tạo nhóm\ntrò chuyện") {
-            actions.push(DrawerAction::OpenCreateGroup);
-        }
-    });
+        });
+    } else if is_oa {
+        ui.columns(2, |cols| {
+            if drawer_round_action(&mut cols[0], p, Icon::Mute, conv.muted, mute_lbl) {
+                actions.push(DrawerAction::ToggleMute(!conv.muted));
+            }
+            if drawer_round_action(&mut cols[1], p, Icon::Pin, conv.pinned, pin_lbl) {
+                actions.push(DrawerAction::TogglePin(!conv.pinned));
+            }
+        });
+    } else {
+        ui.columns(3, |cols| {
+            if drawer_round_action(&mut cols[0], p, Icon::Mute, conv.muted, mute_lbl) {
+                actions.push(DrawerAction::ToggleMute(!conv.muted));
+            }
+            if drawer_round_action(&mut cols[1], p, Icon::Pin, conv.pinned, pin_lbl) {
+                actions.push(DrawerAction::TogglePin(!conv.pinned));
+            }
+            if conv.thread_type == 1 {
+                if drawer_round_action(&mut cols[2], p, Icon::Contacts, false, "Bảng tin\nnhóm") {
+                    state.tab = DrawerTab::Board;
+                    actions.push(DrawerAction::LoadGroupBoard);
+                    actions.push(DrawerAction::LoadReminders);
+                }
+            } else if drawer_round_action(&mut cols[2], p, Icon::UsersPlus, false, "Tạo nhóm\ntrò chuyện") {
+                actions.push(DrawerAction::OpenCreateGroup);
+            }
+        });
+    }
 
     ui.add_space(10.0);
     ui.separator();
@@ -563,50 +618,26 @@ fn render_info_tab(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     for (full, thumb) in row {
-                        let key = if thumb.starts_with("https://") { thumb } else { full };
-                        if let Some(tex) = image_cache.get(key) {
-                            let resp = ui
-                                .add(
-                                    egui::Image::new((tex.id(), egui::vec2(cell_sz, cell_sz)))
-                                        .corner_radius(6.0)
-                                        .sense(egui::Sense::click()),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if resp.clicked() {
-                                actions.push(DrawerAction::OpenLightbox(full.clone()));
-                            }
-                        } else {
-                            if key.starts_with("https://") {
-                                actions.push(DrawerAction::FetchImage(key.clone()));
-                            }
-                            let (r, resp) = ui.allocate_exact_size(
-                                egui::vec2(cell_sz, cell_sz),
-                                egui::Sense::click(),
-                            );
-                            ui.painter().rect_filled(r, 6.0, p.elevated);
-                            if resp.clicked() {
-                                actions.push(DrawerAction::OpenLightbox(full.clone()));
-                            }
-                        }
+                        render_image_thumb_tile(ui, p, full, thumb, cell_sz, image_cache, actions);
                     }
                 });
                 ui.add_space(5.0);
             }
-        }
-        ui.add_space(4.0);
-        if ui
-            .add_sized(
-                [ui.available_width(), 30.0],
-                egui::Button::new(egui::RichText::new("Xem tất cả").color(p.text).strong())
-                    .fill(p.elevated)
-                    .stroke(egui::Stroke::NONE)
-                    .corner_radius(6.0),
-            )
-            .clicked()
-        {
-            state.tab = DrawerTab::Media;
-            state.media_kind = "images".to_string();
-            actions.push(DrawerAction::LoadSharedMedia("images".to_string()));
+            ui.add_space(4.0);
+            if ui
+                .add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::Button::new(egui::RichText::new("Xem tất cả").color(p.text).strong())
+                        .fill(p.elevated)
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(6.0),
+                )
+                .clicked()
+            {
+                state.tab = DrawerTab::Media;
+                state.media_kind = "images".to_string();
+                actions.push(DrawerAction::LoadSharedMedia("images".to_string()));
+            }
         }
     }
     ui.add_space(6.0);
@@ -642,20 +673,20 @@ fn render_info_tab(
                 });
                 ui.add_space(4.0);
             }
-        }
-        if ui
-            .add_sized(
-                [ui.available_width(), 30.0],
-                egui::Button::new(egui::RichText::new("Xem tất cả").color(p.text).strong())
-                    .fill(p.elevated)
-                    .stroke(egui::Stroke::NONE)
-                    .corner_radius(6.0),
-            )
-            .clicked()
-        {
-            state.tab = DrawerTab::Media;
-            state.media_kind = "files".to_string();
-            actions.push(DrawerAction::LoadSharedMedia("files".to_string()));
+            if ui
+                .add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::Button::new(egui::RichText::new("Xem tất cả").color(p.text).strong())
+                        .fill(p.elevated)
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(6.0),
+                )
+                .clicked()
+            {
+                state.tab = DrawerTab::Media;
+                state.media_kind = "files".to_string();
+                actions.push(DrawerAction::LoadSharedMedia("files".to_string()));
+            }
         }
     }
     ui.add_space(6.0);
@@ -674,20 +705,20 @@ fn render_info_tab(
                 );
                 ui.add_space(3.0);
             }
-        }
-        if ui
-            .add_sized(
-                [ui.available_width(), 30.0],
-                egui::Button::new(egui::RichText::new("Xem tất cả").color(p.text).strong())
-                    .fill(p.elevated)
-                    .stroke(egui::Stroke::NONE)
-                    .corner_radius(6.0),
-            )
-            .clicked()
-        {
-            state.tab = DrawerTab::Media;
-            state.media_kind = "links".to_string();
-            actions.push(DrawerAction::LoadSharedMedia("links".to_string()));
+            if ui
+                .add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::Button::new(egui::RichText::new("Xem tất cả").color(p.text).strong())
+                        .fill(p.elevated)
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(6.0),
+                )
+                .clicked()
+            {
+                state.tab = DrawerTab::Media;
+                state.media_kind = "links".to_string();
+                actions.push(DrawerAction::LoadSharedMedia("links".to_string()));
+            }
         }
     }
     ui.add_space(6.0);
@@ -1032,8 +1063,8 @@ fn render_info_tab(
                 actions.push(DrawerAction::SetBlockUser(conv.thread_id.clone(), true));
             }
         });
-    } else if !conv.is_personal_cloud(own_id) {
-        // 1:1 Friend management section (hidden for personal "Cloud của tôi")
+    } else if !conv.is_personal_cloud(own_id) && !conv.is_official_account() {
+        // 1:1 Friend management section (hidden for personal "Cloud của tôi" and Official Accounts)
         ui.label(
             egui::RichText::new("Quản lý bạn bè")
                 .strong()
@@ -1128,22 +1159,64 @@ fn render_info_tab(
     }
 }
 
+/// Renders a square thumbnail tile for shared drawer photos and queues fetch/lightbox actions.
+fn render_image_thumb_tile(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    full: &str,
+    thumb: &str,
+    cell_sz: f32,
+    image_cache: &HashMap<String, egui::TextureHandle>,
+    actions: &mut Vec<DrawerAction>,
+) {
+    let key = if thumb.starts_with("https://") {
+        thumb
+    } else {
+        full
+    };
+    if let Some(tex) = image_cache.get(key) {
+        let resp = ui
+            .add(
+                egui::Image::new((tex.id(), egui::vec2(cell_sz, cell_sz)))
+                    .corner_radius(6.0)
+                    .sense(egui::Sense::click()),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            actions.push(DrawerAction::OpenLightbox(full.to_string()));
+        }
+    } else {
+        if key.starts_with("https://") {
+            actions.push(DrawerAction::FetchImage(key.to_string()));
+        }
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(cell_sz, cell_sz), egui::Sense::click());
+        ui.painter().rect_filled(r, 6.0, p.elevated);
+        if resp.clicked() {
+            actions.push(DrawerAction::OpenLightbox(full.to_string()));
+        }
+    }
+}
+
+/// Renders the Drawer "Kho lưu trữ" tab (3-column image grid, files list, links list).
 fn render_media_tab(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     state: &mut DrawerState,
+    image_cache: &HashMap<String, egui::TextureHandle>,
     actions: &mut Vec<DrawerAction>,
 ) {
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         for (key, lbl) in [("images", "Ảnh"), ("files", "Tệp"), ("links", "Link")] {
             if theme::pill_tab(ui, p, state.media_kind == key, lbl).clicked() {
                 state.media_kind = key.to_string();
                 actions.push(DrawerAction::LoadSharedMedia(key.to_string()));
             }
         }
-        if theme::ghost_button(ui, p, "Tải lại").clicked() {
-            actions.push(DrawerAction::LoadSharedMedia(state.media_kind.clone()));
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::ghost_button(ui, p, "Tải lại").clicked() {
+                actions.push(DrawerAction::LoadSharedMedia(state.media_kind.clone()));
+            }
+        });
     });
     ui.add_space(8.0);
 
@@ -1155,38 +1228,34 @@ fn render_media_tab(
         return;
     }
 
+    if state.media_kind == "images" {
+        let cell_sz = ((ui.available_width() - 12.0) / 3.0).clamp(64.0, 92.0);
+        for row in state.shared_media.chunks(3) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for item in row {
+                    let full = if !item.url.is_empty() {
+                        item.url.as_str()
+                    } else {
+                        item.thumb.as_str()
+                    };
+                    let thumb = if !item.thumb.is_empty() {
+                        item.thumb.as_str()
+                    } else {
+                        item.url.as_str()
+                    };
+                    render_image_thumb_tile(ui, p, full, thumb, cell_sz, image_cache, actions);
+                }
+            });
+            ui.add_space(6.0);
+        }
+        return;
+    }
+
     for item in &state.shared_media {
         let ts_label = format_drawer_ts(item.ts);
         theme::card_frame(p).show(ui, |ui| {
-            if state.media_kind == "images" {
-                let target_url = if !item.url.is_empty() {
-                    &item.url
-                } else {
-                    &item.thumb
-                };
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&item.sender_name).small().strong(),
-                            )
-                            .truncate(),
-                        );
-                        if !ts_label.is_empty() {
-                            ui.colored_label(
-                                p.muted,
-                                egui::RichText::new(&ts_label).small(),
-                            );
-                        }
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !target_url.is_empty() && theme::pill_tab(ui, p, true, "Xem ảnh").clicked()
-                        {
-                            actions.push(DrawerAction::OpenLightbox(target_url.to_string()));
-                        }
-                    });
-                });
-            } else if state.media_kind == "files" {
+            if state.media_kind == "files" {
                 let kind_badge = match item.kind.as_str() {
                     "video" => "[Video] ",
                     "voice" => "[Thoại] ",

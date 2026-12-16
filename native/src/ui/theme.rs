@@ -328,9 +328,18 @@ pub fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
 
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
     visuals.widgets.inactive.weak_bg_fill = p.elevated;
-    visuals.widgets.inactive.bg_fill = p.elevated;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
-    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    // Boost unchecked checkbox/radio borders and fills in Dark Mode so controls stay crisp.
+    visuals.widgets.inactive.bg_fill = if visuals.dark_mode {
+        egui::Color32::from_rgb(44, 52, 64)
+    } else {
+        p.elevated
+    };
+    visuals.widgets.inactive.bg_stroke = if visuals.dark_mode {
+        egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(104, 118, 138))
+    } else {
+        egui::Stroke::new(1.0_f32, p.border)
+    };
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.2_f32, p.text);
 
     visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
     visuals.widgets.hovered.weak_bg_fill = p.row_hover;
@@ -373,8 +382,8 @@ pub fn draw_avatar_ex(
         crate::ui::icons::paint_icon(
             painter,
             rect.center(),
-            size * 0.48,
-            crate::ui::icons::Icon::Folder,
+            size * 0.52,
+            crate::ui::icons::Icon::Cloud,
             egui::Color32::WHITE,
         );
         return resp;
@@ -648,22 +657,68 @@ pub fn format_file_size(bytes: u64) -> String {
 
 /// Folds Vietnamese diacritics and `đ`/`Đ` to lowercase ASCII for accent-insensitive search.
 /// Keeps ASCII characters unchanged so `"nguyen"` matches `"Nguyễn"` with zero external crates.
-pub fn fold_vietnamese_ascii(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars().flat_map(|c| c.to_lowercase()) {
-        let mapped = match ch {
-            'á' | 'à' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ấ'
-            | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
-            'đ' => 'd',
-            'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => 'e',
-            'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' => 'i',
-            'ó' | 'ò' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ'
-            | 'ờ' | 'ở' | 'ỡ' | 'ợ' => 'o',
-            'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => 'u',
-            'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
-            other => other,
-        };
-        out.push(mapped);
+pub use crate::models::fold_vietnamese_ascii;
+
+/// Renders a Zalo-style full-row label with a pill toggle switch aligned to the right.
+///
+/// Updates `*on` in place when clicked, marks the returned `egui::Response` as changed,
+/// and applies high-contrast track/thumb colors in both Light and Dark themes.
+pub fn toggle_switch(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    on: &mut bool,
+    label: &str,
+) -> egui::Response {
+    let desired_w = ui.available_width().max(180.0);
+    let (row_rect, mut resp) = ui.allocate_exact_size(
+        egui::vec2(desired_w, 30.0),
+        egui::Sense::click(),
+    );
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
     }
-    out
+    if ui.is_rect_visible(row_rect) {
+        let painter = ui.painter();
+        if resp.hovered() {
+            painter.rect_filled(row_rect, 6.0, p.row_hover);
+        }
+        let track_w = 38.0_f32;
+        let track_h = 20.0_f32;
+        let track_rect = egui::Rect::from_center_size(
+            egui::pos2(row_rect.right() - 6.0 - track_w * 0.5, row_rect.center().y),
+            egui::vec2(track_w, track_h),
+        );
+        let text_max_w = (track_rect.left() - row_rect.left() - 16.0).max(40.0);
+        let galley = painter.layout(
+            label.to_string(),
+            egui::FontId::proportional(13.5),
+            p.text,
+            text_max_w,
+        );
+        let text_y = row_rect.center().y - galley.size().y * 0.5;
+        painter.galley(egui::pos2(row_rect.left() + 6.0, text_y), galley, p.text);
+
+        let track_bg = if *on {
+            p.primary
+        } else if p.is_dark {
+            egui::Color32::from_rgb(72, 82, 96)
+        } else {
+            egui::Color32::from_rgb(194, 203, 214)
+        };
+        painter.rect_filled(track_rect, track_h * 0.5, track_bg);
+        let thumb_r = 7.5_f32;
+        let thumb_x = if *on {
+            track_rect.right() - 2.5 - thumb_r
+        } else {
+            track_rect.left() + 2.5 + thumb_r
+        };
+        painter.circle_filled(
+            egui::pos2(thumb_x, track_rect.center().y),
+            thumb_r,
+            egui::Color32::WHITE,
+        );
+    }
+    resp
 }

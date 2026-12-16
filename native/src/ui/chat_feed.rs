@@ -1011,7 +1011,7 @@ pub fn render_chat_feed(
                     continue;
                 }
 
-                if m.kind == "poll" && !m.deleted {
+                if m.thread_type == 1 && m.kind == "poll" && !m.deleted {
                     ui.add_space(6.0);
                     let matched_poll = feed
                         .board_items
@@ -1618,20 +1618,47 @@ pub fn render_chat_feed(
                                             && !is_renderable_image_ref(slot_img)
                                             && !att_url.starts_with("https://")
                                         {
-                                            let fallback_lbl = match att_kind {
-                                                "sticker" => "[Sticker]",
-                                                "video" => "[Video]",
-                                                "voice" => "[Tin nhắn thoại]",
-                                                "card" => "[Danh thiếp]",
-                                                "image" => "[Hình ảnh]",
-                                                _ => "[Tin nhắn]",
-                                            };
-                                            ui.colored_label(
-                                                p.muted,
-                                                egui::RichText::new(fallback_lbl)
-                                                    .small()
-                                                    .italics(),
-                                            );
+                                            if att_kind == "sticker" {
+                                                egui::Frame::NONE
+                                                    .fill(p.elevated)
+                                                    .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                                                    .corner_radius(10.0)
+                                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                                            let (ir, _) = ui.allocate_exact_size(
+                                                                egui::vec2(14.0, 14.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            icons::paint_icon(
+                                                                ui.painter(),
+                                                                ir.center(),
+                                                                13.5,
+                                                                Icon::Sticker,
+                                                                p.primary,
+                                                            );
+                                                            ui.colored_label(
+                                                                p.subtext,
+                                                                egui::RichText::new("Sticker").small(),
+                                                            );
+                                                        });
+                                                    });
+                                            } else {
+                                                let fallback_lbl = match att_kind {
+                                                    "video" => "[Video]",
+                                                    "voice" => "[Tin nhắn thoại]",
+                                                    "card" => "[Danh thiếp]",
+                                                    "image" => "[Hình ảnh]",
+                                                    _ => "[Tin nhắn]",
+                                                };
+                                                ui.colored_label(
+                                                    p.muted,
+                                                    egui::RichText::new(fallback_lbl)
+                                                        .small()
+                                                        .italics(),
+                                                );
+                                            }
                                         }
                                     }
 
@@ -1889,14 +1916,39 @@ pub fn render_chat_feed(
                             close_menu_requested = false;
                         }
 
-                        let pill_size = egui::vec2(218.0, 28.0);
-                        let pill_x = if m.is_self {
-                            (b_rect.left() - pill_size.x + 8.0).max(feed_clip.left() + 6.0)
+                        // Actual rendered hover pill (6 emojis + Reply + More) is ~262px wide; reserve 268px
+                        // so side placement never overlaps the top-left of right-aligned bubbles.
+                        let pill_size = egui::vec2(268.0, 30.0);
+                        let (ideal_x, side_fits) = if m.is_self {
+                            let lx = b_rect.left() - pill_size.x - 6.0;
+                            (lx.max(feed_clip.left() + 6.0), lx >= feed_clip.left() + 6.0)
                         } else {
-                            (b_rect.right() - 8.0).min(feed_clip.right() - pill_size.x - 6.0)
+                            let rx = b_rect.right() + 6.0;
+                            (
+                                rx.min(feed_clip.right() - pill_size.x - 6.0),
+                                rx + pill_size.x <= feed_clip.right() - 6.0,
+                            )
                         };
-                        let pill_y = (b_rect.top() - 14.0)
-                            .clamp(feed_clip.top() + 2.0, feed_clip.bottom() - 32.0);
+                        let pill_x = if side_fits {
+                            ideal_x
+                        } else if m.is_self {
+                            (b_rect.right() - pill_size.x).max(feed_clip.left() + 6.0)
+                        } else {
+                            b_rect.left().min(feed_clip.right() - pill_size.x - 6.0)
+                        };
+                        // Place pill cleanly above the bubble whenever side placement would overlap text.
+                        let pill_y = if side_fits {
+                            (b_rect.top() - 4.0)
+                                .clamp(feed_clip.top() + 2.0, feed_clip.bottom() - 32.0)
+                        } else {
+                            let above = b_rect.top() - pill_size.y - 4.0;
+                            if above >= feed_clip.top() + 2.0 {
+                                above
+                            } else {
+                                (b_rect.bottom() + 4.0)
+                                    .min(feed_clip.bottom() - pill_size.y - 2.0)
+                            }
+                        };
                         let pill_pos = egui::pos2(pill_x, pill_y);
                         let pill_rect = egui::Rect::from_min_size(pill_pos, pill_size);
                         let hover_zone = b_rect.expand(6.0).union(pill_rect.expand(6.0));
@@ -1989,20 +2041,41 @@ pub fn render_chat_feed(
 
                             if menu_open {
                                 let screen = ctx.content_rect();
-                                let menu_w = 166.0_f32;
-                                let est_h = if bubble_image_url.is_some() { 245.0 } else { 175.0 };
+                                let menu_w = 188.0_f32;
+                                let copy_avail = !m.text.is_empty() || !m.url.is_empty();
+                                let mut row_cnt = 4usize; // Reply, Forward, MultiSelect, DeleteLocal
+                                if copy_avail {
+                                    row_cnt += 1;
+                                }
+                                if m.thread_type == 1 && !m.msg_id.is_empty() {
+                                    row_cnt += 1;
+                                }
+                                if !m.msg_id.is_empty() {
+                                    row_cnt += 1;
+                                }
+                                if bubble_image_url.is_some() {
+                                    row_cnt += 3;
+                                }
+                                if m.is_self {
+                                    row_cnt += 1;
+                                }
+                                let est_h = if m.delivery == DeliveryStatus::Failed {
+                                    74.0
+                                } else {
+                                    (row_cnt as f32 * 28.0 + 36.0).min(screen.height() - 16.0)
+                                };
                                 let default_pos = egui::pos2(
                                     (pill_resp.rect.right() - menu_w)
                                         .clamp(8.0, screen.right() - menu_w - 10.0),
                                     (pill_resp.rect.bottom() + 4.0)
-                                        .min(screen.bottom() - est_h),
+                                        .clamp(8.0, (screen.bottom() - est_h - 8.0).max(8.0)),
                                 );
                                 let menu_pos = ui_state
                                     .msg_menu_anchor
                                     .map(|pt| {
                                         egui::pos2(
                                             pt.x.clamp(8.0, screen.right() - menu_w - 10.0),
-                                            pt.y.clamp(8.0, screen.bottom() - est_h),
+                                            pt.y.clamp(8.0, (screen.bottom() - est_h - 8.0).max(8.0)),
                                         )
                                     })
                                     .unwrap_or(default_pos);
@@ -2029,13 +2102,13 @@ pub fn render_chat_feed(
                                         .show(ui, |ui| {
                                             ui.set_width(menu_w - 12.0);
                                             if m.delivery == DeliveryStatus::Failed {
-                                                if menu_row_button(ui, "Thử lại gửi", p.primary) {
+                                                if menu_row_button(ui, p, Some(Icon::Send), "Thử lại gửi", p.primary) {
                                                     actions.push(ChatFeedAction::RetrySend(
                                                         m.msg_id.clone(),
                                                     ));
                                                     close_menu_requested = true;
                                                 }
-                                                if menu_row_button(ui, "Xóa tin lỗi", p.danger) {
+                                                if menu_row_button(ui, p, Some(Icon::Close), "Xóa tin lỗi", p.danger) {
                                                     actions.push(ChatFeedAction::DismissFailed(
                                                         m.msg_id.clone(),
                                                     ));
@@ -2043,7 +2116,7 @@ pub fn render_chat_feed(
                                                 }
                                                 return;
                                             }
-                                            if menu_row_button(ui, "Phản hồi", p.text) {
+                                            if menu_row_button(ui, p, Some(Icon::Reply), "Phản hồi", p.text) {
                                                 actions.push(ChatFeedAction::Reply {
                                                     msg_id: m.msg_id.clone(),
                                                     sender: reply_sender_name(m),
@@ -2051,13 +2124,13 @@ pub fn render_chat_feed(
                                                 });
                                                 close_menu_requested = true;
                                             }
-                                            if menu_row_button(ui, "Chuyển tiếp", p.text) {
+                                            if menu_row_button(ui, p, Some(Icon::Send), "Chuyển tiếp", p.text) {
                                                 actions.push(ChatFeedAction::Forward(
                                                     m.msg_id.clone(),
                                                 ));
                                                 close_menu_requested = true;
                                             }
-                                            if menu_row_button(ui, "Chọn nhiều tin nhắn", p.text) {
+                                            if menu_row_button(ui, p, Some(Icon::Check), "Chọn nhiều tin nhắn", p.text) {
                                                 actions.push(ChatFeedAction::EnterMultiSelect(
                                                     m.msg_id.clone(),
                                                 ));
@@ -2069,14 +2142,14 @@ pub fn render_chat_feed(
                                                 m.url.clone()
                                             };
                                             if !copy_val.is_empty()
-                                                && menu_row_button(ui, "Sao chép", p.text)
+                                                && menu_row_button(ui, p, Some(Icon::File), "Sao chép", p.text)
                                             {
                                                 actions.push(ChatFeedAction::CopyText(copy_val));
                                                 close_menu_requested = true;
                                             }
                                             if m.thread_type == 1
                                                 && !m.msg_id.is_empty()
-                                                && menu_row_button(ui, "Ghim tin nhắn", p.text)
+                                                && menu_row_button(ui, p, Some(Icon::Pin), "Ghim tin nhắn", p.text)
                                             {
                                                 actions.push(ChatFeedAction::PinMessage(
                                                     m.msg_id.clone(),
@@ -2084,7 +2157,7 @@ pub fn render_chat_feed(
                                                 close_menu_requested = true;
                                             }
                                             if !m.msg_id.is_empty()
-                                                && menu_row_button(ui, "Xem chi tiết", p.text)
+                                                && menu_row_button(ui, p, Some(Icon::Info), "Xem chi tiết", p.text)
                                             {
                                                 actions.push(ChatFeedAction::ShowMessageDetail(
                                                     m.msg_id.clone(),
@@ -2093,19 +2166,19 @@ pub fn render_chat_feed(
                                             }
                                             if let Some(ref img_u) = bubble_image_url {
                                                 ui.separator();
-                                                if menu_row_button(ui, "Xem ảnh phóng to", p.text) {
+                                                if menu_row_button(ui, p, Some(Icon::ZoomIn), "Xem ảnh phóng to", p.text) {
                                                     actions.push(ChatFeedAction::OpenLightbox(
                                                         img_u.clone(),
                                                     ));
                                                     close_menu_requested = true;
                                                 }
-                                                if menu_row_button(ui, "Sao chép ảnh", p.text) {
+                                                if menu_row_button(ui, p, Some(Icon::Image), "Sao chép ảnh", p.text) {
                                                     actions.push(ChatFeedAction::CopyImage(
                                                         img_u.clone(),
                                                     ));
                                                     close_menu_requested = true;
                                                 }
-                                                if menu_row_button(ui, "Lưu ảnh về máy", p.text) {
+                                                if menu_row_button(ui, p, Some(Icon::ArrowDown), "Lưu ảnh về máy", p.text) {
                                                     actions.push(ChatFeedAction::SaveImage(
                                                         img_u.clone(),
                                                     ));
@@ -2113,7 +2186,7 @@ pub fn render_chat_feed(
                                                 }
                                             }
                                             ui.separator();
-                                            if menu_row_button(ui, "Xóa ở phía tôi", p.text) {
+                                            if menu_row_button(ui, p, Some(Icon::Close), "Xóa ở phía tôi", p.text) {
                                                 actions.push(ChatFeedAction::DeleteLocal(
                                                     m.msg_id.clone(),
                                                 ));
@@ -2122,6 +2195,8 @@ pub fn render_chat_feed(
                                             if m.is_self
                                                 && menu_row_button(
                                                     ui,
+                                                    p,
+                                                    Some(Icon::AlertCircle),
                                                     "Thu hồi tin nhắn",
                                                     p.danger,
                                                 )
@@ -2342,14 +2417,37 @@ fn render_centered_divider(
     });
 }
 
-fn menu_row_button(ui: &mut egui::Ui, label: &str, color: egui::Color32) -> bool {
-    ui.add_sized(
-        [ui.available_width().max(120.0), 26.0],
-        egui::Button::new(egui::RichText::new(label).color(color))
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE),
-    )
-    .clicked()
+fn menu_row_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: Option<Icon>,
+    label: &str,
+    color: egui::Color32,
+) -> bool {
+    let w = ui.available_width().max(132.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 5.0, p.row_hover);
+    }
+    let mut text_x = rect.left() + 8.0;
+    if let Some(ic) = icon {
+        icons::paint_icon(
+            ui.painter(),
+            egui::pos2(rect.left() + 14.0, rect.center().y),
+            13.0,
+            ic,
+            color,
+        );
+        text_x = rect.left() + 28.0;
+    }
+    ui.painter().text(
+        egui::pos2(text_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn primary_image_url(m: &ChatMessage) -> &str {

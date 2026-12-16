@@ -777,7 +777,10 @@ pub fn normalize_proto_message_with_aliases(
                 text = "Thông báo nhóm".to_string();
             }
         }
-    } else if msg.msg_type == 24 {
+    } else if msg.msg_type == 24
+        && thread_type == 1
+        && !attach.is_some_and(|a| a.params.contains("zinstantdata_id"))
+    {
         kind = "poll".to_string();
         if trimmed.is_empty() || trimmed == "[24]" || trimmed == "[group.poll]" {
             text = attach
@@ -793,6 +796,17 @@ pub fn normalize_proto_message_with_aliases(
                         .or_else(|| (!a.title.is_empty()).then(|| a.title.clone()))
                 })
                 .unwrap_or_else(|| "Cuộc bình chọn trong nhóm".to_string());
+        }
+    } else if msg.msg_type == 24 {
+        kind = "system".to_string();
+        if trimmed.is_empty() || trimmed == "[24]" {
+            text = attach
+                .and_then(|a| {
+                    (!a.title.trim().is_empty())
+                        .then(|| a.title.trim().to_string())
+                        .or_else(|| (!a.description.trim().is_empty()).then(|| a.description.trim().to_string()))
+                })
+                .unwrap_or_else(|| "Thông báo từ Zalo".to_string());
         }
     } else if kind == "text" && (trimmed.is_empty() || trimmed == "[webchat]") {
         if let Some(a) = attach {

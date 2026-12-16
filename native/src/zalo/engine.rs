@@ -1661,6 +1661,7 @@ impl ZaloEngine {
                 thread_id: gid.clone(),
                 name: name.trim().to_string(),
                 avatar_url: String::new(),
+                is_oa: false,
             }],
         );
         Ok(gid)

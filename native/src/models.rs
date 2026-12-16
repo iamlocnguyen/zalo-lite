@@ -68,6 +68,8 @@ pub struct Conversation {
     pub member_count: i32,
     #[serde(default)]
     pub member_avatars: Vec<String>,
+    #[serde(default)]
+    pub is_oa: bool,
 }
 
 impl Conversation {
@@ -76,6 +78,11 @@ impl Conversation {
     pub fn is_personal_cloud(&self, own_uid: &str) -> bool {
         let uid = own_uid.trim();
         self.thread_type == 0 && !uid.is_empty() && self.thread_id == uid
+    }
+
+    /// Returns `true` when this 1-on-1 thread is a Zalo Official Account (OA) rather than a person.
+    pub fn is_official_account(&self) -> bool {
+        self.thread_type == 0 && self.is_oa
     }
 
     /// Returns `true` when the stored `name` is a real resolved title (not empty and not the raw numeric ID).
@@ -95,6 +102,8 @@ impl Conversation {
         }
         if self.thread_type == 1 {
             Cow::Borrowed("Nhóm Zalo")
+        } else if self.is_oa {
+            Cow::Borrowed("Zalo Official Account")
         } else if self.resolve_status == "not_found" {
             Cow::Borrowed("Tài khoản Zalo")
         } else {
@@ -102,14 +111,20 @@ impl Conversation {
         }
     }
 
-    /// Returns `true` for confirmed friends (`is_friend == Some(true)`) excluding personal Cloud.
+    /// Returns `true` for confirmed personal friends (`is_friend == Some(true)`) excluding Cloud & OA.
     pub fn is_friend_peer(&self, own_uid: &str) -> bool {
-        self.thread_type == 0 && !self.is_personal_cloud(own_uid) && self.is_friend == Some(true)
+        self.thread_type == 0
+            && !self.is_personal_cloud(own_uid)
+            && !self.is_oa
+            && self.is_friend == Some(true)
     }
 
-    /// Returns `true` when this 1-on-1 thread is confirmed not to be in the user's friend list.
+    /// Returns `true` when this 1-on-1 thread is a confirmed personal stranger (not friend, not OA).
     pub fn is_confirmed_stranger(&self, own_uid: &str) -> bool {
-        self.thread_type == 0 && !self.is_personal_cloud(own_uid) && self.is_friend == Some(false)
+        self.thread_type == 0
+            && !self.is_personal_cloud(own_uid)
+            && !self.is_oa
+            && self.is_friend == Some(false)
     }
 }
 
@@ -702,4 +717,26 @@ pub enum UiEvent {
     UpdateStatus(crate::updater::UpdateUiStatus),
     UpdateApplyResult(Result<crate::updater::UpdateApplyOutcome, String>),
     Toast(String),
+}
+
+/// Folds Vietnamese diacritics (`áàảãạă...đ...`) and ASCII uppercase into plain lowercase ASCII
+/// so search filters across sidebar, contacts, and message history work with or without accents.
+pub fn fold_vietnamese_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars().flat_map(|c| c.to_lowercase()) {
+        let mapped = match ch {
+            'á' | 'à' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ấ'
+            | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+            'đ' => 'd',
+            'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => 'e',
+            'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+            'ó' | 'ò' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ'
+            | 'ờ' | 'ở' | 'ỡ' | 'ợ' => 'o',
+            'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => 'u',
+            'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
 }

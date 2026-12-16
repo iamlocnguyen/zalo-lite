@@ -30,6 +30,7 @@ pub fn render_create_group_modal(
     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     egui::Window::new("Tạo nhóm trò chuyện mới")
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -66,12 +67,15 @@ pub fn render_create_group_modal(
             );
             ui.add_space(6.0);
 
-            let q = state.search.trim().to_lowercase();
+            let q = theme::fold_vietnamese_ascii(state.search.trim());
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 let mut any = false;
                 for c in conversations.iter().filter(|c| c.is_friend_peer(own_id)) {
                     let disp = c.display_name(own_id);
-                    if !q.is_empty() && !disp.to_lowercase().contains(&q) && !c.thread_id.contains(&q) {
+                    if !q.is_empty()
+                        && !theme::fold_vietnamese_ascii(disp.as_ref()).contains(&q)
+                        && !c.thread_id.contains(&q)
+                    {
                         continue;
                     }
                     any = true;

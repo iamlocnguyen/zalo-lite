@@ -780,15 +780,15 @@ pub fn search_stickers(
         return Ok(Vec::new());
     }
     let base = session.service_url("sticker")?;
-    let search_url = format!("{base}/api/message/sticker");
-    let data = call_zalo_api(
-        agent,
-        session,
-        "GET",
-        &search_url,
-        &[],
-        Some(&json!({ "keyword": keyword.trim(), "gif": 1, "guggy": 0, "imei": session.imei })),
-    )?;
+    let search_url = format!("{base}/api/message/sticker/suggest/stickers");
+    let params = json!({ "keyword": keyword.trim(), "gif": 1, "guggy": 0, "imei": session.imei });
+    let data = match call_zalo_api(agent, session, "GET", &search_url, &[], Some(&params)) {
+        Ok(d) => d,
+        Err(_) => {
+            let fallback_url = format!("{base}/api/message/sticker/search");
+            call_zalo_api(agent, session, "GET", &fallback_url, &[], Some(&params))?
+        }
+    };
     let mut ids: Vec<i64> = Vec::new();
     for key in ["sugg_sticker", "sugg_guggy"] {
         if let Some(arr) = data.get(key).and_then(|v| v.as_array()) {
@@ -804,15 +804,25 @@ pub fn search_stickers(
     let mut out = Vec::new();
     for sid in ids {
         if let Ok(d) = call_zalo_api(agent, session, "GET", &detail_url, &[], Some(&json!({ "sid": sid }))) {
-            let id = d.get("id").and_then(|v| v.as_i64()).unwrap_or(sid);
-            let cate_id = d.get("cateId").and_then(|v| v.as_i64()).unwrap_or(0);
-            let st_type = d.get("type").and_then(|v| v.as_i64()).unwrap_or(1);
-            let sticker_url = d
-                .get("stickerWebpUrl")
-                .or_else(|| d.get("stickerUrl"))
+            // `sticker_detail` can wrap the descriptor in a 1-element array or return an object directly.
+            let item = d.as_array().and_then(|a| a.first()).unwrap_or(&d);
+            let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(sid);
+            let cate_id = item.get("cateId").and_then(|v| v.as_i64()).unwrap_or(0);
+            let st_type = item.get("type").and_then(|v| v.as_i64()).unwrap_or(1);
+            let raw_url = item
+                .get("stickerUrl")
+                .or_else(|| item.get("stickerWebpUrl"))
+                .or_else(|| item.get("sticker_url"))
+                .or_else(|| item.get("url"))
+                .or_else(|| item.get("stickerSpriteUrl"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .to_string();
+                .trim();
+            let sticker_url = if let Some(rest) = raw_url.strip_prefix("http://") {
+                format!("https://{rest}")
+            } else {
+                raw_url.to_string()
+            };
             out.push(StickerItem {
                 id,
                 cate_id,

@@ -38,6 +38,7 @@ pub fn render_nav_rail(
     egui::SidePanel::left("zalo_nav_rail")
         .exact_width(64.0)
         .resizable(false)
+        .show_separator_line(false)
         .frame(
             egui::Frame::NONE
                 .fill(p.nav_rail_bg)

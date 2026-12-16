@@ -70,6 +70,7 @@ pub fn fetch_groups_by_ids(
                             thread_id: gid.clone(),
                             name,
                             avatar_url: avatar,
+                            is_oa: false,
                         });
                     }
                 }

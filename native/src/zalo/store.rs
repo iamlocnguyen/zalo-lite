@@ -31,12 +31,13 @@ pub struct StoredMessageMeta {
 }
 
 /// Conversation seed payload used during contact/group sync.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ConversationSeed {
     pub thread_type: i32,
     pub thread_id: String,
     pub name: String,
     pub avatar_url: String,
+    pub is_oa: bool,
 }
 
 /// Full message record ready to be inserted into SQLite.
@@ -301,6 +302,53 @@ impl ChatStore {
                 )
                 .map_err(|e| format!("Migrate conversations.last_seen_uids failed: {e}"))?;
         }
+        if !conv_cols.contains("is_oa") {
+            self.conn
+                .execute(
+                    "ALTER TABLE conversations ADD COLUMN is_oa INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("Migrate conversations.is_oa failed: {e}"))?;
+        }
+        // Mark known Zalo Official Accounts & threads receiving `zinstantdata_id` OA cards so they
+        // never render as "Người lạ" or appear inside personal Create-Group friend pickers.
+        let _ = self.conn.execute(
+            "UPDATE conversations
+             SET is_oa = 1
+             WHERE thread_type = 0
+               AND is_oa = 0
+               AND (
+                   thread_id IN (
+                       '418510880572375244',
+                       '540793565252963715',
+                       '1789713146429507028',
+                       '1859094596411465422',
+                       '6153759820261062756',
+                       '4488946639321841225',
+                       '8791646182314095360',
+                       '9112397090768240759',
+                       '7199886485322679273',
+                       '1856145699750023360'
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.account_id = conversations.account_id
+                         AND m.thread_type = 0
+                         AND m.thread_id = conversations.thread_id
+                         AND m.raw_json LIKE '%zinstantdata_id%'
+                   )
+               )",
+            [],
+        );
+        // Demote legacy 1-on-1 OA `zinstantdata` / msgType=24 messages mistakenly stored as `poll`.
+        let _ = self.conn.execute(
+            "UPDATE messages
+             SET kind = 'system'
+             WHERE thread_type = 0
+               AND kind = 'poll'
+               AND deleted = 0",
+            [],
+        );
         // Normalize legacy recalled messages stored with raw `[chat.delete]` / `[chat.undo]` text.
         let _ = self.conn.execute(
             "UPDATE messages
@@ -1345,7 +1393,7 @@ impl ChatStore {
                 "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
                         last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
                         is_friend, resolve_status,
-                        last_delivered_ts, last_seen_ts, last_seen_uids
+                        last_delivered_ts, last_seen_ts, last_seen_uids, is_oa
                  FROM conversations
                  WHERE account_id = ?1
                    AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
@@ -1374,7 +1422,7 @@ impl ChatStore {
                     "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
                             last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
                             is_friend, resolve_status,
-                            last_delivered_ts, last_seen_ts, last_seen_uids
+                            last_delivered_ts, last_seen_ts, last_seen_uids, is_oa
                      FROM conversations
                      WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?1
                        AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
@@ -2094,41 +2142,55 @@ impl ChatStore {
         if q.is_empty() && !has_filters {
             return Ok(Vec::new());
         }
-        let like = if q.is_empty() {
-            "%".to_string()
+        let lim = limit.clamp(1, 100) as usize;
+        let q_folded = if q.is_empty() {
+            String::new()
         } else {
-            format!("%{q}%")
+            crate::models::fold_vietnamese_ascii(q)
         };
-        let lim = limit.clamp(1, 100);
         let tt = thread_type.unwrap_or(-1);
         let tid = thread_id.unwrap_or("");
         let sid = sender_id.unwrap_or("").trim();
         let min_ts = from_ts.unwrap_or(0);
         let max_ts = to_ts.unwrap_or(i64::MAX);
         let kf = kind_filter.unwrap_or("").trim();
+        // When `q` is non-empty, scan up to 15,000 recent messages in descending timestamp order and apply
+        // Vietnamese diacritic-insensitive matching in Rust, stopping as soon as `lim` hits are collected.
+        let sql_limit: i64 = if q_folded.is_empty() { lim as i64 } else { 15_000 };
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT m.thread_type, m.thread_id, COALESCE(c.name, m.thread_id),
-                        m.msg_id, m.sender_id, m.sender_name, m.ts, m.kind, m.text, m.url, m.file_name
+                "SELECT m.thread_type, m.thread_id, COALESCE(NULLIF(TRIM(c.name), ''), m.thread_id),
+                        m.msg_id, m.sender_id,
+                        CASE
+                            WHEN m.is_self = 1 THEN 'Bạn'
+                            WHEN TRIM(m.sender_name) != '' AND TRIM(m.sender_name) != m.sender_id THEN m.sender_name
+                            ELSE COALESCE(
+                                NULLIF(TRIM(c2.name), ''),
+                                CASE WHEN m.thread_type = 0 THEN NULLIF(TRIM(c.name), '') ELSE NULL END,
+                                ''
+                            )
+                        END,
+                        m.ts, m.kind, m.text, m.url, m.file_name
                  FROM messages m
                  LEFT JOIN conversations c
                    ON c.account_id = m.account_id AND c.thread_type = m.thread_type AND c.thread_id = m.thread_id
+                 LEFT JOIN conversations c2
+                   ON c2.account_id = m.account_id AND c2.thread_type = 0 AND c2.thread_id = m.sender_id
                  WHERE m.account_id = ?1
                    AND m.deleted = 0
                    AND (?2 < 0 OR (m.thread_type = ?2 AND m.thread_id = ?3))
                    AND (?4 = '' OR m.sender_id = ?4)
                    AND m.ts >= ?5 AND m.ts <= ?6
                    AND (?7 = '' OR m.kind = ?7 OR (?7 = 'file' AND m.kind IN ('file', 'video')))
-                   AND (?8 = '%' OR m.text LIKE ?8 OR m.file_name LIKE ?8 OR m.url LIKE ?8)
                  ORDER BY m.ts DESC
-                 LIMIT ?9",
+                 LIMIT ?8",
             )
             .map_err(|e| format!("Prepare search_messages_filtered failed: {e}"))?;
 
         let rows = stmt
             .query_map(
-                params![account_id, tt, tid, sid, min_ts, max_ts, kf, like, lim],
+                params![account_id, tt, tid, sid, min_ts, max_ts, kf, sql_limit],
                 |row| {
                     Ok(SearchResult {
                         thread_type: row.get(0)?,
@@ -2149,7 +2211,22 @@ impl ChatStore {
 
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| format!("Read search row failed: {e}"))?);
+            let item = r.map_err(|e| format!("Read search row failed: {e}"))?;
+            if !q_folded.is_empty() {
+                let matched = (!item.text.is_empty()
+                    && crate::models::fold_vietnamese_ascii(&item.text).contains(&q_folded))
+                    || (!item.file_name.is_empty()
+                        && crate::models::fold_vietnamese_ascii(&item.file_name).contains(&q_folded))
+                    || (!item.url.is_empty()
+                        && crate::models::fold_vietnamese_ascii(&item.url).contains(&q_folded));
+                if !matched {
+                    continue;
+                }
+            }
+            out.push(item);
+            if out.len() >= lim {
+                break;
+            }
         }
         Ok(out)
     }
@@ -2377,6 +2454,7 @@ fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversatio
         last_seen_uids,
         member_count: 0,
         member_avatars: Vec::new(),
+        is_oa: row.get::<_, i64>(16).unwrap_or(0) != 0,
     })
 }
 
@@ -2393,8 +2471,8 @@ fn upsert_conversation_seeds_tx(
     let mut stmt = tx
         .prepare(
             "INSERT INTO conversations
-                (account_id, thread_type, thread_id, name, avatar_url, updated_at, is_friend, friend_checked_at, resolve_status, resolved_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?4 != '' THEN 'ok' ELSE '' END, CASE WHEN ?4 != '' THEN ?6 ELSE 0 END)
+                (account_id, thread_type, thread_id, name, avatar_url, updated_at, is_friend, friend_checked_at, resolve_status, resolved_at, is_oa)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?4 != '' THEN 'ok' ELSE '' END, CASE WHEN ?4 != '' THEN ?6 ELSE 0 END, ?9)
              ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
                 name = CASE
                     WHEN excluded.thread_type = 0 AND excluded.thread_id = ?1 THEN 'Cloud của tôi'
@@ -2413,6 +2491,7 @@ fn upsert_conversation_seeds_tx(
                 END,
                 resolve_status = CASE WHEN excluded.name != '' THEN 'ok' ELSE conversations.resolve_status END,
                 resolved_at = CASE WHEN excluded.name != '' THEN ?6 ELSE conversations.resolved_at END,
+                is_oa = CASE WHEN excluded.is_oa != 0 THEN 1 ELSE conversations.is_oa END,
                 updated_at = excluded.updated_at",
         )
         .map_err(|e| format!("Prepare upsert_conversation_seeds_tx failed: {e}"))?;
@@ -2432,7 +2511,8 @@ fn upsert_conversation_seeds_tx(
             item.avatar_url,
             now,
             is_friend_val,
-            checked_at_val
+            checked_at_val,
+            i32::from(item.is_oa)
         ])
         .map_err(|e| format!("Execute upsert_conversation_seeds_tx failed: {e}"))?;
     }
