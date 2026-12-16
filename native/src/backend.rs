@@ -188,6 +188,7 @@ impl ApiClient {
             .sync_single_conversation_history(thread_type, thread_id)
     }
 
+    #[allow(dead_code)]
     pub fn send_text(
         &self,
         thread_type: i32,
@@ -198,6 +199,39 @@ impl ApiClient {
     ) -> Result<ChatMessage, String> {
         self.engine
             .send_text_quiet(thread_type, thread_id, text, mentions, quote_msg_id)
+    }
+
+    /// Sends a text message with Zalo `urgency` (`0` normal, `1` Important, `2` Urgent)
+    /// without emitting `UiEvent::IncomingMessage`.
+    pub fn send_text_with_urgency(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        text: &str,
+        mentions: &[MentionSpan],
+        quote_msg_id: Option<&str>,
+        urgency: i32,
+    ) -> Result<ChatMessage, String> {
+        self.engine.send_text_with_urgency_quiet(
+            thread_type,
+            thread_id,
+            text,
+            mentions,
+            quote_msg_id,
+            urgency,
+        )
+    }
+
+    /// Uploads and sends a recorded voice clip without emitting `UiEvent::IncomingMessage`.
+    pub fn send_voice_quiet(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        audio_path: &Path,
+        duration_ms: u32,
+    ) -> Result<ChatMessage, String> {
+        self.engine
+            .send_voice_path_quiet(thread_type, thread_id, audio_path, duration_ms)
     }
 
     /// Sends a local file path without emitting `UiEvent::IncomingMessage` so UI can reconcile
@@ -344,6 +378,10 @@ impl ApiClient {
 
     pub fn search_stickers(&self, keyword: &str) -> Result<Vec<StickerItem>, String> {
         self.engine.search_stickers(keyword)
+    }
+
+    pub fn search_gifs(&self, keyword: &str) -> Result<Vec<StickerItem>, String> {
+        self.engine.search_gifs(keyword)
     }
 
     /// Sends a sticker without emitting `UiEvent::IncomingMessage` so UI can reconcile

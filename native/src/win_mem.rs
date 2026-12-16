@@ -183,6 +183,57 @@ extern "system" {
     fn mciGetErrorStringW(fdw_error: u32, lpsz_error_text: *mut u16, cch_error_text: u32) -> i32;
 }
 
+#[link(name = "user32")]
+extern "system" {
+    fn GetSystemMetrics(n_index: i32) -> i32;
+    fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+    fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+    fn DeleteDC(hdc: *mut c_void) -> i32;
+    fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+    fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+    fn DeleteObject(ho: *mut c_void) -> i32;
+    fn BitBlt(
+        hdc: *mut c_void,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdc_src: *mut c_void,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32;
+    fn GetDIBits(
+        hdc: *mut c_void,
+        hbm: *mut c_void,
+        start: u32,
+        c_lines: u32,
+        lpv_bits: *mut c_void,
+        lpbmi: *mut BitmapInfoHeader,
+        usage: u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
 /// RAII wrapper around COM initialization (`CoUninitialize` called only if this scope initialized COM).
 struct ComScope {
     should_uninit: bool,
@@ -646,6 +697,208 @@ pub fn is_voice_playing() -> bool {
     run_mci("status zl_voice mode")
         .map(|s| s.trim().eq_ignore_ascii_case("playing"))
         .unwrap_or(false)
+}
+
+/// Returns `(position_ms, total_length_ms)` for the active `zl_voice` MCI clip while playing.
+pub fn voice_playback_progress_ms() -> Option<(u32, u32)> {
+    if !is_voice_playing() {
+        return None;
+    }
+    let _ = run_mci("set zl_voice time format ms");
+    let pos = run_mci("status zl_voice position")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let len = run_mci("status zl_voice length")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((pos, len))
+}
+
+/// Starts capturing microphone audio into Windows MCI `waveaudio` alias `zl_rec`.
+/// Must be called from the UI thread so subsequent MCI status/stop calls match the alias.
+pub fn start_voice_recording() -> Result<(), String> {
+    let _ = run_mci("close zl_rec");
+    run_mci("open new type waveaudio alias zl_rec")
+        .map_err(|e| format!("Không mở được thiết bị ghi âm: {e}"))?;
+    let _ = run_mci("set zl_rec time format ms bitspersample 16 channels 1 samplespersec 16000");
+    if let Err(e) = run_mci("record zl_rec") {
+        let _ = run_mci("close zl_rec");
+        return Err(format!("Không thể bắt đầu ghi âm: {e}"));
+    }
+    Ok(())
+}
+
+/// Returns the elapsed recording duration in milliseconds for `zl_rec`.
+pub fn voice_recording_elapsed_ms() -> u32 {
+    run_mci("status zl_rec length")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// Stops `zl_rec`, saves the recorded PCM audio as a WAV file at `out_wav`, and returns duration in ms.
+/// Must be called from the UI thread.
+pub fn stop_voice_recording(out_wav: &Path) -> Result<u32, String> {
+    let len_ms = voice_recording_elapsed_ms();
+    let _ = run_mci("stop zl_rec");
+    let escaped = out_wav.to_string_lossy().replace('"', "");
+    let save_res = run_mci(&format!("save zl_rec \"{escaped}\""));
+    let _ = run_mci("close zl_rec");
+    save_res.map_err(|e| format!("Không lưu được file ghi âm: {e}"))?;
+    Ok(len_ms)
+}
+
+/// Aborts any active `zl_rec` microphone capture without saving to disk.
+pub fn cancel_voice_recording() {
+    let _ = run_mci("stop zl_rec");
+    let _ = run_mci("close zl_rec");
+}
+
+/// Raw RGBA pixel buffer captured from the desktop screen.
+#[derive(Debug)]
+pub struct CapturedScreen {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Captures the full Windows virtual desktop into an RGBA buffer using GDI `BitBlt`.
+///
+/// # Errors
+/// Returns an error if GDI screen context creation fails or virtual screen dimensions exceed safe limits.
+pub fn capture_virtual_screen_rgba() -> Result<CapturedScreen, String> {
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const CAPTUREBLT: u32 = 0x4000_0000;
+    const BI_RGB: u32 = 0;
+    const DIB_RGB_COLORS: u32 = 0;
+
+    struct ScreenDcGuard(*mut c_void);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ReleaseDC(null_mut(), self.0) };
+            }
+        }
+    }
+    struct MemDcGuard(*mut c_void);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { DeleteDC(self.0) };
+            }
+        }
+    }
+    struct BitmapGuard(*mut c_void);
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { DeleteObject(self.0) };
+            }
+        }
+    }
+
+    let (mut vx, mut vy, mut vw, mut vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if vw <= 0 || vh <= 0 || vw > 7680 || vh > 4320 {
+        vx = 0;
+        vy = 0;
+        vw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        vh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    }
+    if vw <= 0 || vh <= 0 || vw > 7680 || vh > 4320 {
+        return Err("Kích thước màn hình không hợp lệ để chụp ảnh.".to_string());
+    }
+
+    let screen_dc = ScreenDcGuard(unsafe { GetDC(null_mut()) });
+    if screen_dc.0.is_null() {
+        return Err("Không lấy được DC màn hình Windows.".to_string());
+    }
+    let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+    if mem_dc.0.is_null() {
+        return Err("Không tạo được GDI memory DC.".to_string());
+    }
+    let bmp = BitmapGuard(unsafe { CreateCompatibleBitmap(screen_dc.0, vw, vh) });
+    if bmp.0.is_null() {
+        return Err("Không tạo được GDI bitmap chụp màn hình.".to_string());
+    }
+
+    let prev = unsafe { SelectObject(mem_dc.0, bmp.0) };
+    let blit_ok = unsafe {
+        BitBlt(
+            mem_dc.0,
+            0,
+            0,
+            vw,
+            vh,
+            screen_dc.0,
+            vx,
+            vy,
+            SRCCOPY | CAPTUREBLT,
+        )
+    };
+    unsafe { SelectObject(mem_dc.0, prev) };
+    if blit_ok == 0 {
+        return Err("BitBlt chụp màn hình thất bại.".to_string());
+    }
+
+    let pixel_bytes = (vw as usize)
+        .checked_mul(vh as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Kích thước ảnh chụp quá lớn.".to_string())?;
+    let mut buf = vec![0u8; pixel_bytes];
+    let mut bmi = BitmapInfoHeader {
+        bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+        bi_width: vw,
+        bi_height: -vh, // top-down DIB
+        bi_planes: 1,
+        bi_bit_count: 32,
+        bi_compression: BI_RGB,
+        bi_size_image: 0,
+        bi_x_pels_per_meter: 0,
+        bi_y_pels_per_meter: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0,
+    };
+    let lines = unsafe {
+        GetDIBits(
+            mem_dc.0,
+            bmp.0,
+            0,
+            vh as u32,
+            buf.as_mut_ptr() as *mut c_void,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        return Err("GetDIBits đọc pixel màn hình thất bại.".to_string());
+    }
+
+    // Convert Windows BGRA to RGBA with opaque alpha.
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+
+    Ok(CapturedScreen {
+        width: vw as u32,
+        height: vh as u32,
+        rgba: buf,
+    })
 }
 
 fn notify_shell_shortcut_changed(shortcut_path: &Path, existed: bool) {

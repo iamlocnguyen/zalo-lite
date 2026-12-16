@@ -98,6 +98,7 @@ pub struct ChatFeedContext<'a> {
     pub board_items: &'a [BoardItem],
     pub playing_voice_msg_id: Option<&'a str>,
     pub loading_voice_msg_id: Option<&'a str>,
+    pub voice_progress: Option<(u32, u32)>,
     pub sync_in_flight: bool,
     pub loading_initial_messages: bool,
 }
@@ -1506,6 +1507,16 @@ pub fn render_chat_feed(
                                         ui.add_space(4.0);
                                     }
 
+                                    if m.rich.urgency == 1 || m.rich.urgency == 2 {
+                                        let (badge_txt, badge_bg) = if m.rich.urgency == 2 {
+                                            ("KHẨN CẤP", egui::Color32::from_rgb(0xDC, 0x26, 0x26))
+                                        } else {
+                                            ("QUAN TRỌNG", egui::Color32::from_rgb(0xD9, 0x77, 0x06))
+                                        };
+                                        theme::badge_pill(ui, badge_txt, badge_bg);
+                                        ui.add_space(4.0);
+                                    }
+
                                     let is_rich_special = matches!(
                                         m.kind.as_str(),
                                         "card" | "voice" | "video" | "location" | "call"
@@ -1545,13 +1556,16 @@ pub fn render_chat_feed(
                                             &mut actions,
                                         );
                                     } else if let Some(ref voice) = m.rich.voice {
+                                        let is_this_playing =
+                                            feed.playing_voice_msg_id == Some(m.msg_id.as_str());
                                         render_voice_card_bubble(
                                             ui,
                                             p,
                                             m,
                                             voice,
-                                            feed.playing_voice_msg_id == Some(m.msg_id.as_str()),
+                                            is_this_playing,
                                             feed.loading_voice_msg_id == Some(m.msg_id.as_str()),
+                                            if is_this_playing { feed.voice_progress } else { None },
                                             &mut actions,
                                         );
                                     } else if let Some(ref video) = m.rich.video {
@@ -3508,6 +3522,7 @@ fn render_contact_card_bubble(
 }
 
 /// Renders an interactive Zalo PC Voice Message card with Play/Pause toggle, waveform, and duration.
+#[allow(clippy::too_many_arguments)]
 fn render_voice_card_bubble(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -3515,6 +3530,7 @@ fn render_voice_card_bubble(
     voice: &VoiceCardInfo,
     is_playing: bool,
     is_loading: bool,
+    progress: Option<(u32, u32)>,
     actions: &mut Vec<ChatFeedAction>,
 ) {
     ui.add_space(2.0);
@@ -3554,6 +3570,23 @@ fn render_voice_card_bubble(
                 let (wr, _) =
                     ui.allocate_exact_size(egui::vec2(106.0, 20.0), egui::Sense::hover());
                 let bars = [5.0, 11.0, 15.0, 8.0, 13.0, 17.0, 10.0, 14.0, 7.0, 12.0, 16.0, 9.0, 6.0];
+                let ratio = progress
+                    .and_then(|(pos, len)| {
+                        let denom = if len > 0 {
+                            len as f32
+                        } else if voice.duration_ms > 0 {
+                            voice.duration_ms as f32
+                        } else {
+                            0.0
+                        };
+                        (denom > 0.0).then_some((pos as f32 / denom).clamp(0.0, 1.0))
+                    })
+                    .unwrap_or(0.0);
+                let active_bars = if is_playing {
+                    ((ratio * bars.len() as f32).ceil() as usize).max(1)
+                } else {
+                    0
+                };
                 for (idx, h) in bars.iter().enumerate() {
                     let x = wr.left() + 4.0 + idx as f32 * 8.0;
                     ui.painter().line_segment(
@@ -3563,13 +3596,28 @@ fn render_voice_card_bubble(
                         ],
                         egui::Stroke::new(
                             2.2_f32,
-                            if is_playing { p.primary } else { p.subtext },
+                            if is_playing && idx < active_bars {
+                                p.primary
+                            } else {
+                                p.subtext
+                            },
                         ),
                     );
                 }
 
                 let dur_lbl = if is_loading {
                     "...".to_string()
+                } else if let Some((pos, len)) = progress.filter(|_| is_playing) {
+                    let tot = if len > 0 { i64::from(len) } else { voice.duration_ms };
+                    if tot > 0 {
+                        format!(
+                            "{} / {}",
+                            format_media_duration(i64::from(pos)),
+                            format_media_duration(tot)
+                        )
+                    } else {
+                        format_media_duration(i64::from(pos))
+                    }
                 } else if voice.duration_ms > 0 {
                     format_media_duration(voice.duration_ms)
                 } else {

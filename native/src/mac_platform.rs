@@ -33,3 +33,58 @@ pub fn play_voice_file(path: &Path) -> Result<(), String> {
 pub fn is_voice_playing() -> bool {
     false
 }
+
+pub fn voice_playback_progress_ms() -> Option<(u32, u32)> {
+    None
+}
+
+pub fn start_voice_recording() -> Result<(), String> {
+    Err("Ghi âm trực tiếp hiện chỉ hỗ trợ trên Windows.".to_string())
+}
+
+pub fn voice_recording_elapsed_ms() -> u32 {
+    0
+}
+
+pub fn stop_voice_recording(_out_wav: &Path) -> Result<u32, String> {
+    Err("Ghi âm trực tiếp hiện chỉ hỗ trợ trên Windows.".to_string())
+}
+
+pub fn cancel_voice_recording() {}
+
+/// Raw RGBA pixel buffer captured from the desktop screen.
+#[derive(Debug)]
+pub struct CapturedScreen {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Captures the main macOS display using `/usr/sbin/screencapture` into an RGBA buffer.
+pub fn capture_virtual_screen_rgba() -> Result<CapturedScreen, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("zalo_cap_{}_{}.png", std::process::id(), stamp));
+    let out = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-t", "png"])
+        .arg(&tmp)
+        .output()
+        .map_err(|e| format!("Không chạy được screencapture: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("Chụp màn hình macOS bị hủy hoặc thiếu quyền Screen Recording.".to_string());
+    }
+    let bytes = std::fs::read(&tmp).map_err(|e| format!("Không đọc được ảnh chụp: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    let img = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Giải mã ảnh chụp lỗi: {e}"))?
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    Ok(CapturedScreen {
+        width,
+        height,
+        rgba: img.into_raw(),
+    })
+}

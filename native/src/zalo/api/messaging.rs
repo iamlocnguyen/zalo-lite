@@ -21,6 +21,7 @@ const MAX_TEXT_CHARS: usize = 4000;
 const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 
 /// Sends a text message (with optional group `@mentions` and reply `quote`).
+#[allow(dead_code)]
 pub fn send_text_message(
     agent: &ureq::Agent,
     session: &ZaloSession,
@@ -29,6 +30,22 @@ pub fn send_text_message(
     text: &str,
     mentions: &[MentionSpan],
     quote: Option<&StoredMessageMeta>,
+) -> Result<(String, String), String> {
+    send_text_message_with_urgency(agent, session, thread_type, thread_id, text, mentions, quote, 0)
+}
+
+/// Sends a text message with optional `@mentions`, reply `quote`, and Zalo `urgency`
+/// (`0` = normal, `1` = Important, `2` = Urgent).
+#[allow(clippy::too_many_arguments)]
+pub fn send_text_message_with_urgency(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    text: &str,
+    mentions: &[MentionSpan],
+    quote: Option<&StoredMessageMeta>,
+    urgency: i32,
 ) -> Result<(String, String), String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -63,6 +80,9 @@ pub fn send_text_message(
     params.insert("message".to_string(), json!(trimmed));
     params.insert("clientId".to_string(), json!(client_id));
     params.insert("ttl".to_string(), json!(0));
+    if urgency == 1 || urgency == 2 {
+        params.insert("urgency".to_string(), json!(urgency));
+    }
     if is_group {
         params.insert("grid".to_string(), json!(target_id));
         params.insert("visibility".to_string(), json!(0));
@@ -204,16 +224,24 @@ pub fn upload_and_send_image(
     Ok((msg_id, send_client_id.to_string(), normal_url, thumb_url))
 }
 
-/// Streams a non-image file (PDF, ZIP, MP4, DOCX, etc., ≤ 25 MB) chunk-by-chunk with incremental MD5,
-/// waits for Zalo's WS `cmd=601 file_done` callback via `PendingFileDoneRegistry`, and sends `asyncfile/msg`.
-pub fn upload_and_send_file_streaming(
+struct UploadedCdnFile {
+    file_id: String,
+    file_url: String,
+    file_name: String,
+    ext: String,
+    total_size: usize,
+    checksum: String,
+    client_id: i64,
+}
+
+fn upload_file_to_cdn_streaming(
     agent: &ureq::Agent,
     session: &ZaloSession,
     registry: &PendingFileDoneRegistry,
     thread_type: i32,
     thread_id: &str,
     file_path: &Path,
-) -> Result<(String, String, String, String), String> {
+) -> Result<UploadedCdnFile, String> {
     let mut file = File::open(file_path).map_err(|e| format!("Không mở được tệp: {e}"))?;
     let total_size = file.metadata().map_err(|e| format!("Đọc metadata tệp lỗi: {e}"))?.len() as usize;
     if total_size == 0 {
@@ -292,18 +320,45 @@ pub fn upload_and_send_file_streaming(
         registry.wait_for(&file_id, Duration::from_secs(60))?.file_url
     };
 
+    Ok(UploadedCdnFile {
+        file_id,
+        file_url,
+        file_name,
+        ext,
+        total_size,
+        checksum,
+        client_id,
+    })
+}
+
+/// Streams a non-image file (PDF, ZIP, MP4, DOCX, etc., ≤ 25 MB) chunk-by-chunk with incremental MD5,
+/// waits for Zalo's WS `cmd=601 file_done` callback via `PendingFileDoneRegistry`, and sends `asyncfile/msg`.
+pub fn upload_and_send_file_streaming(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    registry: &PendingFileDoneRegistry,
+    thread_type: i32,
+    thread_id: &str,
+    file_path: &Path,
+) -> Result<(String, String, String, String), String> {
+    let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
+    let file_base = session.service_url("file")?;
+    let scope = if is_group { "group" } else { "message" };
+    let up = upload_file_to_cdn_streaming(agent, session, registry, thread_type, thread_id, file_path)?;
+
     let mut send_params = serde_json::Map::new();
-    send_params.insert("fileId".to_string(), json!(file_id));
-    send_params.insert("checksum".to_string(), json!(checksum));
+    send_params.insert("fileId".to_string(), json!(up.file_id));
+    send_params.insert("checksum".to_string(), json!(up.checksum));
     send_params.insert("checksumSha".to_string(), json!(""));
-    send_params.insert("extention".to_string(), json!(ext));
-    send_params.insert("totalSize".to_string(), json!(total_size));
-    send_params.insert("fileName".to_string(), json!(file_name));
-    send_params.insert("clientId".to_string(), json!(client_id));
+    send_params.insert("extention".to_string(), json!(up.ext));
+    send_params.insert("totalSize".to_string(), json!(up.total_size));
+    send_params.insert("fileName".to_string(), json!(up.file_name));
+    send_params.insert("clientId".to_string(), json!(up.client_id));
     send_params.insert("fType".to_string(), json!(1));
     send_params.insert("fileCount".to_string(), json!(0));
     send_params.insert("fdata".to_string(), json!("{}"));
-    send_params.insert("fileUrl".to_string(), json!(file_url));
+    send_params.insert("fileUrl".to_string(), json!(up.file_url));
     send_params.insert("zsource".to_string(), json!(-1));
     send_params.insert("ttl".to_string(), json!(0));
     if is_group {
@@ -316,8 +371,38 @@ pub fn upload_and_send_file_streaming(
     let send_data = call_zalo_api(agent, session, "POST", &send_url, &[("nretry", "0")], Some(&Value::Object(send_params)))?;
     let msg_id = value_to_string(send_data.get("msgId"))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| client_id.to_string());
-    Ok((msg_id, client_id.to_string(), file_url, file_name))
+        .unwrap_or_else(|| up.client_id.to_string());
+    Ok((msg_id, up.client_id.to_string(), up.file_url, up.file_name))
+}
+
+/// Uploads a recorded audio file via `asyncfile/upload` and sends it as a Zalo Voice message (`msgType = 3`).
+/// Returns `(msg_id, client_id, voice_url)`.
+pub fn upload_and_send_voice(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    registry: &PendingFileDoneRegistry,
+    thread_type: i32,
+    thread_id: &str,
+    audio_path: &Path,
+    duration_ms: u32,
+) -> Result<(String, String, String), String> {
+    let up = upload_file_to_cdn_streaming(agent, session, registry, thread_type, thread_id, audio_path)?;
+    let msg_info = json!({
+        "voiceUrl": up.file_url,
+        "m4aUrl": up.file_url,
+        "fileSize": up.total_size,
+        "duration": duration_ms,
+    });
+    let msg_id = post_single_forward_with_id(
+        agent,
+        session,
+        thread_type,
+        thread_id,
+        3,
+        &msg_info,
+        up.client_id,
+    )?;
+    Ok((msg_id, up.client_id.to_string(), up.file_url))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -593,7 +678,7 @@ pub fn forward_message(
     Ok(dst_ids.len() as i64)
 }
 
-fn post_single_forward(
+fn post_single_forward_with_id(
     agent: &ureq::Agent,
     session: &ZaloSession,
     dst_type: i32,
@@ -601,7 +686,7 @@ fn post_single_forward(
     msg_type_code: i32,
     msg_info: &Value,
     client_id: i64,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let is_group = dst_type == 1;
     let target_id = session.resolve_wire_thread_id(dst_type, raw_dst_id)?;
     let mut params = serde_json::Map::new();
@@ -621,7 +706,31 @@ fn post_single_forward(
     } else {
         format!("{}/api/message/forward", session.service_url("file")?)
     };
-    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&Value::Object(params)))?;
+    let data = call_zalo_api(agent, session, "POST", &url, &[], Some(&Value::Object(params)))?;
+    let msg_id = value_to_string(data.get("msgId"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| client_id.to_string());
+    Ok(msg_id)
+}
+
+fn post_single_forward(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    dst_type: i32,
+    raw_dst_id: &str,
+    msg_type_code: i32,
+    msg_info: &Value,
+    client_id: i64,
+) -> Result<(), String> {
+    let _ = post_single_forward_with_id(
+        agent,
+        session,
+        dst_type,
+        raw_dst_id,
+        msg_type_code,
+        msg_info,
+        client_id,
+    )?;
     Ok(())
 }
 
@@ -1196,12 +1305,36 @@ pub fn search_stickers(
     session: &ZaloSession,
     keyword: &str,
 ) -> Result<Vec<StickerItem>, String> {
+    search_sticker_or_gif(agent, session, keyword, false)
+}
+
+/// Searches animated GIFs / Guggy stickers via Zalo's `suggest/stickers` (`gif=1, guggy=1`).
+pub fn search_gifs(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    keyword: &str,
+) -> Result<Vec<StickerItem>, String> {
+    let eff = if keyword.trim().is_empty() { "haha" } else { keyword.trim() };
+    search_sticker_or_gif(agent, session, eff, true)
+}
+
+fn search_sticker_or_gif(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    keyword: &str,
+    prefer_gif: bool,
+) -> Result<Vec<StickerItem>, String> {
     if keyword.trim().is_empty() {
         return Ok(Vec::new());
     }
     let base = session.service_url("sticker")?;
     let search_url = format!("{base}/api/message/sticker/suggest/stickers");
-    let params = json!({ "keyword": keyword.trim(), "gif": 1, "guggy": 0, "imei": session.imei });
+    let params = json!({
+        "keyword": keyword.trim(),
+        "gif": 1,
+        "guggy": i32::from(prefer_gif),
+        "imei": session.imei,
+    });
     let data = match call_zalo_api(agent, session, "GET", &search_url, &[], Some(&params)) {
         Ok(d) => d,
         Err(_) => {
@@ -1210,45 +1343,60 @@ pub fn search_stickers(
         }
     };
     let mut ids: Vec<i64> = Vec::new();
-    for key in ["sugg_sticker", "sugg_guggy"] {
+    let keys: [&str; 2] = if prefer_gif {
+        ["sugg_guggy", "sugg_sticker"]
+    } else {
+        ["sugg_sticker", "sugg_guggy"]
+    };
+    for key in keys {
         if let Some(arr) = data.get(key).and_then(|v| v.as_array()) {
             for item in arr {
-                if let Some(sid) = item.get("sticker_id").and_then(|v| v.as_i64()) {
-                    ids.push(sid);
+                if let Some(sid) = item
+                    .get("sticker_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(|v| v.as_i64())
+                {
+                    if !ids.contains(&sid) {
+                        ids.push(sid);
+                    }
                 }
             }
         }
     }
-    ids.truncate(16);
+    ids.truncate(18);
     let detail_url = format!("{base}/api/message/sticker/sticker_detail");
     let mut out = Vec::new();
     for sid in ids {
         if let Ok(d) = call_zalo_api(agent, session, "GET", &detail_url, &[], Some(&json!({ "sid": sid }))) {
-            // `sticker_detail` can wrap the descriptor in a 1-element array or return an object directly.
             let item = d.as_array().and_then(|a| a.first()).unwrap_or(&d);
             let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(sid);
             let cate_id = item.get("cateId").and_then(|v| v.as_i64()).unwrap_or(0);
             let st_type = item.get("type").and_then(|v| v.as_i64()).unwrap_or(1);
-            let raw_url = item
-                .get("stickerUrl")
-                .or_else(|| item.get("stickerWebpUrl"))
-                .or_else(|| item.get("sticker_url"))
-                .or_else(|| item.get("url"))
-                .or_else(|| item.get("stickerSpriteUrl"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let sticker_url = if let Some(rest) = raw_url.strip_prefix("http://") {
-                format!("https://{rest}")
+            let raw_url = if prefer_gif {
+                item.get("stickerUrl")
+                    .or_else(|| item.get("url"))
+                    .or_else(|| item.get("stickerWebpUrl"))
+                    .or_else(|| item.get("sticker_url"))
+                    .or_else(|| item.get("stickerSpriteUrl"))
             } else {
-                raw_url.to_string()
-            };
-            out.push(StickerItem {
-                id,
-                cate_id,
-                r#type: st_type,
-                url: sticker_url,
-            });
+                item.get("stickerUrl")
+                    .or_else(|| item.get("stickerWebpUrl"))
+                    .or_else(|| item.get("sticker_url"))
+                    .or_else(|| item.get("url"))
+                    .or_else(|| item.get("stickerSpriteUrl"))
+            }
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+            let sticker_url = normalize_sticker_url(raw_url);
+            if !sticker_url.is_empty() {
+                out.push(StickerItem {
+                    id,
+                    cate_id,
+                    r#type: st_type,
+                    url: sticker_url,
+                });
+            }
         }
     }
     Ok(out)

@@ -53,6 +53,10 @@ pub enum Icon {
     Pause,
     MapPin,
     PhoneCall,
+    Screenshot,
+    Gif,
+    Important,
+    Undo,
 }
 
 /// Paints a crisp vector icon centered at `center` within a square of side `size`.
@@ -399,6 +403,43 @@ pub fn paint_icon(
             painter.line_segment([p(-4.5, -3.5), p(-3.8, 0.2)], stroke);
             painter.line_segment([p(-3.8, 0.2), p(0.0, 4.0)], stroke);
             painter.line_segment([p(0.0, 4.0), p(3.4, 4.8)], stroke);
+        }
+        Icon::Screenshot => {
+            // Dashed-style crop brackets + corner scissor cue matching Zalo PC screenshot button
+            painter.line_segment([p(-5.8, -2.0), p(-5.8, -5.8)], stroke);
+            painter.line_segment([p(-5.8, -5.8), p(-2.0, -5.8)], stroke);
+            painter.line_segment([p(2.0, -5.8), p(5.8, -5.8)], stroke);
+            painter.line_segment([p(5.8, -5.8), p(5.8, -2.0)], stroke);
+            painter.line_segment([p(-5.8, 2.0), p(-5.8, 5.8)], stroke);
+            painter.line_segment([p(-5.8, 5.8), p(-2.0, 5.8)], stroke);
+            painter.line_segment([p(2.0, 5.8), p(5.8, 5.8)], stroke);
+            painter.line_segment([p(5.8, 5.8), p(5.8, 2.0)], stroke);
+            painter.circle_stroke(center, 1.9 * s, stroke);
+        }
+        Icon::Gif => {
+            let box_r = egui::Rect::from_center_size(center, egui::vec2(13.2 * s, 9.6 * s));
+            painter.rect_stroke(box_r, 2.2 * s, stroke, egui::StrokeKind::Middle);
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                "GIF",
+                egui::FontId::proportional(6.5 * s),
+                color,
+            );
+        }
+        Icon::Important => {
+            let badge = egui::Rect::from_center_size(center, egui::vec2(11.6 * s, 11.6 * s));
+            painter.rect_stroke(badge, 3.0 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(0.0, -3.5), p(0.0, 1.1)], stroke);
+            painter.circle_filled(p(0.0, 3.6), 0.95 * s, color);
+        }
+        Icon::Undo => {
+            painter.line_segment([p(-4.6, -1.2), p(-1.5, -4.4)], stroke);
+            painter.line_segment([p(-4.6, -1.2), p(-1.5, 2.0)], stroke);
+            painter.line_segment([p(-4.6, -1.2), p(2.4, -1.2)], stroke);
+            painter.line_segment([p(2.4, -1.2), p(4.6, 1.0)], stroke);
+            painter.line_segment([p(4.6, 1.0), p(4.6, 3.6)], stroke);
+            painter.line_segment([p(4.6, 3.6), p(1.4, 3.6)], stroke);
         }
     }
 }

@@ -1473,8 +1473,23 @@ pub fn normalize_ws_message_with_aliases(
         .to_string();
     let ttl = raw.get("ttl").and_then(|v| v.as_i64()).unwrap_or(0);
 
-    let (kind, text, url, thumb, file_name, deleted, raw_json) =
+    let (kind, text, url, thumb, file_name, deleted, mut raw_json) =
         extract_content_full(raw.get("content"), &msg_type, i32::from(is_group));
+    let outer_urgency = raw
+        .get("urgency")
+        .or_else(|| raw.pointer("/properties/urgency"))
+        .or_else(|| raw.pointer("/params/urgency"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if outer_urgency == 1 || outer_urgency == 2 {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_json) {
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.entry("urgency".to_string())
+                    .or_insert_with(|| serde_json::json!(outer_urgency));
+                raw_json = parsed.to_string();
+            }
+        }
+    }
     let attachments = extract_ws_attachments(raw, &kind, &msg_type);
     let quote = raw.get("quote").and_then(|q| {
         if q.is_null() {
@@ -2134,6 +2149,16 @@ pub(crate) fn parse_rich_card_meta(
     let mut kind = raw_kind.to_string();
     let mt_lower = msg_type.to_ascii_lowercase();
     let params = serde_json::from_str::<Value>(raw_json).ok();
+    meta.urgency = params
+        .as_ref()
+        .and_then(|p| p.get("urgency").or_else(|| p.get("importance")))
+        .and_then(|v| v.as_i64())
+        .map(|u| match u {
+            1 => 1,
+            2 => 2,
+            _ => 0,
+        })
+        .unwrap_or(0);
 
     let has_card_params = params.as_ref().is_some_and(|p| {
         p.get("contactUid").is_some()

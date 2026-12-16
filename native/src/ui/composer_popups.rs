@@ -117,10 +117,11 @@ pub enum ComposerPopup {
     None,
     Emoji,
     Sticker,
+    Gif,
     More,
 }
 
-/// Narrow UI state for the composer-anchored Emoji/Sticker popover.
+/// Narrow UI state for the composer-anchored Emoji/Sticker/GIF popover.
 #[derive(Debug, Default)]
 pub struct ComposerPopupState {
     pub active: ComposerPopup,
@@ -135,6 +136,9 @@ pub struct ComposerPopupState {
     pub categories_loading: bool,
     pub selected_category_id: Option<i64>,
     pub category_cache: HashMap<i64, Vec<StickerItem>>,
+    pub gif_query: String,
+    pub gif_loading: bool,
+    pub gifs: Vec<StickerItem>,
 }
 
 impl ComposerPopupState {
@@ -142,6 +146,7 @@ impl ComposerPopupState {
     pub fn close(&mut self) {
         self.active = ComposerPopup::None;
         self.sticker_loading = false;
+        self.gif_loading = false;
     }
 
     /// Toggles `target` popup (closes if already active, opens otherwise).
@@ -175,6 +180,8 @@ pub enum ComposerPopupAction {
     SelectStickerCategory(i64),
     SearchStickers(String),
     SendSticker(StickerItem),
+    SearchGifs(String),
+    SendGif(StickerItem),
     FetchStickerImage(String),
     OpenCreatePoll,
     OpenCreateReminder,
@@ -283,12 +290,12 @@ pub fn render_composer_popover(
 
     let screen = ctx.content_rect();
     let pop_w = match state.active {
-        ComposerPopup::Sticker => 356.0_f32,
+        ComposerPopup::Sticker | ComposerPopup::Gif => 356.0_f32,
         ComposerPopup::More => 206.0_f32,
         _ => 336.0_f32,
     };
     let est_h = match state.active {
-        ComposerPopup::Sticker => 304.0_f32,
+        ComposerPopup::Sticker | ComposerPopup::Gif => 304.0_f32,
         ComposerPopup::More => if is_group { 128.0_f32 } else { 54.0_f32 },
         _ => 274.0_f32,
     };
@@ -344,7 +351,7 @@ pub fn render_composer_popover(
                         }
                         return;
                     }
-                    // Header tabs: Emoji | Sticker + close button
+                    // Header tabs: Emoji | Sticker | GIF + close button
                     ui.horizontal(|ui| {
                         if theme::underline_tab(
                             ui,
@@ -373,6 +380,25 @@ pub fn render_composer_popover(
                                 state.selected_category_id = Some(0);
                                 state.sticker_loading = true;
                                 actions.push(ComposerPopupAction::SelectStickerCategory(0));
+                            }
+                        }
+                        if theme::underline_tab(
+                            ui,
+                            p,
+                            state.active == ComposerPopup::Gif,
+                            "GIF",
+                        )
+                        .clicked()
+                        {
+                            state.active = ComposerPopup::Gif;
+                            if state.gifs.is_empty() && !state.gif_loading {
+                                state.gif_loading = true;
+                                let q = if state.gif_query.trim().is_empty() {
+                                    "haha".to_string()
+                                } else {
+                                    state.gif_query.trim().to_string()
+                                };
+                                actions.push(ComposerPopupAction::SearchGifs(q));
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -689,6 +715,116 @@ pub fn render_composer_popover(
                                     if let Some(ref stk) = picked_recent {
                                         state.push_recent_sticker(stk);
                                     }
+                                }
+                            });
+                        }
+                        ComposerPopup::Gif => {
+                            let mut trigger_gif = false;
+                            ui.horizontal(|ui| {
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut state.gif_query)
+                                        .hint_text("Tìm GIF động (haha, love, ok, wow)...")
+                                        .desired_width((ui.available_width() - 56.0).max(120.0)),
+                                );
+                                if (r.has_focus() || r.lost_focus())
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    trigger_gif = true;
+                                }
+                                if theme::primary_button(ui, p, "Tìm").clicked() {
+                                    trigger_gif = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                for kw in QUICK_STICKER_TAGS {
+                                    if theme::pill_tab(
+                                        ui,
+                                        p,
+                                        state.gif_query.eq_ignore_ascii_case(kw),
+                                        kw,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.gif_query = (*kw).to_string();
+                                        trigger_gif = true;
+                                    }
+                                }
+                            });
+                            if trigger_gif {
+                                state.gif_loading = true;
+                                let q = if state.gif_query.trim().is_empty() {
+                                    "haha".to_string()
+                                } else {
+                                    state.gif_query.trim().to_string()
+                                };
+                                actions.push(ComposerPopupAction::SearchGifs(q));
+                            }
+                            ui.add_space(6.0);
+                            egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                                if state.gif_loading {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.colored_label(p.subtext, "Đang tải GIF...");
+                                    });
+                                } else if state.gifs.is_empty() {
+                                    ui.colored_label(
+                                        p.muted,
+                                        egui::RichText::new("Nhập từ khóa để tìm GIF vui nhộn.")
+                                            .small(),
+                                    );
+                                } else {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for g in &state.gifs {
+                                            if g.url.starts_with("https://") {
+                                                visible_image_urls.insert(g.url.clone());
+                                            }
+                                            if let Some(tex) = image_cache.get(&g.url) {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::image((
+                                                            tex.id(),
+                                                            egui::vec2(72.0, 72.0),
+                                                        ))
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(ComposerPopupAction::SendGif(
+                                                        g.clone(),
+                                                    ));
+                                                    close_now = true;
+                                                }
+                                            } else {
+                                                let cooling = failed_image_urls
+                                                    .get(&g.url)
+                                                    .is_some_and(|(u, _)| Instant::now() < *u);
+                                                if g.url.starts_with("https://") && !cooling {
+                                                    actions.push(
+                                                        ComposerPopupAction::FetchStickerImage(
+                                                            g.url.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                                if ui
+                                                    .add_sized(
+                                                        [72.0, 72.0],
+                                                        egui::Button::new("GIF").fill(p.input_bg),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(ComposerPopupAction::SendGif(
+                                                        g.clone(),
+                                                    ));
+                                                    close_now = true;
+                                                }
+                                            }
+                                        }
+                                    });
                                 }
                             });
                         }

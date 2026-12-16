@@ -13,8 +13,8 @@ use crate::models::{
     AccountInfo, BackendState, BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem,
     GroupInviteItem, GroupLinkInfo, GroupMember, LabelItem, LinkPreviewMeta, MentionSpan,
     OnlineFriend, OwnProfile, PendingMemberItem, PrivacySettings, QuickMessageItem, QuoteInfo,
-    ReminderItem, SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState,
-    StickerCategory, StickerItem, ThreadDraftRecord, UiEvent,
+    ReminderItem, RichCardMeta, SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState,
+    StickerCategory, StickerItem, ThreadDraftRecord, UiEvent, VoiceCardInfo,
 };
 use crate::zalo::api::{self, account, board, friends, groups, messaging};
 use crate::zalo::auth::{build_http_agent, login_qr, login_with_cookie, QrLoginEvent, ZaloSession};
@@ -991,6 +991,20 @@ impl ZaloEngine {
         mentions: &[MentionSpan],
         quote_msg_id: Option<&str>,
     ) -> Result<ChatMessage, String> {
+        self.send_text_with_urgency_quiet(thread_type, thread_id, text, mentions, quote_msg_id, 0)
+    }
+
+    /// Sends a text message with explicit Zalo `urgency` (`0` = normal, `1` = Important, `2` = Urgent)
+    /// without emitting `UiEvent::IncomingMessage` so callers reconcile optimistically.
+    pub fn send_text_with_urgency_quiet(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        text: &str,
+        mentions: &[MentionSpan],
+        quote_msg_id: Option<&str>,
+        urgency: i32,
+    ) -> Result<ChatMessage, String> {
         let emit_incoming = false;
         let sess = self.require_session()?;
         let quote_meta = if let Some(qid) = quote_msg_id {
@@ -999,7 +1013,7 @@ impl ZaloEngine {
         } else {
             None
         };
-        let (msg_id, cli_msg_id) = messaging::send_text_message(
+        let (msg_id, cli_msg_id) = messaging::send_text_message_with_urgency(
             &self.http,
             &sess,
             thread_type,
@@ -1007,6 +1021,7 @@ impl ZaloEngine {
             text,
             mentions,
             quote_meta.as_ref(),
+            urgency,
         )?;
         let ts = chrono::Utc::now().timestamp_millis();
         let quote_info = quote_meta.map(|q| {
@@ -1025,6 +1040,11 @@ impl ZaloEngine {
                 thumb: q.thumb,
             }
         });
+        let raw_json = if urgency == 1 || urgency == 2 {
+            serde_json::json!({ "urgency": urgency }).to_string()
+        } else {
+            "{}".to_string()
+        };
         let inc = IncomingMessage {
             thread_type,
             thread_id: thread_id.to_string(),
@@ -1044,7 +1064,7 @@ impl ZaloEngine {
             attachments: Vec::new(),
             msg_type: "webchat".to_string(),
             ttl: 0,
-            raw_json: "{}".to_string(),
+            raw_json,
         };
         {
             let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
@@ -1067,6 +1087,10 @@ impl ZaloEngine {
             quote: quote_info,
             attachments: Vec::new(),
             reactions: Vec::new(),
+            rich: RichCardMeta {
+                urgency: if urgency == 1 || urgency == 2 { urgency } else { 0 },
+                ..Default::default()
+            },
             ..Default::default()
         };
         if emit_incoming {
@@ -1676,9 +1700,92 @@ impl ZaloEngine {
         messaging::fetch_sticker_category_items(&self.http, &sess, cate_id)
     }
 
+    /// Uploads and sends a recorded audio file as a Zalo voice message without emitting
+    /// `UiEvent::IncomingMessage`, returning the persisted [`ChatMessage`] for optimistic reconciliation.
+    pub fn send_voice_path_quiet(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        audio_path: &Path,
+        duration_ms: u32,
+    ) -> Result<ChatMessage, String> {
+        let sess = self.require_session()?;
+        let (msg_id, cli_msg_id, voice_url) = messaging::upload_and_send_voice(
+            &self.http,
+            &sess,
+            &self.file_done_reg,
+            thread_type,
+            thread_id,
+            audio_path,
+            duration_ms,
+        )?;
+        let ts = chrono::Utc::now().timestamp_millis();
+        let raw_json = serde_json::json!({
+            "duration": duration_ms,
+            "voiceUrl": voice_url,
+        })
+        .to_string();
+        let inc = IncomingMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id: msg_id.clone(),
+            cli_msg_id,
+            sender_id: sess.uid.clone(),
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "voice".to_string(),
+            text: "[Tin nhắn thoại]".to_string(),
+            url: voice_url.clone(),
+            thumb: String::new(),
+            file_name: String::new(),
+            deleted: false,
+            quote: None,
+            attachments: Vec::new(),
+            msg_type: "chat.voice".to_string(),
+            ttl: 0,
+            raw_json,
+        };
+        {
+            let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let _ = db.save_message(&sess.uid, &inc)?;
+        }
+        Ok(ChatMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id,
+            sender_id: sess.uid,
+            sender_name: "Bạn".to_string(),
+            ts,
+            is_self: true,
+            kind: "voice".to_string(),
+            text: "[Tin nhắn thoại]".to_string(),
+            url: voice_url,
+            thumb: String::new(),
+            file_name: String::new(),
+            deleted: false,
+            quote: None,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+            rich: RichCardMeta {
+                voice: Some(VoiceCardInfo {
+                    duration_ms: i64::from(duration_ms),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
     pub fn search_stickers(&self, keyword: &str) -> Result<Vec<StickerItem>, String> {
         let sess = self.require_session()?;
         messaging::search_stickers(&self.http, &sess, keyword)
+    }
+
+    /// Searches animated GIF / Guggy items for the composer GIF tab.
+    pub fn search_gifs(&self, keyword: &str) -> Result<Vec<StickerItem>, String> {
+        let sess = self.require_session()?;
+        messaging::search_gifs(&self.http, &sess, keyword)
     }
 
     /// Sends a sticker without emitting `UiEvent::IncomingMessage`, returning the persisted

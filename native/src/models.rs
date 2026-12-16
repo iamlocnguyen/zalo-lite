@@ -190,6 +190,8 @@ pub struct RichCardMeta {
     pub video: Option<VideoCardInfo>,
     pub location: Option<LocationCardInfo>,
     pub call_log: Option<CallLogInfo>,
+    /// Message importance flag (`0` = normal, `1` = Important, `2` = Urgent).
+    pub urgency: i32,
 }
 
 /// Aggregated reaction count pill.
@@ -289,6 +291,10 @@ pub enum FailedMediaPayload {
         caption: String,
     },
     FilePath(std::path::PathBuf),
+    VoicePath {
+        path: std::path::PathBuf,
+        duration_ms: u32,
+    },
 }
 
 /// Cached group member used for `@tag` autocomplete and sender name display.
@@ -826,6 +832,17 @@ pub enum UiEvent {
         query: String,
         items: Vec<StickerItem>,
     },
+    /// GIF items returned for the composer GIF tab.
+    GifItems(Vec<StickerItem>),
+    /// Decoded multi-frame GIF animation ready for bounded UI playback.
+    AnimatedGifLoaded {
+        gen: u64,
+        url: String,
+        size: [usize; 2],
+        frames: Vec<(Vec<u8>, u32)>,
+    },
+    /// Desktop screen capture buffer ready for the built-in screenshot crop/annotate overlay.
+    ScreenCaptured(Result<crate::win_mem::CapturedScreen, String>),
     /// Cached drafts/labels/quick-messages loaded immediately from SQLite on session restore.
     CachedStartupExtras {
         drafts: Vec<ThreadDraftRecord>,
