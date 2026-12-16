@@ -67,6 +67,7 @@ pub struct IncomingMessage {
 /// Single-connection SQLite WAL store (owned behind `Mutex<ChatStore>` by `ZaloEngine`).
 pub struct ChatStore {
     conn: Connection,
+    fts_enabled: bool,
 }
 
 impl ChatStore {
@@ -192,17 +193,25 @@ impl ChatStore {
                 friends_synced_at INTEGER NOT NULL DEFAULT 0,
                 friends_sync_complete INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS store_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT ''
+            );
             ",
         )
         .map_err(|e| format!("Init chat.db schema failed: {e}"))?;
 
-        let store = Self { conn };
+        let mut store = Self {
+            conn,
+            fts_enabled: false,
+        };
         store.run_migrations()?;
         Ok(store)
     }
 
-    /// Runs idempotent `ALTER TABLE` migrations so existing `chat.db` rows are preserved 100%.
-    fn run_migrations(&self) -> Result<(), String> {
+    /// Runs idempotent `ALTER TABLE` and FTS5 migrations so existing `chat.db` rows are preserved 100%.
+    fn run_migrations(&mut self) -> Result<(), String> {
         let msg_cols = self.table_columns("messages")?;
         if !msg_cols.contains("quote_json") {
             self.conn
@@ -226,6 +235,14 @@ impl ChatStore {
                     [],
                 )
                 .map_err(|e| format!("Migrate messages.attachments_json failed: {e}"))?;
+        }
+        if !msg_cols.contains("search_folded") {
+            self.conn
+                .execute(
+                    "ALTER TABLE messages ADD COLUMN search_folded TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| format!("Migrate messages.search_folded failed: {e}"))?;
         }
 
         let conv_cols = self.table_columns("conversations")?;
@@ -430,6 +447,87 @@ impl ChatStore {
                )",
             [],
         );
+
+        self.fts_enabled = self
+            .conn
+            .execute_batch(
+                "
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    search_folded,
+                    content='messages',
+                    content_rowid='rowid',
+                    tokenize='unicode61'
+                );
+                CREATE TRIGGER IF NOT EXISTS trg_messages_fts_ai AFTER INSERT ON messages BEGIN
+                    INSERT INTO messages_fts(rowid, search_folded)
+                    VALUES (new.rowid, CASE WHEN new.deleted = 0 THEN new.search_folded ELSE '' END);
+                END;
+                CREATE TRIGGER IF NOT EXISTS trg_messages_fts_ad AFTER DELETE ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, search_folded)
+                    VALUES ('delete', old.rowid, CASE WHEN old.deleted = 0 THEN old.search_folded ELSE '' END);
+                END;
+                CREATE TRIGGER IF NOT EXISTS trg_messages_fts_au AFTER UPDATE OF deleted, search_folded ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, search_folded)
+                    VALUES ('delete', old.rowid, CASE WHEN old.deleted = 0 THEN old.search_folded ELSE '' END);
+                    INSERT INTO messages_fts(rowid, search_folded)
+                    VALUES (new.rowid, CASE WHEN new.deleted = 0 THEN new.search_folded ELSE '' END);
+                END;
+                ",
+            )
+            .is_ok();
+
+        let fts_ver: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM store_meta WHERE key = 'fts_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if fts_ver.as_deref() != Some("1") {
+            let mut to_fill: Vec<(i64, String)> = Vec::new();
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT rowid, text, file_name, url
+                 FROM messages
+                 WHERE deleted = 0 AND search_folded = '' AND (text != '' OR file_name != '' OR url != '')",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1).unwrap_or_default(),
+                        r.get::<_, String>(2).unwrap_or_default(),
+                        r.get::<_, String>(3).unwrap_or_default(),
+                    ))
+                }) {
+                    for item in rows.flatten() {
+                        let folded = build_folded_search_text(&item.1, &item.2, &item.3);
+                        if !folded.is_empty() {
+                            to_fill.push((item.0, folded));
+                        }
+                    }
+                }
+            }
+            if !to_fill.is_empty() {
+                if let Ok(tx) = self.conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                    if let Ok(mut upd) = tx.prepare("UPDATE messages SET search_folded = ?1 WHERE rowid = ?2") {
+                        for (rid, folded) in &to_fill {
+                            let _ = upd.execute(params![folded, rid]);
+                        }
+                    }
+                    let _ = tx.commit();
+                }
+            }
+            if self.fts_enabled {
+                let _ = self.conn.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');");
+            }
+            let _ = self.conn.execute(
+                "INSERT INTO store_meta(key, value) VALUES('fts_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            );
+        }
         Ok(())
     }
 
@@ -1255,13 +1353,18 @@ fn insert_message_in_tx(
         }
     }
 
+    let search_folded = if msg.deleted {
+        String::new()
+    } else {
+        build_folded_search_text(&msg.text, &msg.file_name, &msg.url)
+    };
     let inserted = tx
         .execute(
             "INSERT OR IGNORE INTO messages
                 (account_id, thread_type, thread_id, msg_id, cli_msg_id, sender_id, sender_name,
                  ts, is_self, kind, text, url, thumb, file_name, deleted, raw_json, quote_json,
-                 msg_type, ttl, attachments_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                 msg_type, ttl, attachments_json, search_folded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 account_id,
                 msg.thread_type,
@@ -1283,6 +1386,7 @@ fn insert_message_in_tx(
                 msg.msg_type,
                 msg.ttl,
                 attachments_json,
+                search_folded,
             ],
         )
         .map_err(|e| format!("Insert message failed: {e}"))?
@@ -1804,7 +1908,7 @@ impl ChatStore {
     pub fn mark_message_deleted(&self, account_id: &str, msg_id: &str) -> Result<(), String> {
         self.conn
             .execute(
-                "UPDATE messages SET deleted = 1, text = 'Tin nhắn đã được thu hồi', url = '', thumb = ''
+                "UPDATE messages SET deleted = 1, text = 'Tin nhắn đã được thu hồi', url = '', thumb = '', search_folded = ''
                  WHERE account_id = ?1 AND msg_id = ?2",
                 params![account_id, msg_id],
             )
@@ -2154,8 +2258,78 @@ impl ChatStore {
         let min_ts = from_ts.unwrap_or(0);
         let max_ts = to_ts.unwrap_or(i64::MAX);
         let kf = kind_filter.unwrap_or("").trim();
-        // When `q` is non-empty, scan up to 15,000 recent messages in descending timestamp order and apply
-        // Vietnamese diacritic-insensitive matching in Rust, stopping as soon as `lim` hits are collected.
+        let fts_match = if self.fts_enabled && !q_folded.is_empty() {
+            sanitize_fts_query(&q_folded)
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        if let Some(fts_q) = fts_match {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT m.thread_type, m.thread_id, COALESCE(NULLIF(TRIM(c.name), ''), m.thread_id),
+                            m.msg_id, m.sender_id,
+                            CASE
+                                WHEN m.is_self = 1 THEN 'Bạn'
+                                WHEN TRIM(m.sender_name) != '' AND TRIM(m.sender_name) != m.sender_id THEN m.sender_name
+                                ELSE COALESCE(
+                                    NULLIF(TRIM(c2.name), ''),
+                                    CASE WHEN m.thread_type = 0 THEN NULLIF(TRIM(c.name), '') ELSE NULL END,
+                                    ''
+                                )
+                            END,
+                            m.ts, m.kind, m.text, m.url, m.file_name
+                     FROM messages_fts
+                     JOIN messages m ON m.rowid = messages_fts.rowid
+                     LEFT JOIN conversations c
+                       ON c.account_id = m.account_id AND c.thread_type = m.thread_type AND c.thread_id = m.thread_id
+                     LEFT JOIN conversations c2
+                       ON c2.account_id = m.account_id AND c2.thread_type = 0 AND c2.thread_id = m.sender_id
+                     WHERE messages_fts MATCH ?1
+                       AND m.account_id = ?2
+                       AND m.deleted = 0
+                       AND (?3 < 0 OR (m.thread_type = ?3 AND m.thread_id = ?4))
+                       AND (?5 = '' OR m.sender_id = ?5)
+                       AND m.ts >= ?6 AND m.ts <= ?7
+                       AND (?8 = '' OR m.kind = ?8 OR (?8 = 'file' AND m.kind IN ('file', 'video')))
+                     ORDER BY m.ts DESC
+                     LIMIT 300",
+                )
+                .map_err(|e| format!("Prepare FTS search_messages_filtered failed: {e}"))?;
+            let rows = stmt
+                .query_map(
+                    params![fts_q, account_id, tt, tid, sid, min_ts, max_ts, kf],
+                    |row| {
+                        Ok(SearchResult {
+                            thread_type: row.get(0)?,
+                            thread_id: row.get(1)?,
+                            conv_name: row.get(2)?,
+                            msg_id: row.get(3)?,
+                            sender_id: row.get(4)?,
+                            sender_name: row.get(5)?,
+                            ts: row.get(6)?,
+                            kind: row.get(7)?,
+                            text: row.get(8)?,
+                            url: row.get(9)?,
+                            file_name: row.get(10)?,
+                        })
+                    },
+                )
+                .map_err(|e| format!("Query FTS search_messages_filtered failed: {e}"))?;
+            for r in rows {
+                let item = r.map_err(|e| format!("Read FTS search row failed: {e}"))?;
+                if search_result_matches(&item, &q_folded) {
+                    out.push(item);
+                    if out.len() >= lim {
+                        break;
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        // Fallback when `q` is empty (filter-only), pure punctuation, or FTS5 is unavailable.
         let sql_limit: i64 = if q_folded.is_empty() { lim as i64 } else { 15_000 };
         let mut stmt = self
             .conn
@@ -2209,19 +2383,10 @@ impl ChatStore {
             )
             .map_err(|e| format!("Query search_messages_filtered failed: {e}"))?;
 
-        let mut out = Vec::new();
         for r in rows {
             let item = r.map_err(|e| format!("Read search row failed: {e}"))?;
-            if !q_folded.is_empty() {
-                let matched = (!item.text.is_empty()
-                    && crate::models::fold_vietnamese_ascii(&item.text).contains(&q_folded))
-                    || (!item.file_name.is_empty()
-                        && crate::models::fold_vietnamese_ascii(&item.file_name).contains(&q_folded))
-                    || (!item.url.is_empty()
-                        && crate::models::fold_vietnamese_ascii(&item.url).contains(&q_folded));
-                if !matched {
-                    continue;
-                }
+            if !q_folded.is_empty() && !search_result_matches(&item, &q_folded) {
+                continue;
             }
             out.push(item);
             if out.len() >= lim {
@@ -2580,4 +2745,46 @@ fn build_preview(kind: &str, text: &str, file_name: &str) -> String {
             }
         }
     }
+}
+
+/// Builds a compact Vietnamese-folded text corpus (`text`, `file_name`, `url`) for FTS5 indexing.
+fn build_folded_search_text(text: &str, file_name: &str, url: &str) -> String {
+    let mut combined = String::new();
+    for part in [text.trim(), file_name.trim(), url.trim()] {
+        if !part.is_empty() {
+            if !combined.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str(part);
+        }
+    }
+    if combined.is_empty() {
+        String::new()
+    } else {
+        crate::models::fold_vietnamese_ascii(&combined)
+    }
+}
+
+/// Sanitizes a folded query into safe FTS5 prefix tokens (`"tok"* AND ...`), returning `None`
+/// when no alphanumeric characters exist so callers can fall back cleanly.
+fn sanitize_fts_query(q_folded: &str) -> Option<String> {
+    let tokens: Vec<String> = q_folded
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .take(8)
+        .map(|t| format!("\"{t}\"*"))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
+fn search_result_matches(item: &SearchResult, q_folded: &str) -> bool {
+    (!item.text.is_empty() && crate::models::fold_vietnamese_ascii(&item.text).contains(q_folded))
+        || (!item.file_name.is_empty()
+            && crate::models::fold_vietnamese_ascii(&item.file_name).contains(q_folded))
+        || (!item.url.is_empty()
+            && crate::models::fold_vietnamese_ascii(&item.url).contains(q_folded))
 }

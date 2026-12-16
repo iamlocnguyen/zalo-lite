@@ -8,7 +8,8 @@ use crate::models::{
     BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem, GroupInviteItem,
     GroupLinkInfo, GroupMember, LabelItem, LinkPreviewMeta, MentionSpan, OnlineFriend, OwnProfile,
     PendingMemberItem, PrivacySettings, QuickMessageItem, ReactionCount, ReminderItem,
-    SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState, StickerItem, UiEvent,
+    SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState, StickerCategory,
+    StickerItem, UiEvent,
 };
 use crate::zalo::engine::ZaloEngine;
 
@@ -317,6 +318,14 @@ impl ApiClient {
 
     pub fn send_typing(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {
         self.engine.send_typing(thread_type, thread_id)
+    }
+
+    pub fn fetch_sticker_categories(&self) -> Result<Vec<StickerCategory>, String> {
+        self.engine.fetch_sticker_categories()
+    }
+
+    pub fn fetch_sticker_category_items(&self, cate_id: i64) -> Result<Vec<StickerItem>, String> {
+        self.engine.fetch_sticker_category_items(cate_id)
     }
 
     pub fn search_stickers(&self, keyword: &str) -> Result<Vec<StickerItem>, String> {

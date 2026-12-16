@@ -9,8 +9,12 @@ pub mod messaging;
 use std::collections::HashSet;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::models::LinkPreviewMeta;
@@ -22,8 +26,11 @@ const MAX_FILE_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MAX_LINK_HTML_BYTES: usize = 256 * 1024;
 const MAX_PREVIEW_IMG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CDN_REDIRECT_HOPS: usize = 5;
+const MEDIA_CACHE_MAX_FILES: usize = 1500;
+const MEDIA_CACHE_MAX_BYTES: u64 = 96 * 1024 * 1024;
 const ALLOWED_CDN_DOMAINS: [&str; 4] = ["zdn.vn", "zadn.vn", "zaloapp.com", "zalo.me"];
 const ALLOWED_COOKIE_DOMAINS: [&str; 1] = ["zalo.me"];
+static MEDIA_CACHE_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Sanitizes an untrusted filename by stripping path components, `..`, and control characters.
 pub fn sanitize_file_name(raw: &str) -> String {
@@ -377,6 +384,98 @@ pub fn fetch_zalo_cdn_image(
     remote_url: &str,
 ) -> Result<Vec<u8>, String> {
     fetch_zalo_cdn_bytes(agent, session, remote_url, MAX_MEDIA_DOWNLOAD_BYTES, true)
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn prune_media_cache_if_needed(media_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(media_dir) else {
+        return;
+    };
+    let mut items: Vec<(std::path::PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("img") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        items.push((path, len, mtime));
+    }
+    if items.len() <= MEDIA_CACHE_MAX_FILES && total_bytes <= MEDIA_CACHE_MAX_BYTES {
+        return;
+    }
+    // Evict oldest files first until both file count and byte budget sit comfortably below caps.
+    items.sort_by_key(|(_, _, mtime)| *mtime);
+    let target_files = (MEDIA_CACHE_MAX_FILES * 4) / 5;
+    let target_bytes = (MEDIA_CACHE_MAX_BYTES * 4) / 5;
+    let mut cur_files = items.len();
+    for (path, len, _) in items {
+        if cur_files <= target_files && total_bytes <= target_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            cur_files = cur_files.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+/// Fetches an allowed Zalo CDN image with a SHA-256 LRU disk cache under `media_dir`.
+///
+/// Rejects non-Zalo-CDN URLs before touching disk, purges corrupt cached files automatically,
+/// and enforces atomic `.part` writes with bounded disk usage (`<= 96 MB`, `<= 1500` files).
+///
+/// # Errors
+/// Returns an error if `remote_url` fails CDN allowlist checks, download fails, or image decoding check fails.
+pub fn fetch_zalo_cdn_image_cached(
+    agent: &ureq::Agent,
+    session: Option<&ZaloSession>,
+    media_dir: &Path,
+    remote_url: &str,
+) -> Result<Vec<u8>, String> {
+    if !is_allowed_zalo_cdn_url(remote_url) {
+        return Err("URL tệp không nằm trong danh sách CDN Zalo được phép".to_string());
+    }
+    let key = sha256_hex(remote_url);
+    let cache_path = media_dir.join(format!("{key}.img"));
+    if let Ok(bytes) = std::fs::read(&cache_path) {
+        if !bytes.is_empty() && bytes.len() <= MAX_MEDIA_DOWNLOAD_BYTES && image::guess_format(&bytes).is_ok() {
+            return Ok(bytes);
+        }
+        let _ = std::fs::remove_file(&cache_path);
+    }
+
+    let bytes = fetch_zalo_cdn_image(agent, session, remote_url)?;
+    if std::fs::create_dir_all(media_dir).is_ok() {
+        let part_path = media_dir.join(format!("{key}.{}.part", std::process::id()));
+        if std::fs::write(&part_path, &bytes).is_ok() {
+            if cache_path.exists() {
+                let _ = std::fs::remove_file(&cache_path);
+            }
+            if std::fs::rename(&part_path, &cache_path).is_err() {
+                let _ = std::fs::remove_file(&part_path);
+            } else if MEDIA_CACHE_WRITES.fetch_add(1, Ordering::Relaxed) % 64 == 63 {
+                prune_media_cache_if_needed(media_dir);
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 /// Downloads a general attachment (PDF, DOCX, ZIP, video, etc.) from Zalo's CDN up to 25 MB

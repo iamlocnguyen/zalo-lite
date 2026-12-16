@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use egui;
 
-use crate::models::StickerItem;
+use crate::models::{StickerCategory, StickerItem};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
 
@@ -131,6 +131,10 @@ pub struct ComposerPopupState {
     pub sticker_loading: bool,
     pub stickers: Vec<StickerItem>,
     pub recent_stickers: Vec<StickerItem>,
+    pub sticker_categories: Vec<StickerCategory>,
+    pub categories_loading: bool,
+    pub selected_category_id: Option<i64>,
+    pub category_cache: HashMap<i64, Vec<StickerItem>>,
 }
 
 impl ComposerPopupState {
@@ -167,6 +171,8 @@ impl ComposerPopupState {
 /// Typed actions emitted from the composer popover back to `ZaloLiteApp`.
 pub enum ComposerPopupAction {
     InsertEmoji(String),
+    LoadStickerCategories,
+    SelectStickerCategory(i64),
     SearchStickers(String),
     SendSticker(StickerItem),
     FetchStickerImage(String),
@@ -359,12 +365,14 @@ pub fn render_composer_popover(
                         .clicked()
                         {
                             state.active = ComposerPopup::Sticker;
+                            if state.sticker_categories.is_empty() && !state.categories_loading {
+                                state.categories_loading = true;
+                                actions.push(ComposerPopupAction::LoadStickerCategories);
+                            }
                             if state.stickers.is_empty() && !state.sticker_loading {
-                                state.sticker_query = "hello".to_string();
+                                state.selected_category_id = Some(0);
                                 state.sticker_loading = true;
-                                actions.push(ComposerPopupAction::SearchStickers(
-                                    "hello".to_string(),
-                                ));
+                                actions.push(ComposerPopupAction::SelectStickerCategory(0));
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -482,6 +490,10 @@ pub fn render_composer_popover(
                             }
                         }
                         ComposerPopup::Sticker => {
+                            if state.sticker_categories.is_empty() && !state.categories_loading {
+                                state.categories_loading = true;
+                                actions.push(ComposerPopupAction::LoadStickerCategories);
+                            }
                             let mut trigger_search = false;
                             ui.horizontal(|ui| {
                                 let r = ui.add(
@@ -498,13 +510,50 @@ pub fn render_composer_popover(
                                     trigger_search = true;
                                 }
                             });
+                            if !state.sticker_categories.is_empty() {
+                                ui.add_space(4.0);
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("sticker_pack_tabs")
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let cats = state.sticker_categories.clone();
+                                            for cat in cats {
+                                                let selected = state.selected_category_id == Some(cat.id);
+                                                if theme::pill_tab(
+                                                    ui,
+                                                    p,
+                                                    selected,
+                                                    &cat.name,
+                                                )
+                                                .clicked()
+                                                {
+                                                    state.selected_category_id = Some(cat.id);
+                                                    state.sticker_query.clear();
+                                                    if let Some(cached) = state.category_cache.get(&cat.id) {
+                                                        state.stickers = cached.clone();
+                                                        state.sticker_loading = false;
+                                                    } else {
+                                                        state.sticker_loading = true;
+                                                        actions.push(
+                                                            ComposerPopupAction::SelectStickerCategory(
+                                                                cat.id,
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
+                            }
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 for &tag in QUICK_STICKER_TAGS {
                                     if theme::pill_tab(
                                         ui,
                                         p,
-                                        state.sticker_query.trim().eq_ignore_ascii_case(tag),
+                                        state.selected_category_id.is_none()
+                                            && state.sticker_query.trim().eq_ignore_ascii_case(tag),
                                         tag,
                                     )
                                     .clicked()
@@ -517,6 +566,7 @@ pub fn render_composer_popover(
                             if trigger_search {
                                 let kw = state.sticker_query.trim().to_string();
                                 if !kw.is_empty() {
+                                    state.selected_category_id = None;
                                     state.sticker_loading = true;
                                     actions.push(ComposerPopupAction::SearchStickers(kw));
                                 }

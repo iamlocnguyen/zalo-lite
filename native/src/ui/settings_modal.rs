@@ -9,9 +9,12 @@ use egui;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Profile,
+    General,
+    Appearance,
+    Notifications,
     Privacy,
     QuickMessages,
-    System,
+    SyncAndUpdate,
 }
 
 pub struct SettingsModalState {
@@ -56,6 +59,7 @@ pub enum SettingsAction {
     SyncAllMessages,
     RefreshLabels,
     ToggleNotifSound(bool),
+    TogglePriorityOtherSplit(bool),
     ChangeTheme(ThemeMode),
     UpdateUtilityPrefs {
         show_link_preview: bool,
@@ -109,44 +113,90 @@ pub fn render_settings_modal(
 
     let mut open = state.open;
     let close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    egui::Window::new("Tài khoản & Cài đặt Zalo Lite")
+    egui::Window::new("Cài đặt Zalo Lite")
         .order(egui::Order::Foreground)
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(516.0)
+        .default_width(648.0)
         .show(ctx, |ui| {
-            // Keep navigation tabs pinned above ScrollArea so switching tabs never shifts tab positions.
-            ui.horizontal_wrapped(|ui| {
-                for (tab, lbl) in [
-                    (SettingsTab::Profile, "Hồ sơ & QR"),
-                    (SettingsTab::Privacy, "Quyền riêng tư"),
-                    (SettingsTab::QuickMessages, "Tin nhắn nhanh (/)"),
-                    (SettingsTab::System, "Hệ thống"),
-                ] {
-                    if theme::pill_tab(ui, p, state.tab == tab, lbl).clicked() {
-                        state.tab = tab;
-                        match tab {
-                            SettingsTab::Profile => actions.push(SettingsAction::LoadProfileAndQr),
-                            SettingsTab::Privacy => actions.push(SettingsAction::LoadPrivacy),
-                            SettingsTab::QuickMessages => {
-                                actions.push(SettingsAction::LoadQuickMessages)
+            ui.set_min_width(580.0);
+            ui.horizontal(|ui| {
+                // Left category rail (matching official Zalo PC 2-column Settings layout)
+                egui::Frame::NONE
+                    .fill(if p.is_dark { p.sidebar } else { p.elevated })
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(168.0);
+                        ui.set_min_height(412.0);
+                        for (tab, lbl) in [
+                            (SettingsTab::Profile, "Tài khoản & QR"),
+                            (SettingsTab::General, "Cài đặt chung"),
+                            (SettingsTab::Appearance, "Giao diện"),
+                            (SettingsTab::Notifications, "Thông báo"),
+                            (SettingsTab::Privacy, "Quyền riêng tư"),
+                            (SettingsTab::QuickMessages, "Tin nhắn nhanh (/)"),
+                            (SettingsTab::SyncAndUpdate, "Đồng bộ & Cập nhật"),
+                        ] {
+                            let selected = state.tab == tab;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 34.0),
+                                egui::Sense::click(),
+                            );
+                            let bg = if selected {
+                                p.row_active
+                            } else if resp.hovered() {
+                                p.row_hover
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            if bg != egui::Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, 6.0, bg);
                             }
-                            SettingsTab::System => {}
+                            if selected {
+                                let bar = egui::Rect::from_min_size(
+                                    egui::pos2(rect.left() + 2.0, rect.top() + 7.0),
+                                    egui::vec2(3.0, rect.height() - 14.0),
+                                );
+                                ui.painter().rect_filled(bar, 1.5, p.primary);
+                            }
+                            ui.painter().text(
+                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                lbl,
+                                egui::FontId::proportional(13.2),
+                                if selected { p.primary } else { p.text },
+                            );
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                state.tab = tab;
+                                match tab {
+                                    SettingsTab::Profile => {
+                                        actions.push(SettingsAction::LoadProfileAndQr)
+                                    }
+                                    SettingsTab::Privacy => actions.push(SettingsAction::LoadPrivacy),
+                                    SettingsTab::QuickMessages => {
+                                        actions.push(SettingsAction::LoadQuickMessages)
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(6.0);
+                    });
 
-            egui::ScrollArea::vertical()
-                .min_scrolled_height(390.0)
-                .max_height(420.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
+                ui.add_space(10.0);
+
+                ui.vertical(|ui| {
+                    ui.set_min_width(420.0);
+                    egui::ScrollArea::vertical()
+                        .min_scrolled_height(412.0)
+                        .max_height(430.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
             match state.tab {
                 SettingsTab::Profile => {
                     if let Some(prof) = &state.profile {
@@ -418,7 +468,77 @@ pub fn render_settings_modal(
                         }
                     });
                 }
-                SettingsTab::System => {
+                SettingsTab::General => {
+                    ui.label(
+                        egui::RichText::new("Danh sách hội thoại")
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    theme::card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let mut split = ui_prefs.priority_other_split;
+                        if theme::toggle_switch(
+                            ui,
+                            p,
+                            &mut split,
+                            "Chia mục Ưu tiên và Khác (chuẩn Zalo PC)",
+                        )
+                        .changed()
+                        {
+                            actions.push(SettingsAction::TogglePriorityOtherSplit(split));
+                        }
+                        ui.colored_label(
+                            p.subtext,
+                            egui::RichText::new(
+                                "Tách riêng trò chuyện từ người lạ sang mục Khác để tập trung hơn.",
+                            )
+                            .small(),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Tiện ích khi soạn tin")
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    theme::card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let mut link_prev = ui_prefs.show_link_preview;
+                        let mut at_sug = ui_prefs.show_at_suggest;
+                        let mut stk_sug = ui_prefs.show_sticker_suggest;
+                        let c1 = theme::toggle_switch(
+                            ui,
+                            p,
+                            &mut link_prev,
+                            "Hiện xem trước Link khi dán/nhập URL",
+                        )
+                        .changed();
+                        let c2 = theme::toggle_switch(
+                            ui,
+                            p,
+                            &mut at_sug,
+                            "Hiện gợi ý nhắc tên @ và @All khi gõ @",
+                        )
+                        .changed();
+                        let c3 = theme::toggle_switch(
+                            ui,
+                            p,
+                            &mut stk_sug,
+                            "Hiện gợi ý Sticker phù hợp",
+                        )
+                        .changed();
+                        if c1 || c2 || c3 {
+                            actions.push(SettingsAction::UpdateUtilityPrefs {
+                                show_link_preview: link_prev,
+                                show_at_suggest: at_sug,
+                                show_sticker_suggest: stk_sug,
+                            });
+                        }
+                    });
+                }
+                SettingsTab::Appearance => {
                     ui.label(
                         egui::RichText::new("Cài đặt giao diện")
                             .strong()
@@ -430,9 +550,9 @@ pub fn render_settings_modal(
                             let selected = theme_mode == mode;
                             let is_dark_card = mode == ThemeMode::Dark;
                             let card_bg = if is_dark_card {
-                                egui::Color32::from_rgb(28, 34, 44)
+                                egui::Color32::from_rgb(0x16, 0x19, 0x1D)
                             } else {
-                                egui::Color32::from_rgb(241, 245, 251)
+                                egui::Color32::from_rgb(0xE2, 0xE9, 0xF1)
                             };
                             let card_stroke = if selected {
                                 egui::Stroke::new(2.0_f32, p.primary)
@@ -441,7 +561,7 @@ pub fn render_settings_modal(
                             };
                             ui.vertical(|ui| {
                                 let (preview_r, resp) = ui.allocate_exact_size(
-                                    egui::vec2(124.0, 62.0),
+                                    egui::vec2(142.0, 70.0),
                                     egui::Sense::click(),
                                 );
                                 ui.painter().rect(
@@ -451,25 +571,45 @@ pub fn render_settings_modal(
                                     card_stroke,
                                     egui::StrokeKind::Inside,
                                 );
-                                // Miniature chat bubble preview inside card
+                                let rail_r = egui::Rect::from_min_size(
+                                    preview_r.min + egui::vec2(2.0, 2.0),
+                                    egui::vec2(14.0, preview_r.height() - 4.0),
+                                );
+                                ui.painter().rect_filled(
+                                    rail_r,
+                                    4.0,
+                                    if is_dark_card {
+                                        egui::Color32::from_rgb(0x12, 0x14, 0x16)
+                                    } else {
+                                        egui::Color32::from_rgb(0x00, 0x5A, 0xE0)
+                                    },
+                                );
                                 let b1 = egui::Rect::from_min_size(
-                                    preview_r.min + egui::vec2(14.0, 14.0),
-                                    egui::vec2(52.0, 14.0),
+                                    preview_r.min + egui::vec2(24.0, 16.0),
+                                    egui::vec2(54.0, 14.0),
                                 );
                                 let b2 = egui::Rect::from_min_size(
-                                    preview_r.min + egui::vec2(62.0, 34.0),
-                                    egui::vec2(48.0, 14.0),
+                                    preview_r.min + egui::vec2(72.0, 38.0),
+                                    egui::vec2(54.0, 14.0),
                                 );
                                 ui.painter().rect_filled(
                                     b1,
                                     4.0,
                                     if is_dark_card {
-                                        egui::Color32::from_rgb(55, 64, 78)
+                                        egui::Color32::from_rgb(0x28, 0x2D, 0x33)
                                     } else {
                                         egui::Color32::WHITE
                                     },
                                 );
-                                ui.painter().rect_filled(b2, 4.0, p.primary);
+                                ui.painter().rect_filled(
+                                    b2,
+                                    4.0,
+                                    if is_dark_card {
+                                        egui::Color32::from_rgb(0x1F, 0x34, 0x4D)
+                                    } else {
+                                        egui::Color32::from_rgb(0xE5, 0xF1, 0xFF)
+                                    },
+                                );
                                 if resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
@@ -477,57 +617,47 @@ pub fn render_settings_modal(
                                 {
                                     actions.push(SettingsAction::ChangeTheme(mode));
                                 }
-                                ui.add_space(3.0);
+                                ui.add_space(4.0);
                                 if ui.radio(selected, mode.label()).clicked() && !selected {
                                     actions.push(SettingsAction::ChangeTheme(mode));
                                 }
                             });
-                            ui.add_space(10.0);
+                            ui.add_space(12.0);
                         }
                     });
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new("Tiện ích khi soạn tin")
-                            .strong()
-                            .color(p.text),
-                    );
-                    ui.add_space(4.0);
-                    let mut link_prev = ui_prefs.show_link_preview;
-                    let mut at_sug = ui_prefs.show_at_suggest;
-                    let mut stk_sug = ui_prefs.show_sticker_suggest;
-                    let c1 = ui
-                        .checkbox(&mut link_prev, "Hiện gợi ý xem trước Link khi dán/nhập URL")
-                        .changed();
-                    let c2 = ui
-                        .checkbox(&mut at_sug, "Hiện gợi ý nhắc tên @ và @All khi gõ @")
-                        .changed();
-                    let c3 = ui
-                        .checkbox(&mut stk_sug, "Hiện gợi ý Sticker phù hợp")
-                        .changed();
-                    if c1 || c2 || c3 {
-                        actions.push(SettingsAction::UpdateUtilityPrefs {
-                            show_link_preview: link_prev,
-                            show_at_suggest: at_sug,
-                            show_sticker_suggest: stk_sug,
-                        });
-                    }
-                    ui.add_space(10.0);
+                }
+                SettingsTab::Notifications => {
                     ui.label(
                         egui::RichText::new("Thông báo & Âm thanh")
                             .strong()
                             .color(p.text),
                     );
-                    ui.add_space(4.0);
-                    let mut muted = mute_notif_sound;
-                    if ui
-                        .checkbox(&mut muted, "Tắt âm báo tin nhắn mới (MessageBeep)")
+                    ui.add_space(6.0);
+                    theme::card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let mut sound_on = !mute_notif_sound;
+                        if theme::toggle_switch(
+                            ui,
+                            p,
+                            &mut sound_on,
+                            "Phát âm thanh khi có tin nhắn mới",
+                        )
                         .changed()
-                    {
-                        actions.push(SettingsAction::ToggleNotifSound(muted));
-                    }
-                    ui.add_space(10.0);
+                        {
+                            actions.push(SettingsAction::ToggleNotifSound(!sound_on));
+                        }
+                        ui.colored_label(
+                            p.subtext,
+                            egui::RichText::new(
+                                "Thông báo desktop hiện khi cửa sổ đang ẩn hoặc không tập trung.",
+                            )
+                            .small(),
+                        );
+                    });
+                }
+                SettingsTab::SyncAndUpdate => {
                     ui.label(
-                        egui::RichText::new("Đồng bộ & Dữ liệu")
+                        egui::RichText::new("Đồng bộ tin nhắn & dữ liệu")
                             .strong()
                             .color(p.text),
                     );
@@ -543,9 +673,9 @@ pub fn render_settings_modal(
                             actions.push(SettingsAction::RefreshLabels);
                         }
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.label(
-                        egui::RichText::new("Cập nhật ứng dụng")
+                        egui::RichText::new("Phiên bản & Cập nhật")
                             .strong()
                             .color(p.text),
                     );
@@ -677,7 +807,7 @@ pub fn render_settings_modal(
                             });
                         }
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.separator();
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -690,6 +820,8 @@ pub fn render_settings_modal(
                     });
                 }
             }
+            });
+                });
             });
         });
 

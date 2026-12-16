@@ -1193,7 +1193,7 @@ pub fn render_chat_feed(
                         (p.peer_bubble, p.peer_border)
                     };
                     if is_highlighted && !borderless_media {
-                        bubble_bg = lerp_color(bubble_bg, p.primary_soft, 0.75 * highlight_mix);
+                        bubble_bg = lerp_color(bubble_bg, p.jump_highlight_bg, 0.9 * highlight_mix);
                         bubble_border = lerp_color(bubble_border, p.primary, highlight_mix);
                     } else if is_batch_selected && !borderless_media {
                         bubble_bg = lerp_color(bubble_bg, p.primary_soft, 0.55);
@@ -1221,6 +1221,16 @@ pub fn render_chat_feed(
                                 },
                                 bubble_border,
                             ))
+                            .shadow(egui::Shadow {
+                                offset: [0, 1],
+                                blur: 2,
+                                spread: 0,
+                                color: egui::Color32::from_black_alpha(if p.is_dark {
+                                    65
+                                } else {
+                                    18
+                                }),
+                            })
                             .corner_radius(bubble_rounding(meta.pos, m.is_self))
                             .inner_margin(egui::Margin::symmetric(12, 8))
                     };
@@ -1844,44 +1854,118 @@ pub fn render_chat_feed(
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            egui::Frame::NONE
-                                .fill(p.status_pill_bg)
-                                .corner_radius(10.0)
-                                .inner_margin(egui::Margin::symmetric(8, 2))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let (icon, label, tint) = if is_seen {
-                                            (
-                                                Icon::DoubleCheck,
-                                                if feed.thread_type == 1 && !seen_uids.is_empty() {
-                                                    format!("{} người đã xem", seen_uids.len())
-                                                } else {
-                                                    "Đã xem".to_string()
-                                                },
-                                                egui::Color32::from_rgb(147, 197, 253),
-                                            )
-                                        } else if is_delivered {
-                                            (
-                                                Icon::DoubleCheck,
-                                                "Đã nhận".to_string(),
-                                                egui::Color32::from_rgb(225, 230, 240),
-                                            )
+                            if is_seen {
+                                let mut seen_avatars: Vec<(String, String)> = Vec::new();
+                                if feed.thread_type == 0 {
+                                    if !feed.peer_avatar_url.is_empty() || !feed.thread_name.is_empty() {
+                                        seen_avatars.push((
+                                            feed.thread_name.to_string(),
+                                            feed.peer_avatar_url.to_string(),
+                                        ));
+                                    }
+                                } else {
+                                    for uid in seen_uids.iter().take(3) {
+                                        let av_url = feed
+                                            .conversations
+                                            .iter()
+                                            .find(|cv| cv.thread_type == 0 && cv.thread_id == *uid)
+                                            .map(|cv| cv.avatar_url.clone())
+                                            .unwrap_or_default();
+                                        let disp = feed
+                                            .group_members
+                                            .and_then(|gms| gms.iter().find(|gm| gm.user_id == *uid))
+                                            .map(|gm| gm.display_name.clone())
+                                            .filter(|n| !n.trim().is_empty())
+                                            .unwrap_or_else(|| uid.clone());
+                                        seen_avatars.push((disp, av_url));
+                                    }
+                                }
+                                if !seen_avatars.is_empty() {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (disp, av_url) in seen_avatars.iter().rev() {
+                                        if !av_url.is_empty()
+                                            && !feed.avatar_cache.contains_key(av_url)
+                                            && queued_avatars.insert(av_url.clone())
+                                        {
+                                            actions.push(ChatFeedAction::FetchAvatar(av_url.clone()));
+                                        }
+                                        let tex = if av_url.is_empty() {
+                                            None
                                         } else {
-                                            (
-                                                Icon::Check,
-                                                "Đã gửi".to_string(),
-                                                egui::Color32::from_rgb(200, 206, 218),
-                                            )
+                                            feed.avatar_cache.get(av_url)
                                         };
-                                        let (ir, _) = ui.allocate_exact_size(
-                                            egui::vec2(12.0, 11.0),
-                                            egui::Sense::hover(),
+                                        theme::draw_avatar_ex(
+                                            ui,
+                                            p,
+                                            disp,
+                                            15.0,
+                                            false,
+                                            false,
+                                            tex,
+                                            None,
                                         );
-                                        icons::paint_icon(ui.painter(), ir.center(), 10.5, icon, tint);
-                                        ui.colored_label(tint, egui::RichText::new(label).size(10.5));
+                                    }
+                                    if feed.thread_type == 1 && seen_uids.len() > 3 {
+                                        ui.colored_label(
+                                            p.subtext,
+                                            egui::RichText::new(format!(
+                                                "+{}",
+                                                seen_uids.len() - 3
+                                            ))
+                                            .size(10.0),
+                                        );
+                                    }
+                                } else {
+                                    egui::Frame::NONE
+                                        .fill(p.status_pill_bg)
+                                        .corner_radius(10.0)
+                                        .inner_margin(egui::Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.colored_label(
+                                                egui::Color32::WHITE,
+                                                egui::RichText::new("Đã xem").size(10.5),
+                                            );
+                                        });
+                                }
+                            } else {
+                                egui::Frame::NONE
+                                    .fill(p.status_pill_bg)
+                                    .corner_radius(10.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let (icon, label, tint) = if is_delivered {
+                                                (
+                                                    Icon::DoubleCheck,
+                                                    "Đã nhận".to_string(),
+                                                    egui::Color32::from_rgb(225, 230, 240),
+                                                )
+                                            } else {
+                                                (
+                                                    Icon::Check,
+                                                    "Đã gửi".to_string(),
+                                                    egui::Color32::from_rgb(200, 206, 218),
+                                                )
+                                            };
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                egui::vec2(12.0, 11.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            icons::paint_icon(
+                                                ui.painter(),
+                                                ir.center(),
+                                                10.5,
+                                                icon,
+                                                tint,
+                                            );
+                                            ui.colored_label(
+                                                tint,
+                                                egui::RichText::new(label).size(10.5),
+                                            );
+                                        });
                                     });
-                                });
+                            }
                         });
                     });
                 }

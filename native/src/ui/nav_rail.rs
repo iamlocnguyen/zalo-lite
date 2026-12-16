@@ -220,9 +220,13 @@ fn rail_icon_button(
     }
 
     let icon_color = if selected || resp.hovered() {
-        egui::Color32::WHITE
+        if p.is_dark {
+            egui::Color32::from_rgb(0xDF, 0xE2, 0xE7)
+        } else {
+            egui::Color32::WHITE
+        }
     } else if p.is_dark {
-        egui::Color32::from_rgb(190, 196, 206)
+        egui::Color32::from_rgb(0x8C, 0x99, 0xAB)
     } else {
         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 225)
     };

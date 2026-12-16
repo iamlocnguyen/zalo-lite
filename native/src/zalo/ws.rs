@@ -1027,8 +1027,20 @@ fn handle_binary_frame(
                             .unwrap_or("");
                         if act != "join_reject" {
                             let _ = ui_tx.send(UiEvent::ContactsSynced);
+                            let gid = value_to_string(
+                                ctrl.pointer("/content/data/gid")
+                                    .or_else(|| ctrl.pointer("/content/data/groupId"))
+                                    .or_else(|| ctrl.pointer("/content/gid")),
+                            )
+                            .unwrap_or_default();
+                            if !gid.is_empty() {
+                                let _ = ui_tx.send(UiEvent::GroupBoardChanged { group_id: gid });
+                            }
                             ctx.request_repaint();
                         }
+                    } else if matches!(act_type, "friend" | "friend_request" | "profile" | "my_settings" | "pin" | "conversation") {
+                        let _ = ui_tx.send(UiEvent::ContactsSynced);
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -1239,13 +1251,23 @@ fn process_ws_message_list(
                 Ok(true) => {
                     saved_count += 1;
                     let chat_msg = incoming_to_chat_message(&inc);
+                    let is_board_event = is_group
+                        && (chat_msg.kind == "poll"
+                            || chat_msg.kind == "system"
+                            || inc.msg_type.eq_ignore_ascii_case("group.poll"));
                     if is_live_msg {
                         maybe_toast_notification(&chat_msg, shared_notify);
                     }
+                    let thread_id_for_board = chat_msg.thread_id.clone();
                     let _ = ui_tx.send(UiEvent::IncomingMessage {
                         message: chat_msg,
                         live: is_live_msg,
                     });
+                    if is_board_event && is_live_msg {
+                        let _ = ui_tx.send(UiEvent::GroupBoardChanged {
+                            group_id: thread_id_for_board,
+                        });
+                    }
                     ctx.request_repaint();
                 }
                 Ok(false) => {}

@@ -104,8 +104,8 @@ struct PendingConfirm {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConvFilter {
-    All,
-    Unread,
+    Priority,
+    Other,
     Archived,
 }
 
@@ -558,6 +558,7 @@ struct ZaloLiteApp {
     // Phase 1 & 2 Modular UI state (4-Zone Zalo PC Layout)
     active_nav: ActiveNav,
     conv_filter: ConvFilter,
+    conv_unread_only: bool,
     selected_label_id: Option<i64>,
     selected_label_ids: HashSet<i64>,
     filter_strangers_only: bool,
@@ -866,7 +867,8 @@ impl ZaloLiteApp {
             toast_id: 0,
             toast_target: None,
             active_nav: ActiveNav::Messages,
-            conv_filter: ConvFilter::All,
+            conv_filter: ConvFilter::Priority,
+            conv_unread_only: false,
             selected_label_id: None,
             selected_label_ids: HashSet::new(),
             filter_strangers_only: false,
@@ -2349,6 +2351,28 @@ impl ZaloLiteApp {
                 UiEvent::Stickers(list) => {
                     self.composer_popup.stickers = list;
                     self.composer_popup.sticker_loading = false;
+                }
+                UiEvent::StickerCategories(cats) => {
+                    self.composer_popup.sticker_categories = cats;
+                    self.composer_popup.categories_loading = false;
+                }
+                UiEvent::StickerCategoryItems { cate_id, items } => {
+                    self.composer_popup.category_cache.insert(cate_id, items.clone());
+                    if self.composer_popup.selected_category_id == Some(cate_id) {
+                        self.composer_popup.stickers = items;
+                        self.composer_popup.sticker_loading = false;
+                    }
+                }
+                UiEvent::GroupBoardChanged { group_id } => {
+                    if let Some((1, ref tid, _)) = self.active_thread {
+                        if tid == &group_id {
+                            self.spawn_task(ctx, move |api, tx| {
+                                if let Ok(items) = api.get_group_board(&group_id) {
+                                    let _ = tx.send(UiEvent::GroupBoard(items));
+                                }
+                            });
+                        }
+                    }
                 }
                 UiEvent::AvatarLoaded { url, size, rgba } => {
                     self.avatar_loading.remove(&url);
@@ -4200,7 +4224,7 @@ impl ZaloLiteApp {
                     }
                 }
 
-                // Official Zalo PC Underline Filter Bar OR 4-Tab Global Search Bar when searching
+                // Official Zalo PC Underline Filter Bar ("Ưu tiên | Khác") OR 4-Tab Global Search Bar when searching
                 if !q_trimmed.is_empty() {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -4211,40 +4235,89 @@ impl ZaloLiteApp {
                         }
                     });
                 } else {
+                    let other_unread: i32 = self
+                        .conversations
+                        .iter()
+                        .filter(|c| !c.archived && !c.pinned && c.is_confirmed_stranger(&own_uid) && !c.muted)
+                        .map(|c| c.unread_count.max(0))
+                        .sum();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let no_label_filters = self.selected_label_ids.is_empty()
                             && self.selected_label_id.is_none()
-                            && !self.filter_strangers_only;
-                        if theme::underline_tab(
-                            ui,
-                            &p,
-                            self.conv_filter == ConvFilter::All
-                                && no_label_filters
-                                && !self.stranger_folder_open,
-                            "Tất cả",
-                        )
-                        .clicked()
-                        {
-                            self.conv_filter = ConvFilter::All;
-                            self.selected_label_id = None;
-                            self.selected_label_ids.clear();
-                            self.filter_strangers_only = false;
-                            self.stranger_folder_open = false;
-                        }
-                        if theme::underline_tab(
-                            ui,
-                            &p,
-                            self.conv_filter == ConvFilter::Unread && !self.stranger_folder_open,
-                            "Chưa đọc",
-                        )
-                        .clicked()
-                        {
-                            self.conv_filter = ConvFilter::Unread;
-                            self.selected_label_id = None;
-                            self.selected_label_ids.clear();
-                            self.filter_strangers_only = false;
-                            self.stranger_folder_open = false;
+                            && !self.filter_strangers_only
+                            && !self.conv_unread_only;
+                        if self.ui_prefs.priority_other_split {
+                            if theme::underline_tab(
+                                ui,
+                                &p,
+                                self.conv_filter == ConvFilter::Priority
+                                    && no_label_filters
+                                    && !self.stranger_folder_open,
+                                "Ưu tiên",
+                            )
+                            .clicked()
+                            {
+                                self.conv_filter = ConvFilter::Priority;
+                                self.conv_unread_only = false;
+                                self.selected_label_id = None;
+                                self.selected_label_ids.clear();
+                                self.filter_strangers_only = false;
+                                self.stranger_folder_open = false;
+                            }
+                            let other_lbl = if other_unread > 0 {
+                                format!("Khác ({other_unread})")
+                            } else {
+                                "Khác".to_string()
+                            };
+                            if theme::underline_tab(
+                                ui,
+                                &p,
+                                self.conv_filter == ConvFilter::Other && !self.stranger_folder_open,
+                                &other_lbl,
+                            )
+                            .clicked()
+                            {
+                                self.conv_filter = ConvFilter::Other;
+                                self.conv_unread_only = false;
+                                self.selected_label_id = None;
+                                self.selected_label_ids.clear();
+                                self.filter_strangers_only = false;
+                                self.stranger_folder_open = false;
+                            }
+                        } else {
+                            if theme::underline_tab(
+                                ui,
+                                &p,
+                                self.conv_filter == ConvFilter::Priority
+                                    && no_label_filters
+                                    && !self.stranger_folder_open,
+                                "Tất cả",
+                            )
+                            .clicked()
+                            {
+                                self.conv_filter = ConvFilter::Priority;
+                                self.conv_unread_only = false;
+                                self.selected_label_id = None;
+                                self.selected_label_ids.clear();
+                                self.filter_strangers_only = false;
+                                self.stranger_folder_open = false;
+                            }
+                            if theme::underline_tab(
+                                ui,
+                                &p,
+                                self.conv_unread_only && !self.stranger_folder_open,
+                                "Chưa đọc",
+                            )
+                            .clicked()
+                            {
+                                self.conv_filter = ConvFilter::Priority;
+                                self.conv_unread_only = true;
+                                self.selected_label_id = None;
+                                self.selected_label_ids.clear();
+                                self.filter_strangers_only = false;
+                                self.stranger_folder_open = false;
+                            }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let more_resp = icons::icon_button(
@@ -4274,16 +4347,17 @@ impl ZaloLiteApp {
                                     ui.close();
                                 }
                                 let arch_toggle_lbl = if self.conv_filter == ConvFilter::Archived {
-                                    "Quay lại Tất cả hội thoại"
+                                    "Quay lại Ưu tiên"
                                 } else {
                                     "Hội thoại đã lưu trữ"
                                 };
                                 if ui.button(arch_toggle_lbl).clicked() {
                                     self.conv_filter = if self.conv_filter == ConvFilter::Archived {
-                                        ConvFilter::All
+                                        ConvFilter::Priority
                                     } else {
                                         ConvFilter::Archived
                                     };
+                                    self.conv_unread_only = false;
                                     self.selected_label_id = None;
                                     self.selected_label_ids.clear();
                                     self.filter_strangers_only = false;
@@ -4337,16 +4411,22 @@ impl ZaloLiteApp {
                                 ui.separator();
                                 if ui.button("Cài đặt & Giao diện").clicked() {
                                     self.settings_modal.open = true;
-                                    self.settings_modal.tab = SettingsTab::System;
+                                    self.settings_modal.tab = SettingsTab::Appearance;
                                     ui.close();
                                 }
                             });
 
-                            let active_label_count =
-                                self.selected_label_ids.len() + usize::from(self.filter_strangers_only);
-                            let lbl_text = if active_label_count == 1 && self.filter_strangers_only {
+                            let active_label_count = self.selected_label_ids.len()
+                                + usize::from(self.filter_strangers_only)
+                                + usize::from(self.conv_unread_only);
+                            let lbl_text = if active_label_count == 1 && self.conv_unread_only {
+                                "Chưa đọc ▾".to_string()
+                            } else if active_label_count == 1 && self.filter_strangers_only {
                                 "Người lạ ▾".to_string()
-                            } else if self.selected_label_ids.len() == 1 && !self.filter_strangers_only {
+                            } else if self.selected_label_ids.len() == 1
+                                && !self.filter_strangers_only
+                                && !self.conv_unread_only
+                            {
                                 let only_id = *self.selected_label_ids.iter().next().unwrap();
                                 self.labels
                                     .iter()
@@ -4374,10 +4454,20 @@ impl ZaloLiteApp {
                                         if active_label_count > 0
                                             && ui.button("Xóa tất cả bộ lọc").clicked()
                                         {
+                                            self.conv_unread_only = false;
                                             self.selected_label_id = None;
                                             self.selected_label_ids.clear();
                                             self.filter_strangers_only = false;
                                             ui.close();
+                                        }
+                                        if ui
+                                            .checkbox(
+                                                &mut self.conv_unread_only,
+                                                "Chỉ hiện tin chưa đọc",
+                                            )
+                                            .changed()
+                                        {
+                                            self.stranger_folder_open = false;
                                         }
                                         if ui
                                             .checkbox(
@@ -4386,7 +4476,7 @@ impl ZaloLiteApp {
                                             )
                                             .changed()
                                         {
-                                            self.conv_filter = ConvFilter::All;
+                                            self.conv_filter = ConvFilter::Priority;
                                             self.stranger_folder_open = false;
                                         }
                                         if !self.labels.is_empty() {
@@ -4405,7 +4495,7 @@ impl ZaloLiteApp {
                                                         .iter()
                                                         .next()
                                                         .copied();
-                                                    self.conv_filter = ConvFilter::All;
+                                                    self.conv_filter = ConvFilter::Priority;
                                                     self.stranger_folder_open = false;
                                                 }
                                             }
@@ -4442,7 +4532,7 @@ impl ZaloLiteApp {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if theme::ghost_button(ui, &p, "Thoát").clicked() {
-                                self.conv_filter = ConvFilter::All;
+                                self.conv_filter = ConvFilter::Priority;
                             }
                         });
                     });
@@ -4535,7 +4625,9 @@ impl ZaloLiteApp {
                                     .min(sidebar_inner_w - 10.0)
                                     .max(180.0);
                                 let now_ms = chrono::Utc::now().timestamp_millis();
-                                let fold_strangers = self.conv_filter == ConvFilter::All
+                                let fold_strangers = !self.ui_prefs.priority_other_split
+                                    && self.conv_filter == ConvFilter::Priority
+                                    && !self.conv_unread_only
                                     && q.is_empty()
                                     && label_threads.is_none()
                                     && !self.filter_strangers_only
@@ -4563,6 +4655,9 @@ impl ZaloLiteApp {
                                     if !show_conv_matches {
                                         break;
                                     }
+                                    if self.conv_unread_only && c.unread_count <= 0 {
+                                        continue;
+                                    }
                                     if self.filter_strangers_only
                                         && (c.archived || !c.is_confirmed_stranger(&own_uid))
                                     {
@@ -4574,13 +4669,24 @@ impl ZaloLiteApp {
                                         }
                                     } else {
                                         match self.conv_filter {
-                                            ConvFilter::All => {
+                                            ConvFilter::Priority => {
                                                 if c.archived {
                                                     continue;
                                                 }
+                                                if self.ui_prefs.priority_other_split
+                                                    && q.is_empty()
+                                                    && !self.filter_strangers_only
+                                                    && !c.pinned
+                                                    && c.is_confirmed_stranger(&own_uid)
+                                                {
+                                                    continue;
+                                                }
                                             }
-                                            ConvFilter::Unread => {
-                                                if c.archived || c.unread_count <= 0 {
+                                            ConvFilter::Other => {
+                                                if c.archived
+                                                    || c.pinned
+                                                    || !c.is_confirmed_stranger(&own_uid)
+                                                {
                                                     continue;
                                                 }
                                             }
@@ -6703,23 +6809,36 @@ impl ZaloLiteApp {
                         .clicked()
                         {
                             self.composer_popup.toggle(ComposerPopup::Sticker);
-                            if self.composer_popup.active == ComposerPopup::Sticker
-                                && self.composer_popup.stickers.is_empty()
-                                && !self.composer_popup.sticker_loading
-                            {
-                                self.composer_popup.sticker_query = "hello".to_string();
-                                self.composer_popup.sticker_loading = true;
-                                self.spawn_task(ctx, move |api, tx| {
-                                    match api.search_stickers("hello") {
-                                        Ok(list) => {
-                                            let _ = tx.send(UiEvent::Stickers(list));
+                            if self.composer_popup.active == ComposerPopup::Sticker {
+                                if self.composer_popup.sticker_categories.is_empty()
+                                    && !self.composer_popup.categories_loading
+                                {
+                                    self.composer_popup.categories_loading = true;
+                                    self.spawn_task(ctx, |api, tx| {
+                                        let cats = api.fetch_sticker_categories().unwrap_or_default();
+                                        let _ = tx.send(UiEvent::StickerCategories(cats));
+                                    });
+                                }
+                                if self.composer_popup.stickers.is_empty()
+                                    && !self.composer_popup.sticker_loading
+                                {
+                                    self.composer_popup.selected_category_id = Some(0);
+                                    self.composer_popup.sticker_loading = true;
+                                    self.spawn_task(ctx, move |api, tx| {
+                                        match api.fetch_sticker_category_items(0) {
+                                            Ok(list) => {
+                                                let _ = tx.send(UiEvent::StickerCategoryItems {
+                                                    cate_id: 0,
+                                                    items: list,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let _ = tx.send(UiEvent::Stickers(Vec::new()));
+                                                let _ = tx.send(UiEvent::Toast(e));
+                                            }
                                         }
-                                        Err(e) => {
-                                            let _ = tx.send(UiEvent::Stickers(Vec::new()));
-                                            let _ = tx.send(UiEvent::Toast(e));
-                                        }
-                                    }
-                                });
+                                    });
+                                }
                             }
                         }
                         if icons::icon_button(
@@ -7195,6 +7314,28 @@ impl ZaloLiteApp {
             match pa {
                 ComposerPopupAction::InsertEmoji(em) => {
                     self.insert_text_at_composer_cursor(ctx, &em);
+                }
+                ComposerPopupAction::LoadStickerCategories => {
+                    self.spawn_task(ctx, |api, tx| {
+                        let cats = api.fetch_sticker_categories().unwrap_or_default();
+                        let _ = tx.send(UiEvent::StickerCategories(cats));
+                    });
+                }
+                ComposerPopupAction::SelectStickerCategory(cid) => {
+                    self.spawn_task(ctx, move |api, tx| {
+                        match api.fetch_sticker_category_items(cid) {
+                            Ok(list) => {
+                                let _ = tx.send(UiEvent::StickerCategoryItems {
+                                    cate_id: cid,
+                                    items: list,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Stickers(Vec::new()));
+                                let _ = tx.send(UiEvent::Toast(e));
+                            }
+                        }
+                    });
                 }
                 ComposerPopupAction::SearchStickers(kw) => {
                     self.spawn_task(ctx, move |api, tx| match api.search_stickers(&kw) {
@@ -9510,7 +9651,7 @@ impl ZaloLiteApp {
                 }
                 NavRailAction::OpenSettings => {
                     self.settings_modal.open = true;
-                    self.settings_modal.tab = SettingsTab::System;
+                    self.settings_modal.tab = SettingsTab::General;
                 }
             }
         }
@@ -9846,6 +9987,23 @@ impl ZaloLiteApp {
                             "Đã tắt âm báo tin nhắn mới."
                         } else {
                             "Đã bật âm báo tin nhắn mới."
+                        });
+                    }
+                }
+                SettingsAction::TogglePriorityOtherSplit(split) => {
+                    self.ui_prefs.priority_other_split = split;
+                    if !split && self.conv_filter == ConvFilter::Other {
+                        self.conv_filter = ConvFilter::Priority;
+                    }
+                    if let Err(e) =
+                        theme::save_ui_prefs(&zalo::dpapi::data_dir(), &self.ui_prefs)
+                    {
+                        self.toast(e);
+                    } else {
+                        self.toast(if split {
+                            "Đã bật chia mục Ưu tiên và Khác."
+                        } else {
+                            "Đã chuyển về chế độ Tất cả / Chưa đọc."
                         });
                     }
                 }
@@ -10977,6 +11135,23 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
                             cloud_acc,
                         )
                         .is_none();
+                    let mut m_fts = base_media.clone();
+                    m_fts.msg_id = "__sc_fts_1__".into();
+                    m_fts.ts = 1_765_600_999_500;
+                    m_fts.text = "Báo cáo tài chính quý 4".into();
+                    let _ = store.save_synced_batch(cloud_acc, &[(1, "__selfcheck_gid__".into(), 1_765_600_999_500)], &[m_fts]);
+                    let fts_match_ok = store
+                        .search_messages(cloud_acc, "bao cao tai chinh", None, None, 20)
+                        .map(|hits| hits.iter().any(|h| h.msg_id == "__sc_fts_1__"))
+                        .unwrap_or(false)
+                        && store
+                            .search_messages(cloud_acc, "\"bao* (cao): -quy", None, None, 20)
+                            .is_ok();
+                    let _ = store.mark_message_deleted(cloud_acc, "__sc_fts_1__");
+                    let fts_deleted_ok = store
+                        .search_messages(cloud_acc, "bao cao tai chinh", None, None, 20)
+                        .map(|hits| !hits.iter().any(|h| h.msg_id == "__sc_fts_1__"))
+                        .unwrap_or(false);
                     let self_cloud_ok = cloud_bad_rejected
                         && cloud_created
                         && cloud_name_ok
@@ -10984,7 +11159,9 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
                         && cloud_isolated
                         && ws_self_cloud_ok
                         && multi_attach_ok
-                        && sync_az_ok;
+                        && sync_az_ok
+                        && fts_match_ok
+                        && fts_deleted_ok;
                     store.checkpoint_truncate();
                     let _ = std::fs::remove_file(&tmp_db);
                     if first_ins == 1
@@ -11268,6 +11445,53 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
         let file_ssrf_ok =
             zalo::api::fetch_zalo_cdn_file(&ureq::Agent::new(), None, "http://127.0.0.1/secret.pdf")
                 .is_err();
+        let disk_cache_ok = {
+            let cache_dir = std::env::temp_dir().join(format!("zalo_media_check_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            let bad_rejected = zalo::api::fetch_zalo_cdn_image_cached(
+                &ureq::Agent::new(),
+                None,
+                &cache_dir,
+                "http://127.0.0.1/secret.png",
+            )
+            .is_err()
+                && !cache_dir.exists();
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let test_url = "https://f1-zpg-r.zdn.vn/__selfcheck_cached__.png";
+            let png_1x1: &[u8] = &[
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+                0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+                0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+                0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+                0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+            ];
+            let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+            sha2::Digest::update(&mut hasher, test_url.as_bytes());
+            let hex: String = sha2::Digest::finalize(hasher)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let cached_file = cache_dir.join(format!("{hex}.img"));
+            let _ = std::fs::write(&cached_file, png_1x1);
+            let cache_hit_ok = zalo::api::fetch_zalo_cdn_image_cached(
+                &ureq::Agent::new(),
+                None,
+                &cache_dir,
+                test_url,
+            )
+            .map(|b| b == png_1x1)
+            .unwrap_or(false);
+            let _ = std::fs::write(&cached_file, b"corrupt-bytes");
+            let _ = zalo::api::fetch_zalo_cdn_image_cached(
+                &ureq::Agent::new(),
+                None,
+                &cache_dir,
+                test_url,
+            );
+            let corrupt_purged = !cached_file.exists();
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            bad_rejected && cache_hit_ok && corrupt_purged
+        };
         let picked_mentions = vec![("u1".to_string(), "@Nguyễn Văn A".to_string())];
         let inline_trigger_ok = matches!(
             composer_popups::detect_inline_trigger("Chào @nguy gửi sau", "Chào @nguy".len(), true, &[], None),
@@ -11304,6 +11528,7 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
             && cursor_ok
             && grid_ok
             && file_ssrf_ok
+            && disk_cache_ok
             && inline_trigger_ok
             && highlight_match_ok
         {

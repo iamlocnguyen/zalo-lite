@@ -771,6 +771,225 @@ pub fn set_auto_delete_remote(
 }
 
 /// Searches stickers by keyword (`getStickers` + `getStickersDetail`).
+fn normalize_sticker_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_sticker_item_value(item: &Value, fallback_id: i64, fallback_cate: i64) -> Option<StickerItem> {
+    let id = item
+        .get("id")
+        .or_else(|| item.get("stickerId"))
+        .or_else(|| item.get("sticker_id"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(fallback_id);
+    if id <= 0 {
+        return None;
+    }
+    let cate_id = item
+        .get("cateId")
+        .or_else(|| item.get("cate_id"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(fallback_cate);
+    let st_type = item.get("type").and_then(|v| v.as_i64()).unwrap_or(1);
+    let raw_url = item
+        .get("stickerUrl")
+        .or_else(|| item.get("stickerWebpUrl"))
+        .or_else(|| item.get("sticker_url"))
+        .or_else(|| item.get("url"))
+        .or_else(|| item.get("stickerSpriteUrl"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let url = normalize_sticker_url(raw_url);
+    if url.is_empty() {
+        return None;
+    }
+    Some(StickerItem {
+        id,
+        cate_id,
+        r#type: st_type,
+        url,
+    })
+}
+
+fn collect_sticker_categories(
+    val: &Value,
+    out: &mut Vec<crate::models::StickerCategory>,
+    seen: &mut std::collections::HashSet<i64>,
+) {
+    let lists = [
+        val.as_array(),
+        val.get("list").and_then(|v| v.as_array()),
+        val.get("cates").and_then(|v| v.as_array()),
+        val.get("categories").and_then(|v| v.as_array()),
+        val.get("data").and_then(|v| v.as_array()),
+    ];
+    for arr in lists.into_iter().flatten() {
+        for item in arr {
+            let id = item
+                .get("id")
+                .or_else(|| item.get("cateId"))
+                .or_else(|| item.get("cate_id"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if id <= 0 || !seen.insert(id) {
+                continue;
+            }
+            let name = item
+                .get("name")
+                .or_else(|| item.get("cateName"))
+                .or_else(|| item.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Bộ Sticker")
+                .trim()
+                .to_string();
+            let icon = item
+                .get("iconUrl")
+                .or_else(|| item.get("icon_url"))
+                .or_else(|| item.get("thumbUrl"))
+                .or_else(|| item.get("icon"))
+                .and_then(|v| v.as_str())
+                .map(normalize_sticker_url)
+                .unwrap_or_default();
+            out.push(crate::models::StickerCategory {
+                id,
+                name,
+                icon_url: icon,
+            });
+            if out.len() >= 16 {
+                return;
+            }
+        }
+    }
+}
+
+/// Fetches available sticker packs (`category/list/v2` + personalized packs) for the composer picker.
+pub fn fetch_sticker_categories(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+) -> Result<Vec<crate::models::StickerCategory>, String> {
+    let base = session.service_url("sticker")?;
+    let mut out = vec![crate::models::StickerCategory {
+        id: 0,
+        name: "Đề xuất".to_string(),
+        icon_url: String::new(),
+    }];
+    let mut seen = std::collections::HashSet::from([0_i64]);
+
+    let pers_url = format!("{base}/api/message/sticker/personalized/list");
+    if let Ok(d) = call_zalo_api(agent, session, "GET", &pers_url, &[], Some(&json!({ "imei": session.imei }))) {
+        collect_sticker_categories(&d, &mut out, &mut seen);
+    }
+    if out.len() < 16 {
+        let v2_url = format!("{base}/api/message/sticker/category/list/v2");
+        let list_res = call_zalo_api(agent, session, "GET", &v2_url, &[], None).or_else(|_| {
+            let v1_url = format!("{base}/api/message/sticker/category/list");
+            call_zalo_api(agent, session, "GET", &v1_url, &[], None)
+        });
+        if let Ok(d) = list_res {
+            collect_sticker_categories(&d, &mut out, &mut seen);
+        }
+    }
+    Ok(out)
+}
+
+/// Fetches stickers belonging to `cate_id` (`0` = recommended/trending stickers).
+pub fn fetch_sticker_category_items(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    cate_id: i64,
+) -> Result<Vec<StickerItem>, String> {
+    if cate_id <= 0 {
+        let base = session.service_url("sticker")?;
+        let rec_url = format!("{base}/api/message/sticker/recommended");
+        if let Ok(d) = call_zalo_api(agent, session, "GET", &rec_url, &[], None) {
+            let mut items = Vec::new();
+            for arr in [
+                d.as_array(),
+                d.get("list").and_then(|v| v.as_array()),
+                d.get("stickers").and_then(|v| v.as_array()),
+                d.get("data").and_then(|v| v.as_array()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for raw in arr {
+                    if let Some(st) = parse_sticker_item_value(raw, 0, 0) {
+                        items.push(st);
+                        if items.len() >= 24 {
+                            return Ok(items);
+                        }
+                    }
+                }
+            }
+            if !items.is_empty() {
+                return Ok(items);
+            }
+        }
+        return search_stickers(agent, session, "hello");
+    }
+
+    let base = session.service_url("sticker")?;
+    let detail_url = format!("{base}/api/message/sticker/category/sticker_detail");
+    let data = match call_zalo_api(
+        agent,
+        session,
+        "GET",
+        &detail_url,
+        &[],
+        Some(&json!({ "cid": cate_id.to_string() })),
+    ) {
+        Ok(d) => d,
+        Err(_) => {
+            let fallback_url = format!("{base}/api/message/sticker/category/detail");
+            call_zalo_api(agent, session, "GET", &fallback_url, &[], Some(&json!({ "cid": cate_id })))?
+        }
+    };
+
+    let mut out = Vec::new();
+    let mut pending_ids = Vec::new();
+    for arr in [
+        data.as_array(),
+        data.get("list").and_then(|v| v.as_array()),
+        data.get("stickers").and_then(|v| v.as_array()),
+        data.get("stickerList").and_then(|v| v.as_array()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for raw in arr {
+            if let Some(st) = parse_sticker_item_value(raw, 0, cate_id) {
+                out.push(st);
+            } else if let Some(sid) = raw
+                .as_i64()
+                .or_else(|| raw.get("id").and_then(|v| v.as_i64()))
+                .or_else(|| raw.get("stickerId").and_then(|v| v.as_i64()))
+            {
+                pending_ids.push(sid);
+            }
+            if out.len() >= 24 {
+                return Ok(out);
+            }
+        }
+    }
+    if out.is_empty() && !pending_ids.is_empty() {
+        let item_url = format!("{base}/api/message/sticker/sticker_detail");
+        for sid in pending_ids.into_iter().take(20) {
+            if let Ok(d) = call_zalo_api(agent, session, "GET", &item_url, &[], Some(&json!({ "sid": sid }))) {
+                let item = d.as_array().and_then(|a| a.first()).unwrap_or(&d);
+                if let Some(st) = parse_sticker_item_value(item, sid, cate_id) {
+                    out.push(st);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn search_stickers(
     agent: &ureq::Agent,
     session: &ZaloSession,

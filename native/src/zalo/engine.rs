@@ -13,7 +13,7 @@ use crate::models::{
     GroupInviteItem, GroupLinkInfo, GroupMember, LabelItem, LinkPreviewMeta, MentionSpan,
     OnlineFriend, OwnProfile, PendingMemberItem, PrivacySettings, QuickMessageItem, QuoteInfo,
     ReminderItem, SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState,
-    StickerItem, UiEvent,
+    StickerCategory, StickerItem, UiEvent,
 };
 use crate::zalo::api::{self, account, board, friends, groups, messaging};
 use crate::zalo::auth::{build_http_agent, login_qr, login_with_cookie, QrLoginEvent, ZaloSession};
@@ -44,6 +44,7 @@ pub struct ZaloEngine {
     pub store: Arc<Mutex<ChatStore>>,
     pub file_done_reg: PendingFileDoneRegistry,
     ws_hub: WsCommandHub,
+    media_dir: PathBuf,
     session_path: PathBuf,
     session: Arc<RwLock<Option<ZaloSession>>>,
     account: Arc<RwLock<Option<AccountInfo>>>,
@@ -65,6 +66,7 @@ impl ZaloEngine {
     /// and configuring the Windows Schannel HTTP agent.
     pub fn new() -> Result<Arc<Self>, String> {
         let dir = data_dir();
+        let media_dir = dir.join("media");
         let db_path = dir.join("chat.db");
         let session_path = dir.join("session.enc");
         let store = ChatStore::open(&db_path)?;
@@ -75,6 +77,7 @@ impl ZaloEngine {
             store: Arc::new(Mutex::new(store)),
             file_done_reg: PendingFileDoneRegistry::new(),
             ws_hub: WsCommandHub::new(),
+            media_dir,
             session_path,
             session: Arc::new(RwLock::new(None)),
             account: Arc::new(RwLock::new(None)),
@@ -1218,7 +1221,7 @@ impl ZaloEngine {
 
     pub fn fetch_image_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
         let sess = self.session.read().ok().and_then(|g| g.clone());
-        api::fetch_zalo_cdn_image(&self.http, sess.as_ref(), remote_url)
+        api::fetch_zalo_cdn_image_cached(&self.http, sess.as_ref(), &self.media_dir, remote_url)
     }
 
     /// Downloads an attachment file up to 25 MB from an allowed Zalo CDN URL.
@@ -1419,6 +1422,16 @@ impl ZaloEngine {
             });
         }
         Ok(count)
+    }
+
+    pub fn fetch_sticker_categories(&self) -> Result<Vec<StickerCategory>, String> {
+        let sess = self.require_session()?;
+        messaging::fetch_sticker_categories(&self.http, &sess)
+    }
+
+    pub fn fetch_sticker_category_items(&self, cate_id: i64) -> Result<Vec<StickerItem>, String> {
+        let sess = self.require_session()?;
+        messaging::fetch_sticker_category_items(&self.http, &sess, cate_id)
     }
 
     pub fn search_stickers(&self, keyword: &str) -> Result<Vec<StickerItem>, String> {

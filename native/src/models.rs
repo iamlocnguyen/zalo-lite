@@ -319,6 +319,18 @@ pub struct StickerItem {
     pub url: String,
 }
 
+/// Sticker pack category metadata returned by Zalo's sticker catalog endpoints.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerCategory {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub icon_url: String,
+}
+
 /// Shared media/file/link row returned by `GET /api/conversations/media` (from SQLite).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -586,6 +598,14 @@ pub enum UiEvent {
     },
     SearchResults(Vec<SearchResult>),
     Stickers(Vec<StickerItem>),
+    StickerCategories(Vec<StickerCategory>),
+    StickerCategoryItems {
+        cate_id: i64,
+        items: Vec<StickerItem>,
+    },
+    GroupBoardChanged {
+        group_id: String,
+    },
     ImageLoaded {
         gen: u64,
         url: String,
