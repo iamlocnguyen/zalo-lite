@@ -86,6 +86,9 @@ pub struct ThemePalette {
     pub is_dark: bool,
     pub nav_blue: egui::Color32,
     pub nav_blue_active: egui::Color32,
+    pub nav_rail_bg: egui::Color32,
+    pub nav_rail_active: egui::Color32,
+    pub nav_rail_hover: egui::Color32,
     pub auth_bg: egui::Color32,
     pub bg_canvas: egui::Color32,
     pub sidebar: egui::Color32,
@@ -122,6 +125,7 @@ pub struct ThemePalette {
     pub modal_backdrop: egui::Color32,
     pub code_bg: egui::Color32,
     pub search_hit_bg: egui::Color32,
+    pub status_pill_bg: egui::Color32,
 }
 
 /// Official Zalo PC / Zalo Web Light Mode palette.
@@ -129,6 +133,9 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     is_dark: false,
     nav_blue: egui::Color32::from_rgb(0, 104, 255),
     nav_blue_active: egui::Color32::from_rgb(0, 82, 204),
+    nav_rail_bg: egui::Color32::from_rgb(0, 104, 255),
+    nav_rail_active: egui::Color32::from_rgb(0, 82, 204),
+    nav_rail_hover: egui::Color32::from_rgb(36, 125, 255),
     auth_bg: egui::Color32::from_rgb(232, 243, 255),
     bg_canvas: egui::Color32::from_rgb(226, 233, 242),
     sidebar: egui::Color32::from_rgb(255, 255, 255),
@@ -165,49 +172,54 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     modal_backdrop: egui::Color32::from_black_alpha(95),
     code_bg: egui::Color32::from_rgb(236, 240, 246),
     search_hit_bg: egui::Color32::from_rgb(254, 240, 138),
+    status_pill_bg: egui::Color32::from_rgb(122, 136, 156),
 };
 
-/// Zalo Lite Dark Mode palette.
+/// Official Zalo PC 26.x Dark Mode palette (neutral charcoal rail & canvas, muted slate outgoing bubbles).
 pub const ZALO_DARK: ThemePalette = ThemePalette {
     is_dark: true,
     nav_blue: egui::Color32::from_rgb(0, 104, 255),
-    nav_blue_active: egui::Color32::from_rgb(0, 78, 196),
-    auth_bg: egui::Color32::from_rgb(16, 22, 32),
-    bg_canvas: egui::Color32::from_rgb(15, 20, 28),
-    sidebar: egui::Color32::from_rgb(22, 30, 42),
-    surface: egui::Color32::from_rgb(26, 35, 49),
-    elevated: egui::Color32::from_rgb(34, 45, 62),
-    input_bg: egui::Color32::from_rgb(32, 42, 58),
-    row_active: egui::Color32::from_rgb(22, 42, 74),
-    row_hover: egui::Color32::from_rgb(31, 41, 56),
-    border: egui::Color32::from_rgb(47, 61, 82),
-    border_soft: egui::Color32::from_rgb(37, 49, 67),
-    text: egui::Color32::from_rgb(241, 245, 249),
-    subtext: egui::Color32::from_rgb(156, 170, 190),
-    muted: egui::Color32::from_rgb(138, 152, 173),
+    nav_blue_active: egui::Color32::from_rgb(0, 82, 204),
+    nav_rail_bg: egui::Color32::from_rgb(33, 35, 39),
+    nav_rail_active: egui::Color32::from_rgb(53, 56, 63),
+    nav_rail_hover: egui::Color32::from_rgb(45, 48, 55),
+    auth_bg: egui::Color32::from_rgb(24, 26, 30),
+    bg_canvas: egui::Color32::from_rgb(24, 25, 28),
+    sidebar: egui::Color32::from_rgb(33, 35, 39),
+    surface: egui::Color32::from_rgb(36, 38, 43),
+    elevated: egui::Color32::from_rgb(46, 49, 55),
+    input_bg: egui::Color32::from_rgb(46, 49, 55),
+    row_active: egui::Color32::from_rgb(38, 57, 82),
+    row_hover: egui::Color32::from_rgb(43, 46, 52),
+    border: egui::Color32::from_rgb(52, 55, 62),
+    border_soft: egui::Color32::from_rgb(45, 48, 54),
+    text: egui::Color32::from_rgb(236, 239, 244),
+    subtext: egui::Color32::from_rgb(160, 166, 178),
+    muted: egui::Color32::from_rgb(126, 132, 144),
     primary: egui::Color32::from_rgb(59, 146, 255),
-    primary_soft: egui::Color32::from_rgb(22, 42, 74),
-    selection_bg: egui::Color32::from_rgb(36, 98, 182),
-    self_bubble: egui::Color32::from_rgb(20, 72, 146),
-    self_border: egui::Color32::from_rgb(36, 98, 182),
-    peer_bubble: egui::Color32::from_rgb(30, 41, 56),
-    peer_border: egui::Color32::from_rgb(45, 60, 80),
-    date_pill_bg: egui::Color32::from_rgb(28, 37, 52),
-    date_pill_text: egui::Color32::from_rgb(156, 170, 190),
-    quote_bg: egui::Color32::from_rgb(19, 43, 76),
-    reaction_bg: egui::Color32::from_rgb(26, 35, 49),
-    reaction_border: egui::Color32::from_rgb(47, 61, 82),
+    primary_soft: egui::Color32::from_rgb(30, 54, 86),
+    selection_bg: egui::Color32::from_rgb(42, 92, 164),
+    self_bubble: egui::Color32::from_rgb(38, 57, 82),
+    self_border: egui::Color32::from_rgb(52, 74, 105),
+    peer_bubble: egui::Color32::from_rgb(42, 45, 51),
+    peer_border: egui::Color32::from_rgb(56, 60, 68),
+    date_pill_bg: egui::Color32::from_rgb(44, 47, 53),
+    date_pill_text: egui::Color32::from_rgb(165, 172, 184),
+    quote_bg: egui::Color32::from_rgb(31, 47, 68),
+    reaction_bg: egui::Color32::from_rgb(42, 45, 51),
+    reaction_border: egui::Color32::from_rgb(58, 62, 70),
     online: egui::Color32::from_rgb(34, 197, 94),
     warn: egui::Color32::from_rgb(245, 158, 11),
     warn_bg: egui::Color32::from_rgb(51, 38, 16),
     warn_border: egui::Color32::from_rgb(112, 78, 22),
-    badge: egui::Color32::from_rgb(239, 68, 68),
+    badge: egui::Color32::from_rgb(220, 46, 46),
     danger: egui::Color32::from_rgb(248, 113, 113),
     danger_bg: egui::Color32::from_rgb(63, 29, 35),
     danger_border: egui::Color32::from_rgb(127, 29, 29),
-    modal_backdrop: egui::Color32::from_black_alpha(120),
-    code_bg: egui::Color32::from_rgb(19, 26, 36),
+    modal_backdrop: egui::Color32::from_black_alpha(125),
+    code_bg: egui::Color32::from_rgb(28, 31, 36),
     search_hit_bg: egui::Color32::from_rgb(133, 96, 14),
+    status_pill_bg: egui::Color32::from_rgb(44, 47, 53),
 };
 
 /// Returns the `ThemePalette` corresponding to `mode`.
@@ -335,12 +347,12 @@ pub fn draw_avatar_ex(
     let painter = ui.painter();
 
     if is_cloud {
-        painter.circle_filled(rect.center(), size * 0.5, p.nav_blue);
+        painter.circle_filled(rect.center(), size * 0.5, egui::Color32::from_rgb(27, 116, 228));
         crate::ui::icons::paint_icon(
             painter,
             rect.center(),
-            size * 0.52,
-            crate::ui::icons::Icon::Cloud,
+            size * 0.48,
+            crate::ui::icons::Icon::Folder,
             egui::Color32::WHITE,
         );
         return resp;
@@ -396,6 +408,76 @@ pub fn draw_avatar_ex(
             .circle_filled(dot_pos, dot_r, if is_on { p.online } else { p.muted });
     }
     resp
+}
+
+/// Draws a Zalo PC style group avatar: uses `tex` if present, otherwise a 2x2 mini-avatar
+/// collage from cached `member_texs` (or initial circle fallback) with a compact member count pill.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_group_avatar(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    name: &str,
+    size: f32,
+    tex: Option<&egui::TextureHandle>,
+    member_texs: &[&egui::TextureHandle],
+    member_count: i32,
+) -> egui::Response {
+    if tex.is_none() && !member_texs.is_empty() {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+        let mini_sz = size * 0.48;
+        let offsets = match member_texs.len() {
+            1 => vec![egui::vec2(0.0, 0.0)],
+            2 => vec![
+                egui::vec2(-size * 0.21, -size * 0.14),
+                egui::vec2(size * 0.21, size * 0.14),
+            ],
+            3 => vec![
+                egui::vec2(0.0, -size * 0.23),
+                egui::vec2(-size * 0.22, size * 0.17),
+                egui::vec2(size * 0.22, size * 0.17),
+            ],
+            _ => vec![
+                egui::vec2(-size * 0.21, -size * 0.21),
+                egui::vec2(size * 0.21, -size * 0.21),
+                egui::vec2(-size * 0.21, size * 0.21),
+                egui::vec2(size * 0.21, size * 0.21),
+            ],
+        };
+        for (i, t) in member_texs.iter().take(4).enumerate() {
+            let c = rect.center() + offsets[i];
+            let m_rect = egui::Rect::from_center_size(c, egui::vec2(mini_sz, mini_sz));
+            ui.painter().circle_filled(c, mini_sz * 0.5 + 1.0, p.sidebar);
+            ui.put(
+                m_rect,
+                egui::Image::new((t.id(), m_rect.size())).corner_radius(mini_sz * 0.5),
+            );
+        }
+        if member_count > 0 {
+            let cnt_txt = if member_count > 99 {
+                "99+".to_string()
+            } else {
+                member_count.to_string()
+            };
+            let badge_pos = egui::pos2(rect.right() - 8.0, rect.bottom() - 7.0);
+            let badge_rect = egui::Rect::from_center_size(badge_pos, egui::vec2(19.0, 14.0));
+            ui.painter().rect_filled(badge_rect, 7.0, p.elevated);
+            ui.painter().rect_stroke(
+                badge_rect,
+                7.0,
+                egui::Stroke::new(1.0_f32, p.sidebar),
+                egui::StrokeKind::Outside,
+            );
+            ui.painter().text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                cnt_txt,
+                egui::FontId::proportional(9.5),
+                p.text,
+            );
+        }
+        return resp;
+    }
+    draw_avatar_ex(ui, p, name, size, true, false, tex, None)
 }
 
 /// Primary Zalo Blue CTA button.

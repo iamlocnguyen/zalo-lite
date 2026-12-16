@@ -4,8 +4,8 @@
 //! - Group Board (interactive vote/lock polls, notes, reminders)
 //! - 1:1 Friend actions (alias, unfriend, block/unblock) & Conversation settings (archive, auto-delete, delete history)
 use crate::models::{
-    BoardItem, Conversation, GroupLinkInfo, GroupMember, PendingMemberItem, ReminderItem,
-    SharedMediaItem,
+    BoardItem, ChatMessage, Conversation, GroupLinkInfo, GroupMember, PendingMemberItem,
+    ReminderItem, SharedMediaItem,
 };
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
@@ -55,6 +55,11 @@ pub struct DrawerState {
     pub alias_input: String,
     pub confirm_danger: Option<String>, // "delete_chat" | "leave" | "disperse"
     pub link_copied_until: Option<Instant>,
+    pub editing_name: bool,
+    pub sec_media_open: bool,
+    pub sec_files_open: bool,
+    pub sec_links_open: bool,
+    pub sec_security_open: bool,
 }
 
 impl Default for DrawerState {
@@ -76,6 +81,11 @@ impl Default for DrawerState {
             alias_input: String::new(),
             confirm_danger: None,
             link_copied_until: None,
+            editing_name: false,
+            sec_media_open: true,
+            sec_files_open: true,
+            sec_links_open: false,
+            sec_security_open: false,
         }
     }
 }
@@ -100,6 +110,7 @@ impl DrawerState {
         self.reminder_input.clear();
         self.confirm_danger = None;
         self.link_copied_until = None;
+        self.editing_name = false;
     }
 }
 
@@ -107,6 +118,9 @@ impl DrawerState {
 pub enum DrawerAction {
     LoadSharedMedia(String),
     ToggleArchive(bool),
+    TogglePin(bool),
+    ToggleMute(bool),
+    OpenCreateGroup,
     SetAutoDelete(i64),
     DeleteChatHistory,
     RenameGroup(String),
@@ -132,19 +146,23 @@ pub enum DrawerAction {
     RemoveFriend(String),
     SetBlockUser(String, bool),
     OpenLightbox(String),
+    FetchImage(String),
     FetchAvatar(String),
 }
 
 /// Renders the collapsible right-side Conversation Info Drawer and returns any user actions.
+#[allow(clippy::too_many_arguments)]
 pub fn render_info_drawer(
     ctx: &egui::Context,
     p: &ThemePalette,
     state: &mut DrawerState,
     conv: &Conversation,
+    messages: &[ChatMessage],
     members: &[GroupMember],
     friends: &[Conversation],
     own_id: &str,
     avatar_cache: &HashMap<String, egui::TextureHandle>,
+    image_cache: &HashMap<String, egui::TextureHandle>,
 ) -> Vec<DrawerAction> {
     let mut actions = Vec::new();
     let mut queued_avatars: HashSet<String> = HashSet::new();
@@ -154,8 +172,8 @@ pub fn render_info_drawer(
 
     egui::SidePanel::right("info_drawer")
         .resizable(true)
-        .default_width(296.0)
-        .min_width(264.0)
+        .default_width(304.0)
+        .min_width(272.0)
         .max_width(360.0)
         .frame(
             egui::Frame::NONE
@@ -165,53 +183,45 @@ pub fn render_info_drawer(
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Thông tin hội thoại")
-                        .strong()
-                        .size(15.0)
-                        .color(p.text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if state.tab != DrawerTab::Info {
                     if icons::icon_button(
                         ui,
                         p,
-                        Icon::Close,
-                        14.0,
+                        Icon::ChevronLeft,
+                        15.0,
                         egui::vec2(26.0, 26.0),
                         p.subtext,
                         false,
-                        "Đóng bảng thông tin",
+                        "Quay lại Thông tin hội thoại",
                     )
                     .clicked()
                     {
-                        state.open = false;
+                        state.tab = DrawerTab::Info;
                     }
-                });
-            });
-            ui.add_space(6.0);
-
-            // Top underline tab bar matching Zalo PC Info Drawer
-            ui.horizontal_wrapped(|ui| {
-                if theme::underline_tab(ui, p, state.tab == DrawerTab::Info, "Chung").clicked() {
-                    state.tab = DrawerTab::Info;
-                }
-                if theme::underline_tab(ui, p, state.tab == DrawerTab::Media, "Kho lưu trữ")
-                    .clicked()
-                {
-                    state.tab = DrawerTab::Media;
-                    actions.push(DrawerAction::LoadSharedMedia(state.media_kind.clone()));
-                }
-                if theme::underline_tab(ui, p, state.tab == DrawerTab::Board, "Bảng tin").clicked()
-                {
-                    state.tab = DrawerTab::Board;
-                    if conv.thread_type == 1 {
-                        actions.push(DrawerAction::LoadGroupBoard);
-                    }
-                    actions.push(DrawerAction::LoadReminders);
+                    ui.label(
+                        egui::RichText::new(match state.tab {
+                            DrawerTab::Media => "Kho lưu trữ",
+                            DrawerTab::Board => "Bảng tin & Nhắc hẹn",
+                            DrawerTab::Info => "Thông tin hội thoại",
+                        })
+                        .strong()
+                        .size(15.0)
+                        .color(p.text),
+                    );
+                } else {
+                    ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                        ui.label(
+                            egui::RichText::new("Thông tin hội thoại")
+                                .strong()
+                                .size(15.0)
+                                .color(p.text),
+                        );
+                    });
                 }
             });
+            ui.add_space(4.0);
             ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 match state.tab {
@@ -220,10 +230,12 @@ pub fn render_info_drawer(
                         p,
                         state,
                         conv,
+                        messages,
                         members,
                         friends,
                         own_id,
                         avatar_cache,
+                        image_cache,
                         &mut queued_avatars,
                         &mut actions,
                     ),
@@ -253,115 +265,389 @@ fn queue_drawer_avatar<'a>(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_info_tab(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     state: &mut DrawerState,
     conv: &Conversation,
+    messages: &[ChatMessage],
     members: &[GroupMember],
     friends: &[Conversation],
     own_id: &str,
     avatar_cache: &HashMap<String, egui::TextureHandle>,
+    image_cache: &HashMap<String, egui::TextureHandle>,
     queued_avatars: &mut HashSet<String>,
     actions: &mut Vec<DrawerAction>,
 ) {
-    // Profile header card
-    theme::card_frame(p).show(ui, |ui| {
-        ui.vertical_centered(|ui| {
-            let is_cloud = conv.is_personal_cloud(own_id);
-            let conv_disp = conv.display_name(own_id);
-            let av_tex = if is_cloud {
-                None
-            } else {
-                queue_drawer_avatar(&conv.avatar_url, avatar_cache, queued_avatars, actions)
-            };
-            theme::draw_avatar_ex(
-                ui,
-                p,
-                &conv_disp,
-                52.0,
-                conv.thread_type == 1,
-                is_cloud,
-                av_tex,
-                None,
-            );
-            ui.add_space(6.0);
+    let is_cloud = conv.is_personal_cloud(own_id);
+    let conv_disp = conv.display_name(own_id);
+
+    // Profile header + 3 Zalo PC circular quick-action buttons
+    ui.vertical_centered(|ui| {
+        let av_tex = if is_cloud {
+            None
+        } else {
+            queue_drawer_avatar(&conv.avatar_url, avatar_cache, queued_avatars, actions)
+        };
+        if conv.thread_type == 1 {
+            let mut m_texs = Vec::new();
+            if av_tex.is_none() {
+                for av in &conv.member_avatars {
+                    if let Some(t) = queue_drawer_avatar(av, avatar_cache, queued_avatars, actions) {
+                        m_texs.push(t);
+                    }
+                }
+            }
+            theme::draw_group_avatar(ui, p, &conv_disp, 58.0, av_tex, &m_texs, conv.member_count);
+        } else {
+            theme::draw_avatar_ex(ui, p, &conv_disp, 58.0, false, is_cloud, av_tex, None);
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let w_est = (conv_disp.chars().count() as f32 * 8.0 + 30.0).min(ui.available_width());
+            let side_pad = ((ui.available_width() - w_est) * 0.5).max(0.0);
+            ui.add_space(side_pad);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(conv_disp.as_ref())
                         .strong()
-                        .size(15.0)
+                        .size(16.0)
                         .color(p.text),
                 )
-                .wrap(),
+                .truncate(),
             );
-            if conv.is_personal_cloud(own_id) {
-                ui.colored_label(
+            if !is_cloud
+                && !conv.is_confirmed_stranger(own_id)
+                && icons::icon_button(
+                    ui,
+                    p,
+                    Icon::Edit,
+                    13.0,
+                    egui::vec2(22.0, 22.0),
                     p.subtext,
-                    egui::RichText::new("Lưu trữ cá nhân").small(),
-                );
-            } else if conv.is_confirmed_stranger(own_id) {
-                ui.colored_label(
-                    p.warn,
-                    egui::RichText::new("Người lạ • Chưa kết bạn").small(),
-                );
+                    state.editing_name,
+                    if conv.thread_type == 1 { "Đổi tên nhóm" } else { "Đặt tên gợi nhớ" },
+                )
+                .clicked()
+            {
+                state.editing_name = !state.editing_name;
             }
+        });
+        if state.editing_name && !is_cloud {
+            ui.add_space(4.0);
+            let buf = if conv.thread_type == 1 {
+                &mut state.rename_input
+            } else {
+                &mut state.alias_input
+            };
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("ID: {}", conv.thread_id))
-                            .small()
-                            .color(p.muted),
-                    )
-                    .selectable(true),
+                let r = ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .hint_text("Nhập tên mới...")
+                        .desired_width((ui.available_width() - 64.0).max(110.0)),
                 );
-                if theme::ghost_button(ui, p, "Copy")
-                    .on_hover_text("Sao chép ID hội thoại")
-                    .clicked()
-                {
-                    ui.ctx().copy_text(conv.thread_id.clone());
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let trimmed = buf.trim().to_string();
+                let valid = !trimmed.is_empty() && trimmed != conv.name.trim();
+                if (theme::primary_button(ui, p, "Lưu").clicked() || enter) && valid {
+                    if conv.thread_type == 1 {
+                        actions.push(DrawerAction::RenameGroup(trimmed));
+                    } else {
+                        actions.push(DrawerAction::ChangeFriendAlias(trimmed));
+                    }
+                    state.editing_name = false;
                 }
             });
-        });
-    });
-    ui.add_space(10.0);
-
-    // Quick conversation settings
-    ui.label(
-        egui::RichText::new("Cài đặt hội thoại")
-            .strong()
-            .color(p.text),
-    );
-    ui.add_space(4.0);
-    let arch_lbl = if conv.archived {
-        "Bỏ lưu trữ hội thoại"
-    } else {
-        "Lưu trữ hội thoại"
-    };
-    if theme::secondary_button(ui, p, arch_lbl).clicked() {
-        actions.push(DrawerAction::ToggleArchive(!conv.archived));
-    }
-
-    ui.add_space(6.0);
-    ui.colored_label(
-        p.subtext,
-        egui::RichText::new("Tin nhắn tự xóa:").small(),
-    );
-    ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        for (lbl, ttl) in [
-            ("Tắt", 0_i64),
-            ("1 ngày", 86_400_000),
-            ("7 ngày", 604_800_000),
-            ("14 ngày", 1_209_600_000),
-        ] {
-            if theme::pill_tab(ui, p, conv.auto_delete_ms == ttl, lbl).clicked()
-                && conv.auto_delete_ms != ttl
-            {
-                actions.push(DrawerAction::SetAutoDelete(ttl));
-            }
+        }
+        if is_cloud {
+            ui.colored_label(p.subtext, egui::RichText::new("Lưu trữ cá nhân").small());
+        } else if conv.is_confirmed_stranger(own_id) {
+            ui.colored_label(p.warn, egui::RichText::new("Người lạ • Chưa kết bạn").small());
         }
     });
+
+    ui.add_space(12.0);
+    // 3 Zalo PC circular quick-action buttons (Tắt thông báo, Ghim hội thoại, Tạo nhóm / Bảng tin)
+    ui.columns(3, |cols| {
+        let mute_lbl = if conv.muted {
+            "Bật\nthông báo"
+        } else {
+            "Tắt\nthông báo"
+        };
+        if drawer_round_action(&mut cols[0], p, Icon::Mute, conv.muted, mute_lbl) {
+            actions.push(DrawerAction::ToggleMute(!conv.muted));
+        }
+        let pin_lbl = if conv.pinned {
+            "Bỏ ghim\nhội thoại"
+        } else {
+            "Ghim\nhội thoại"
+        };
+        if drawer_round_action(&mut cols[1], p, Icon::Pin, conv.pinned, pin_lbl) {
+            actions.push(DrawerAction::TogglePin(!conv.pinned));
+        }
+        if conv.thread_type == 1 {
+            if drawer_round_action(&mut cols[2], p, Icon::Contacts, false, "Bảng tin\nnhóm") {
+                state.tab = DrawerTab::Board;
+                actions.push(DrawerAction::LoadGroupBoard);
+                actions.push(DrawerAction::LoadReminders);
+            }
+        } else if drawer_round_action(&mut cols[2], p, Icon::UsersPlus, false, "Tạo nhóm\ntrò chuyện") {
+            actions.push(DrawerAction::OpenCreateGroup);
+        }
+    });
+
+    ui.add_space(10.0);
+    ui.separator();
+
+    // Reminders quick row ("Danh sách nhắc hẹn")
+    let rem_resp = ui
+        .horizontal(|ui| {
+            let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), egui::Sense::hover());
+            icons::paint_icon(ui.painter(), ir.center(), 14.5, Icon::Clock, p.subtext);
+            ui.label(egui::RichText::new("Danh sách nhắc hẹn").color(p.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (cr, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                icons::paint_icon(ui.painter(), cr.center(), 11.0, Icon::ChevronRight, p.muted);
+            });
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if rem_resp.clicked() {
+        state.tab = DrawerTab::Board;
+        if conv.thread_type == 1 {
+            actions.push(DrawerAction::LoadGroupBoard);
+        }
+        actions.push(DrawerAction::LoadReminders);
+    }
+    ui.separator();
+
+    // Section: Ảnh/Video (4x2 thumbnail grid + "Xem tất cả")
+    let mut recent_images: Vec<(String, String)> = Vec::new();
+    let mut recent_files: Vec<(String, String, i64)> = Vec::new();
+    let mut recent_links: Vec<(String, String, i64)> = Vec::new();
+    for m in messages.iter().rev() {
+        if m.deleted {
+            continue;
+        }
+        if m.kind == "image" {
+            let full = if !m.url.is_empty() { &m.url } else { &m.thumb };
+            let thumb = if !m.thumb.is_empty() { &m.thumb } else { &m.url };
+            if full.starts_with("https://") && recent_images.len() < 8 {
+                recent_images.push((full.to_string(), thumb.to_string()));
+            }
+        }
+        for att in &m.attachments {
+            if att.kind == "image" && recent_images.len() < 8 {
+                let full = if !att.url.is_empty() { &att.url } else { &att.thumb };
+                let thumb = if !att.thumb.is_empty() { &att.thumb } else { &att.url };
+                if full.starts_with("https://") && !recent_images.iter().any(|(f, _)| f == full) {
+                    recent_images.push((full.to_string(), thumb.to_string()));
+                }
+            } else if att.kind == "file" && att.url.starts_with("https://") && recent_files.len() < 3 {
+                let fname = if att.file_name.is_empty() { "Tệp đính kèm" } else { att.file_name.as_str() };
+                recent_files.push((fname.to_string(), att.url.clone(), m.ts));
+            }
+        }
+        if (m.kind == "file" || m.kind == "video" || m.kind == "voice")
+            && m.url.starts_with("https://")
+            && recent_files.len() < 3
+        {
+            let fname = if !m.file_name.is_empty() {
+                m.file_name.clone()
+            } else if m.kind == "video" {
+                "Video đính kèm".to_string()
+            } else if m.kind == "voice" {
+                "Tin nhắn thoại".to_string()
+            } else {
+                "Tệp đính kèm".to_string()
+            };
+            recent_files.push((fname, m.url.clone(), m.ts));
+        }
+        if m.kind == "link" && m.url.starts_with("http") && recent_links.len() < 3 {
+            let lbl = if !m.file_name.is_empty() {
+                m.file_name.clone()
+            } else if !m.text.is_empty() {
+                m.text.clone()
+            } else {
+                m.url.clone()
+            };
+            recent_links.push((lbl, m.url.clone(), m.ts));
+        }
+    }
+
+    if drawer_section_header(ui, p, "Ảnh/Video", &mut state.sec_media_open) {
+        if recent_images.is_empty() {
+            ui.colored_label(p.muted, egui::RichText::new("Chưa có ảnh/video gần đây").small());
+        } else {
+            let cell_sz = ((ui.available_width() - 18.0) / 4.0).clamp(48.0, 66.0);
+            for row in recent_images.chunks(4) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (full, thumb) in row {
+                        let key = if thumb.starts_with("https://") { thumb } else { full };
+                        if let Some(tex) = image_cache.get(key) {
+                            let resp = ui
+                                .add(
+                                    egui::Image::new((tex.id(), egui::vec2(cell_sz, cell_sz)))
+                                        .corner_radius(6.0)
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                actions.push(DrawerAction::OpenLightbox(full.clone()));
+                            }
+                        } else {
+                            if key.starts_with("https://") {
+                                actions.push(DrawerAction::FetchImage(key.clone()));
+                            }
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::vec2(cell_sz, cell_sz),
+                                egui::Sense::click(),
+                            );
+                            ui.painter().rect_filled(r, 6.0, p.elevated);
+                            if resp.clicked() {
+                                actions.push(DrawerAction::OpenLightbox(full.clone()));
+                            }
+                        }
+                    }
+                });
+                ui.add_space(5.0);
+            }
+        }
+        ui.add_space(4.0);
+        if ui
+            .add_sized(
+                [ui.available_width(), 30.0],
+                egui::Button::new(egui::RichText::new("Xem tất cả").color(p.text).strong())
+                    .fill(p.elevated)
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(6.0),
+            )
+            .clicked()
+        {
+            state.tab = DrawerTab::Media;
+            state.media_kind = "images".to_string();
+            actions.push(DrawerAction::LoadSharedMedia("images".to_string()));
+        }
+    }
+    ui.add_space(6.0);
+    ui.separator();
+
+    // Section: File
+    if drawer_section_header(ui, p, "File", &mut state.sec_files_open) {
+        if recent_files.is_empty() {
+            ui.colored_label(p.muted, egui::RichText::new("Chưa có tệp nào").small());
+        } else {
+            for (fname, url, ts) in &recent_files {
+                let (ext_tag, ext_color) = theme::file_extension_badge(fname, "file");
+                ui.horizontal(|ui| {
+                    let (br, _) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::hover());
+                    ui.painter().rect_filled(br, 6.0, ext_color);
+                    ui.painter().text(
+                        br.center(),
+                        egui::Align2::CENTER_CENTER,
+                        ext_tag,
+                        egui::FontId::proportional(9.0),
+                        egui::Color32::WHITE,
+                    );
+                    ui.vertical(|ui| {
+                        ui.hyperlink_to(
+                            egui::RichText::new(fname).small().strong().color(p.text),
+                            url,
+                        );
+                        ui.colored_label(
+                            p.muted,
+                            egui::RichText::new(format_drawer_ts(*ts)).size(10.5),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        }
+        if ui
+            .add_sized(
+                [ui.available_width(), 30.0],
+                egui::Button::new(egui::RichText::new("Xem tất cả").color(p.text).strong())
+                    .fill(p.elevated)
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(6.0),
+            )
+            .clicked()
+        {
+            state.tab = DrawerTab::Media;
+            state.media_kind = "files".to_string();
+            actions.push(DrawerAction::LoadSharedMedia("files".to_string()));
+        }
+    }
+    ui.add_space(6.0);
+    ui.separator();
+
+    // Section: Link
+    if drawer_section_header(ui, p, "Link", &mut state.sec_links_open) {
+        if recent_links.is_empty() {
+            ui.colored_label(p.muted, egui::RichText::new("Chưa có liên kết nào").small());
+        } else {
+            for (lbl, url, ts) in &recent_links {
+                ui.hyperlink_to(egui::RichText::new(lbl).small().color(p.primary), url);
+                ui.colored_label(
+                    p.muted,
+                    egui::RichText::new(format_drawer_ts(*ts)).size(10.5),
+                );
+                ui.add_space(3.0);
+            }
+        }
+        if ui
+            .add_sized(
+                [ui.available_width(), 30.0],
+                egui::Button::new(egui::RichText::new("Xem tất cả").color(p.text).strong())
+                    .fill(p.elevated)
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(6.0),
+            )
+            .clicked()
+        {
+            state.tab = DrawerTab::Media;
+            state.media_kind = "links".to_string();
+            actions.push(DrawerAction::LoadSharedMedia("links".to_string()));
+        }
+    }
+    ui.add_space(6.0);
+    ui.separator();
+
+    // Section: Thiết lập bảo mật & Lưu trữ
+    if drawer_section_header(ui, p, "Thiết lập bảo mật", &mut state.sec_security_open) {
+        let arch_lbl = if conv.archived {
+            "Bỏ lưu trữ hội thoại"
+        } else {
+            "Lưu trữ hội thoại"
+        };
+        if theme::secondary_button(ui, p, arch_lbl).clicked() {
+            actions.push(DrawerAction::ToggleArchive(!conv.archived));
+        }
+
+        ui.add_space(6.0);
+        ui.colored_label(
+            p.subtext,
+            egui::RichText::new("Tin nhắn tự xóa:").small(),
+        );
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            for (lbl, ttl) in [
+                ("Tắt", 0_i64),
+                ("1 ngày", 86_400_000),
+                ("7 ngày", 604_800_000),
+                ("14 ngày", 1_209_600_000),
+            ] {
+                if theme::pill_tab(ui, p, conv.auto_delete_ms == ttl, lbl).clicked()
+                    && conv.auto_delete_ms != ttl
+                {
+                    actions.push(DrawerAction::SetAutoDelete(ttl));
+                }
+            }
+        });
+    }
 
     ui.add_space(8.0);
     ui.separator();
@@ -1051,4 +1337,69 @@ fn render_board_tab(
         });
         ui.add_space(4.0);
     }
+}
+
+fn drawer_round_action(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: Icon,
+    active: bool,
+    label: &str,
+) -> bool {
+    let mut clicked = false;
+    ui.vertical_centered(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::click());
+        let bg = if active {
+            p.primary_soft
+        } else if resp.hovered() {
+            p.row_hover
+        } else {
+            p.elevated
+        };
+        ui.painter().circle_filled(rect.center(), 18.0, bg);
+        icons::paint_icon(
+            ui.painter(),
+            rect.center(),
+            16.0,
+            icon,
+            if active || resp.hovered() { p.primary } else { p.text },
+        );
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            clicked = true;
+        }
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(egui::RichText::new(label).size(11.0).color(p.subtext))
+                .wrap(),
+        );
+    });
+    clicked
+}
+
+fn drawer_section_header(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    title: &str,
+    open: &mut bool,
+) -> bool {
+    let resp = ui
+        .horizontal(|ui| {
+            ui.label(egui::RichText::new(title).strong().color(p.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.colored_label(p.muted, egui::RichText::new(if *open { "▾" } else { "▸" }).size(12.0));
+            });
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *open = !*open;
+    }
+    if *open {
+        ui.add_space(6.0);
+    }
+    *open
 }

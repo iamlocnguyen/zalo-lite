@@ -58,6 +58,16 @@ pub struct Conversation {
     pub is_friend: Option<bool>,
     #[serde(default)]
     pub resolve_status: String,
+    #[serde(default)]
+    pub last_delivered_ts: i64,
+    #[serde(default)]
+    pub last_seen_ts: i64,
+    #[serde(default)]
+    pub last_seen_uids: Vec<String>,
+    #[serde(default)]
+    pub member_count: i32,
+    #[serde(default)]
+    pub member_avatars: Vec<String>,
 }
 
 impl Conversation {
@@ -636,6 +646,17 @@ pub enum UiEvent {
     },
     PhoneFound(FoundUser),
     ContactsSynced,
+    ConversationRead {
+        thread_type: i32,
+        thread_id: String,
+    },
+    DeliveryReceiptUpdated {
+        thread_type: i32,
+        thread_id: String,
+        delivered_ts: i64,
+        seen_ts: i64,
+        seen_uids: Vec<String>,
+    },
     UpdateStatus(crate::updater::UpdateUiStatus),
     UpdateApplyResult(Result<crate::updater::UpdateApplyOutcome, String>),
     Toast(String),

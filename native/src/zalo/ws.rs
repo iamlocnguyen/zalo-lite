@@ -838,12 +838,72 @@ fn handle_binary_frame(
                 .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
                 .unwrap_or(-1);
             ws_log_error(&format!(
-                "sync cmd=504 msgs={u_len} groupMsgs={g_len} saved={saved_count} skipped={skipped_count} more={more_val}"
+                "sync cmd={cmd} msgs={u_len} groupMsgs={g_len} saved={saved_count} skipped={skipped_count} more={more_val}"
             ));
         }
-        if saved_count > 0 {
+        let receipt_changed = process_clear_unreads_and_receipts(
+            &decoded,
+            session,
+            store,
+            ui_tx,
+            ctx,
+        );
+        if saved_count > 0 || receipt_changed {
             let _ = ui_tx.send(UiEvent::ContactsSynced);
             ctx.request_repaint();
+        }
+        return FrameOutcome::None;
+    }
+
+    // Combined queue / status sync frame (cmd=544): carries clearUnreads, delivereds, seens, groupSeens, msgs, groupMsgs, pageMsgs.
+    if version == 1 && cmd == 544 && (sub_cmd == 0 || sub_cmd == 1) {
+        let decoded = match decode_ws_event_data(&parsed, cipher_key.as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                ws_log_error(&format!("decode_ws_event_data failed cmd=544: {e}"));
+                return FrameOutcome::None;
+            }
+        };
+        let mut saved_count = 0usize;
+        for (list_key, is_group) in [("msgs", false), ("pageMsgs", false), ("groupMsgs", true)] {
+            if let Some(arr) = decoded
+                .pointer(&format!("/data/{list_key}"))
+                .and_then(|v| v.as_array())
+            {
+                let (saved, _) = process_ws_message_list(
+                    arr,
+                    is_group,
+                    false,
+                    session,
+                    store,
+                    ui_tx,
+                    ctx,
+                    shared_notify,
+                );
+                saved_count += saved;
+            }
+        }
+        let receipt_changed = process_clear_unreads_and_receipts(
+            &decoded,
+            session,
+            store,
+            ui_tx,
+            ctx,
+        );
+        if saved_count > 0 || receipt_changed {
+            let _ = ui_tx.send(UiEvent::ContactsSynced);
+            ctx.request_repaint();
+        }
+        return FrameOutcome::None;
+    }
+
+    // Live delivered & seen receipts (cmd 502 = 1-on-1, cmd 522 = Group)
+    if version == 1 && (cmd == 502 || cmd == 522) && sub_cmd == 0 {
+        if let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) {
+            if process_clear_unreads_and_receipts(&decoded, session, store, ui_tx, ctx) {
+                let _ = ui_tx.send(UiEvent::ContactsSynced);
+                ctx.request_repaint();
+            }
         }
         return FrameOutcome::None;
     }
@@ -960,6 +1020,15 @@ fn handle_binary_frame(
                             act,
                             data: sync_data,
                         });
+                    } else if act_type == "group" {
+                        let act = ctrl
+                            .pointer("/content/act")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if act != "join_reject" {
+                            let _ = ui_tx.send(UiEvent::ContactsSynced);
+                            ctx.request_repaint();
+                        }
                     }
                 }
             }
@@ -967,8 +1036,8 @@ fn handle_binary_frame(
         return FrameOutcome::None;
     }
 
-    // Realtime reactions (cmd 612)
-    if cmd == 612 {
+    // Realtime & historical reactions (cmd 612, 610, 611)
+    if cmd == 612 || cmd == 610 || cmd == 611 {
         let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) else {
             return FrameOutcome::None;
         };
@@ -1048,7 +1117,10 @@ fn handle_binary_frame(
 
     // Log unknown message-range commands so protocol changes are immediately visible in error.log.
     if (500..=599).contains(&cmd)
-        && !matches!(cmd, 501 | 551 | 521 | 504 | 524 | 510 | 511 | 502 | 522 | 590 | 591 | 592)
+        && !matches!(
+            cmd,
+            501 | 551 | 521 | 504 | 524 | 510 | 511 | 502 | 522 | 544 | 590 | 591 | 592
+        )
     {
         let keys: Vec<String> = decode_ws_event_data(&parsed, cipher_key.as_deref())
             .ok()
@@ -1265,7 +1337,8 @@ pub fn normalize_ws_message_with_aliases(
         .to_string();
     let ttl = raw.get("ttl").and_then(|v| v.as_i64()).unwrap_or(0);
 
-    let (kind, text, url, thumb, file_name) = extract_content(raw.get("content"), &msg_type);
+    let (kind, text, url, thumb, file_name, deleted, raw_json) =
+        extract_content_full(raw.get("content"), &msg_type);
     let quote = raw.get("quote").and_then(|q| {
         if q.is_null() {
             return None;
@@ -1301,49 +1374,425 @@ pub fn normalize_ws_message_with_aliases(
         url,
         thumb,
         file_name,
-        deleted: false,
+        deleted,
         quote,
         attachments: Vec::new(),
         msg_type,
         ttl,
-        raw_json: "{}".to_string(),
+        raw_json,
     })
 }
 
-fn extract_content(content: Option<&Value>, msg_type: &str) -> (String, String, String, String, String) {
+fn extract_content_full(
+    content: Option<&Value>,
+    msg_type: &str,
+) -> (String, String, String, String, String, bool, String) {
+    let mt_lower = msg_type.to_ascii_lowercase();
+    if mt_lower == "chat.delete" || mt_lower == "chat.undo" {
+        return (
+            "text".to_string(),
+            "Tin nhắn đã được thu hồi".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            true,
+            "{}".to_string(),
+        );
+    }
     match content {
-        Some(Value::String(s)) => ("text".to_string(), s.clone(), String::new(), String::new(), String::new()),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed == "[chat.delete]" || trimmed == "[chat.undo]" {
+                return (
+                    "text".to_string(),
+                    "Tin nhắn đã được thu hồi".to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    true,
+                    "{}".to_string(),
+                );
+            }
+            if is_sticker_token(trimmed) {
+                return (
+                    "sticker".to_string(),
+                    "[Sticker]".to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    "{}".to_string(),
+                );
+            }
+            (
+                "text".to_string(),
+                s.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                false,
+                "{}".to_string(),
+            )
+        }
         Some(Value::Object(obj)) => {
             let title = obj.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let desc = obj.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let href = obj.get("href").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let thumb = obj.get("thumb").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let kind = if msg_type.contains("photo") || msg_type.contains("gif") {
+            let params_str = obj
+                .get("params")
+                .and_then(|v| {
+                    if let Some(s) = v.as_str() {
+                        Some(s.to_string())
+                    } else if v.is_object() {
+                        Some(v.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "{}".to_string());
+            let params_obj = serde_json::from_str::<Value>(&params_str).ok();
+            let is_group_event = mt_lower == "group.event"
+                || mt_lower == "event"
+                || mt_lower == "20"
+                || mt_lower == "26";
+            let is_location = mt_lower.contains("location") || mt_lower == "18" || mt_lower == "32";
+
+            let kind = if is_group_event {
+                "system"
+            } else if is_location {
+                "location"
+            } else if mt_lower.contains("photo") || mt_lower.contains("gif") {
                 "image"
-            } else if msg_type.contains("sticker") {
+            } else if mt_lower.contains("sticker") {
                 "sticker"
-            } else if msg_type.contains("video") {
+            } else if mt_lower.contains("video") {
                 "video"
-            } else if msg_type.contains("voice") {
+            } else if mt_lower.contains("voice") || mt_lower == "6" {
                 "voice"
-            } else if msg_type.contains("share.file") || !title.is_empty() && !href.is_empty() {
+            } else if mt_lower.contains("share.file") || (!title.is_empty() && !href.is_empty() && !mt_lower.contains("recommended")) {
                 "file"
-            } else if msg_type.contains("recommended") {
+            } else if mt_lower.contains("recommended") || mt_lower == "12" {
                 "link"
             } else {
                 "text"
             };
-            let text = if !desc.is_empty() {
+
+            let mut text = if !desc.is_empty() {
                 desc
+            } else if kind == "system" {
+                params_obj
+                    .as_ref()
+                    .and_then(|p| p.get("msg").and_then(|v| v.as_str()))
+                    .or_else(|| obj.get("msg").and_then(|v| v.as_str()))
+                    .unwrap_or("Thông báo nhóm")
+                    .to_string()
+            } else if kind == "voice" {
+                "[Tin nhắn thoại]".to_string()
+            } else if kind == "location" {
+                "Vị trí được chia sẻ".to_string()
+            } else if kind == "link" {
+                if !title.is_empty() {
+                    title.clone()
+                } else {
+                    href.clone()
+                }
             } else if kind == "text" {
-                format!("[{msg_type}]")
+                obj.get("msg")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("[{msg_type}]"))
             } else {
                 String::new()
             };
-            (kind.to_string(), text, href, thumb, title)
+            if text.trim() == "[chat.delete]" || text.trim() == "[chat.undo]" {
+                text = "Tin nhắn đã được thu hồi".to_string();
+                return (
+                    "text".to_string(),
+                    text,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    true,
+                    "{}".to_string(),
+                );
+            }
+            (kind.to_string(), text, href, thumb, title, false, params_str)
         }
-        _ => ("text".to_string(), format!("[{msg_type}]"), String::new(), String::new(), String::new()),
+        _ => (
+            "text".to_string(),
+            format!("[{msg_type}]"),
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            "{}".to_string(),
+        ),
     }
+}
+
+fn is_sticker_token(s: &str) -> bool {
+    s == "[Sticker]" || (s.starts_with("[^") && s.ends_with("^]") && s.len() < 32 && s.contains(','))
+}
+
+/// Processes `clearUnreads`, `delivereds`, `seens`, and `groupSeens` payloads from `cmd 502/522/504/544`.
+fn process_clear_unreads_and_receipts(
+    decoded: &Value,
+    session: &ZaloSession,
+    store: &Arc<Mutex<ChatStore>>,
+    ui_tx: &Sender<UiEvent>,
+    ctx: &egui::Context,
+) -> bool {
+    let mut changed = false;
+    let Some(data) = decoded.get("data").and_then(|v| v.as_object()) else {
+        return false;
+    };
+
+    if let Some(arr) = data.get("clearUnreads").and_then(|v| v.as_array()) {
+        for item in arr {
+            let parsed_pair: Option<(i32, String)> = if let Some(raw) = item.as_str() {
+                if let Some(gid) = raw.strip_prefix('g') {
+                    Some((1, gid.to_string()))
+                } else if let Some(uid) = raw.strip_prefix('u') {
+                    Some((
+                        0,
+                        crate::zalo::auth::canonical_thread_id(0, uid, &session.uid, &session.self_aliases),
+                    ))
+                } else {
+                    Some((
+                        0,
+                        crate::zalo::auth::canonical_thread_id(0, raw, &session.uid, &session.self_aliases),
+                    ))
+                }
+            } else if let Some(obj) = item.as_object() {
+                let raw_tid = value_to_string(
+                    obj.get("groupId")
+                        .or_else(|| obj.get("grid"))
+                        .or_else(|| obj.get("idTo"))
+                        .or_else(|| obj.get("threadId"))
+                        .or_else(|| obj.get("convId"))
+                        .or_else(|| obj.get("id"))
+                        .or_else(|| obj.get("uid")),
+                )
+                .unwrap_or_default();
+                let is_group = obj.get("groupId").is_some()
+                    || obj.get("grid").is_some()
+                    || obj
+                        .get("type")
+                        .or_else(|| obj.get("threadType"))
+                        .and_then(|v| v.as_i64())
+                        == Some(1)
+                    || obj.get("isGroup").and_then(|v| v.as_bool()) == Some(true);
+                if raw_tid.is_empty() {
+                    None
+                } else {
+                    let tt = i32::from(is_group);
+                    let tid = crate::zalo::auth::canonical_thread_id(
+                        tt,
+                        &raw_tid,
+                        &session.uid,
+                        &session.self_aliases,
+                    );
+                    Some((tt, tid))
+                }
+            } else {
+                None
+            };
+            if let Some((tt, tid)) = parsed_pair {
+                if !tid.is_empty() {
+                    if let Ok(db) = store.lock() {
+                        if db.clear_unread_if_needed(&session.uid, tt, &tid).unwrap_or(false) {
+                            changed = true;
+                        }
+                    }
+                    let _ = ui_tx.send(UiEvent::ConversationRead {
+                        thread_type: tt,
+                        thread_id: tid,
+                    });
+                }
+            } else if let Some(obj) = item.as_object() {
+                let keys: Vec<&String> = obj.keys().collect();
+                ws_log_error(&format!("unrecognized clearUnreads item keys={keys:?}"));
+            }
+        }
+    }
+
+    if let Some(arr) = data.get("delivereds").and_then(|v| v.as_array()) {
+        for item in arr {
+            let group_id = value_to_string(item.get("groupId")).unwrap_or_default();
+            let is_group = !group_id.is_empty();
+            let delivered_uids: Vec<String> = item
+                .get("deliveredUids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| value_to_string(Some(x))).collect())
+                .unwrap_or_default();
+            let seen_uids: Vec<String> = item
+                .get("seenUids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| value_to_string(Some(x))).collect())
+                .unwrap_or_default();
+            let raw_tid = if is_group {
+                group_id
+            } else {
+                delivered_uids
+                    .first()
+                    .cloned()
+                    .or_else(|| seen_uids.first().cloned())
+                    .unwrap_or_default()
+            };
+            if raw_tid.is_empty() {
+                continue;
+            }
+            let tt = i32::from(is_group);
+            let tid = crate::zalo::auth::canonical_thread_id(
+                tt,
+                &raw_tid,
+                &session.uid,
+                &session.self_aliases,
+            );
+            let msg_id = value_to_string(item.get("msgId"))
+                .or_else(|| value_to_string(item.get("realMsgId")));
+            let msts = item.get("mSTs").and_then(|v| v.as_i64()).unwrap_or(0);
+            let is_seen_flag = item.get("seen").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+            let peer_seen_uids: Vec<String> = seen_uids
+                .into_iter()
+                .filter(|u| !is_self_id(u, &session.uid, &session.self_aliases))
+                .collect();
+            let seen_ts = if is_seen_flag || !peer_seen_uids.is_empty() {
+                msts
+            } else {
+                0
+            };
+            if let Ok(db) = store.lock() {
+                if let Ok((del_ts, s_ts, s_uids)) = db.record_delivery_receipt(
+                    &session.uid,
+                    tt,
+                    &tid,
+                    msg_id.as_deref(),
+                    msts,
+                    seen_ts,
+                    &peer_seen_uids,
+                ) {
+                    changed = true;
+                    let _ = ui_tx.send(UiEvent::DeliveryReceiptUpdated {
+                        thread_type: tt,
+                        thread_id: tid,
+                        delivered_ts: del_ts,
+                        seen_ts: s_ts,
+                        seen_uids: s_uids,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = data.get("seens").and_then(|v| v.as_array()) {
+        for item in arr {
+            let raw_tid = value_to_string(item.get("idTo").or_else(|| item.get("uid")))
+                .unwrap_or_default();
+            if raw_tid.is_empty() {
+                continue;
+            }
+            let tid = crate::zalo::auth::canonical_thread_id(
+                0,
+                &raw_tid,
+                &session.uid,
+                &session.self_aliases,
+            );
+            let msg_id = value_to_string(item.get("msgId"))
+                .or_else(|| value_to_string(item.get("realMsgId")));
+            let is_self_seen = item
+                .get("uidFrom")
+                .and_then(|v| value_to_string(Some(v)))
+                .is_some_and(|u| is_self_id(&u, &session.uid, &session.self_aliases));
+            if let Ok(db) = store.lock() {
+                if is_self_seen {
+                    if db.clear_unread_if_needed(&session.uid, 0, &tid).unwrap_or(false) {
+                        changed = true;
+                    }
+                    let _ = ui_tx.send(UiEvent::ConversationRead {
+                        thread_type: 0,
+                        thread_id: tid,
+                    });
+                } else if let Ok((del_ts, s_ts, s_uids)) = db.record_delivery_receipt(
+                    &session.uid,
+                    0,
+                    &tid,
+                    msg_id.as_deref(),
+                    0,
+                    chrono::Utc::now().timestamp_millis(),
+                    std::slice::from_ref(&tid),
+                ) {
+                    changed = true;
+                    let _ = ui_tx.send(UiEvent::DeliveryReceiptUpdated {
+                        thread_type: 0,
+                        thread_id: tid,
+                        delivered_ts: del_ts,
+                        seen_ts: s_ts,
+                        seen_uids: s_uids,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = data.get("groupSeens").and_then(|v| v.as_array()) {
+        for item in arr {
+            let gid = value_to_string(item.get("groupId")).unwrap_or_default();
+            if gid.is_empty() {
+                continue;
+            }
+            let seen_uids: Vec<String> = item
+                .get("seenUids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| value_to_string(Some(x))).collect())
+                .unwrap_or_default();
+            let self_saw = seen_uids
+                .iter()
+                .any(|u| is_self_id(u, &session.uid, &session.self_aliases));
+            let peer_uids: Vec<String> = seen_uids
+                .into_iter()
+                .filter(|u| !is_self_id(u, &session.uid, &session.self_aliases))
+                .collect();
+            let msg_id = value_to_string(item.get("msgId"));
+            if let Ok(db) = store.lock() {
+                if self_saw {
+                    if db.clear_unread_if_needed(&session.uid, 1, &gid).unwrap_or(false) {
+                        changed = true;
+                    }
+                    let _ = ui_tx.send(UiEvent::ConversationRead {
+                        thread_type: 1,
+                        thread_id: gid.clone(),
+                    });
+                }
+                if !peer_uids.is_empty() {
+                    if let Ok((del_ts, s_ts, s_uids)) = db.record_delivery_receipt(
+                        &session.uid,
+                        1,
+                        &gid,
+                        msg_id.as_deref(),
+                        0,
+                        chrono::Utc::now().timestamp_millis(),
+                        &peer_uids,
+                    ) {
+                        changed = true;
+                        let _ = ui_tx.send(UiEvent::DeliveryReceiptUpdated {
+                            thread_type: 1,
+                            thread_id: gid,
+                            delivered_ts: del_ts,
+                            seen_ts: s_ts,
+                            seen_uids: s_uids,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if changed {
+        ctx.request_repaint();
+    }
+    changed
 }
 
 fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {

@@ -494,6 +494,10 @@ impl ApiClient {
         self.engine.get_labels()
     }
 
+    pub fn toggle_conversation_label(&self, label_id: i64, thread_id: &str) -> Result<Vec<LabelItem>, String> {
+        self.engine.toggle_conversation_label(label_id, thread_id)
+    }
+
     pub fn get_quick_messages(&self) -> Result<Vec<QuickMessageItem>, String> {
         self.engine.get_quick_messages()
     }

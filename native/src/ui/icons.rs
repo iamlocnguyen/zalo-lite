@@ -35,8 +35,17 @@ pub enum Icon {
     ChevronRight,
     ArrowDown,
     Check,
+    DoubleCheck,
     Clock,
     AlertCircle,
+    Tag,
+    Edit,
+    Image,
+    Folder,
+    Video,
+    Mic,
+    DrawerToggle,
+    Stranger,
 }
 
 /// Paints a crisp vector icon centered at `center` within a square of side `size`.
@@ -252,6 +261,12 @@ pub fn paint_icon(
             painter.line_segment([p(-4.6, 0.4), p(-1.4, 3.6)], stroke);
             painter.line_segment([p(-1.4, 3.6), p(4.8, -3.4)], stroke);
         }
+        Icon::DoubleCheck => {
+            painter.line_segment([p(-6.0, 0.6), p(-3.2, 3.4)], stroke);
+            painter.line_segment([p(-3.2, 3.4), p(2.0, -3.0)], stroke);
+            painter.line_segment([p(-0.8, 2.2), p(0.6, 3.4)], stroke);
+            painter.line_segment([p(0.6, 3.4), p(5.8, -3.0)], stroke);
+        }
         Icon::Clock => {
             painter.circle_stroke(center, 5.4 * s, stroke);
             painter.line_segment([p(0.0, -2.8), p(0.0, 0.4)], stroke);
@@ -261,6 +276,76 @@ pub fn paint_icon(
             painter.circle_stroke(center, 5.4 * s, stroke);
             painter.line_segment([p(0.0, -2.8), p(0.0, 1.0)], stroke);
             painter.circle_filled(p(0.0, 3.2), 0.9 * s, color);
+        }
+        Icon::Tag => {
+            // Slanted classification label outline
+            let poly = vec![
+                p(-5.2, -1.2),
+                p(-1.2, -5.2),
+                p(5.0, -5.2),
+                p(5.0, 1.0),
+                p(1.0, 5.0),
+            ];
+            painter.add(egui::Shape::closed_line(poly, stroke));
+            painter.circle_filled(p(2.4, -2.6), 1.0 * s, color);
+        }
+        Icon::Edit => {
+            // Pencil icon for inline rename / alias
+            painter.line_segment([p(-4.8, 4.8), p(-4.0, 1.8)], stroke);
+            painter.line_segment([p(-4.0, 1.8), p(2.6, -4.8)], stroke);
+            painter.line_segment([p(2.6, -4.8), p(4.8, -2.6)], stroke);
+            painter.line_segment([p(4.8, -2.6), p(-1.8, 4.0)], stroke);
+            painter.line_segment([p(-1.8, 4.0), p(-4.8, 4.8)], stroke);
+        }
+        Icon::Image => {
+            let r = egui::Rect::from_center_size(center, egui::vec2(12.4 * s, 10.2 * s));
+            painter.rect_stroke(r, 2.0 * s, stroke, egui::StrokeKind::Middle);
+            painter.circle_filled(p(-2.8, -1.8), 1.2 * s, color);
+            painter.line_segment([p(-5.0, 3.8), p(-1.2, 0.2)], stroke);
+            painter.line_segment([p(-1.2, 0.2), p(1.4, 2.4)], stroke);
+            painter.line_segment([p(1.4, 2.4), p(3.4, 0.8)], stroke);
+            painter.line_segment([p(3.4, 0.8), p(5.4, 3.8)], stroke);
+        }
+        Icon::Folder => {
+            let body = egui::Rect::from_min_max(p(-5.6, -2.6), p(5.6, 4.8));
+            painter.rect_stroke(body, 1.8 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(-5.4, -2.6), p(-4.2, -4.8)], stroke);
+            painter.line_segment([p(-4.2, -4.8), p(-0.4, -4.8)], stroke);
+            painter.line_segment([p(-0.4, -4.8), p(0.8, -2.6)], stroke);
+        }
+        Icon::Video => {
+            let cam = egui::Rect::from_min_max(p(-6.0, -3.4), p(2.0, 3.4));
+            painter.rect_stroke(cam, 1.6 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(2.0, -1.0), p(5.8, -3.2)], stroke);
+            painter.line_segment([p(5.8, -3.2), p(5.8, 3.2)], stroke);
+            painter.line_segment([p(5.8, 3.2), p(2.0, 1.0)], stroke);
+        }
+        Icon::Mic => {
+            let capsule = egui::Rect::from_center_size(p(0.0, -1.8), egui::vec2(4.6 * s, 7.2 * s));
+            painter.rect_stroke(capsule, 2.3 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(-4.2, -0.5), p(-3.8, 2.6)], stroke);
+            painter.line_segment([p(-3.8, 2.6), p(3.8, 2.6)], stroke);
+            painter.line_segment([p(3.8, 2.6), p(4.2, -0.5)], stroke);
+            painter.line_segment([p(0.0, 2.6), p(0.0, 5.4)], stroke);
+            painter.line_segment([p(-2.4, 5.4), p(2.4, 5.4)], stroke);
+        }
+        Icon::DrawerToggle => {
+            let outer = egui::Rect::from_center_size(center, egui::vec2(12.6 * s, 10.6 * s));
+            painter.rect_stroke(outer, 2.0 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(1.8, -5.0), p(1.8, 5.0)], stroke);
+        }
+        Icon::Stranger => {
+            painter.circle_stroke(p(-1.4, -2.2), 2.6 * s, stroke);
+            painter.line_segment([p(-5.6, 5.0), p(-4.4, 2.2)], stroke);
+            painter.line_segment([p(-4.4, 2.2), p(1.6, 2.2)], stroke);
+            painter.line_segment([p(1.6, 2.2), p(2.8, 5.0)], stroke);
+            painter.text(
+                p(4.4, -1.6),
+                egui::Align2::CENTER_CENTER,
+                "?",
+                egui::FontId::proportional(7.5 * s),
+                color,
+            );
         }
     }
 }

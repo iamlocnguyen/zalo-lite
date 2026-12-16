@@ -674,11 +674,23 @@ impl ZaloEngine {
         let group_list = groups::fetch_all_groups(&self.http, &sess)?;
         let f_cnt = friend_list.len() as i64;
         let g_cnt = group_list.len() as i64;
+        let pinned_res = account::fetch_pinned_conversations(&self.http, &sess).ok();
+        let muted_res = account::fetch_muted_conversations(&self.http, &sess).ok();
+        let archived_res = account::fetch_archived_conversations(&self.http, &sess).ok();
         {
             let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
             let _ = db.merge_self_alias_threads(&sess.uid, &sess.self_aliases);
             db.sync_friends_and_groups(&sess.uid, &friend_list, &group_list, req_started_ms)?;
+            let _ = db.apply_remote_conversation_flags(
+                &sess.uid,
+                pinned_res.as_deref(),
+                muted_res.as_deref(),
+                archived_res.as_deref(),
+            );
             let _ = db.ensure_self_cloud(&sess.uid);
+        }
+        if let Ok(labels) = account::fetch_labels(&self.http, &sess) {
+            self.emit_event(UiEvent::LabelsLoaded(labels));
         }
         // Best-effort sync of recent personal Cloud messages and unresolved stranger/OA profiles
         // after releasing the DB lock.
@@ -1168,7 +1180,10 @@ impl ZaloEngine {
             db.mark_conversation_read(&sess.uid, thread_type, thread_id)?;
             db.get_latest_message(&sess.uid, thread_type, thread_id)?
         };
-        if let Some(meta) = latest {
+        if thread_type == 0 && sess.is_self_alias(thread_id) {
+            return Ok(());
+        }
+        if let Some(meta) = latest.filter(|m| !m.is_self && !m.msg_id.is_empty()) {
             let _ = messaging::send_seen(&self.http, &sess, thread_type, thread_id, &meta);
         }
         Ok(())
@@ -1762,6 +1777,11 @@ impl ZaloEngine {
     pub fn get_labels(&self) -> Result<Vec<LabelItem>, String> {
         let sess = self.require_session()?;
         account::fetch_labels(&self.http, &sess)
+    }
+
+    pub fn toggle_conversation_label(&self, label_id: i64, thread_id: &str) -> Result<Vec<LabelItem>, String> {
+        let sess = self.require_session()?;
+        account::toggle_conversation_label(&self.http, &sess, label_id, thread_id)
     }
 
     pub fn get_quick_messages(&self) -> Result<Vec<QuickMessageItem>, String> {

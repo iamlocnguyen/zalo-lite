@@ -277,6 +277,82 @@ impl ChatStore {
                 )
                 .map_err(|e| format!("Migrate conversations.resolved_at failed: {e}"))?;
         }
+        if !conv_cols.contains("last_delivered_ts") {
+            self.conn
+                .execute(
+                    "ALTER TABLE conversations ADD COLUMN last_delivered_ts INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("Migrate conversations.last_delivered_ts failed: {e}"))?;
+        }
+        if !conv_cols.contains("last_seen_ts") {
+            self.conn
+                .execute(
+                    "ALTER TABLE conversations ADD COLUMN last_seen_ts INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("Migrate conversations.last_seen_ts failed: {e}"))?;
+        }
+        if !conv_cols.contains("last_seen_uids") {
+            self.conn
+                .execute(
+                    "ALTER TABLE conversations ADD COLUMN last_seen_uids TEXT NOT NULL DEFAULT '[]'",
+                    [],
+                )
+                .map_err(|e| format!("Migrate conversations.last_seen_uids failed: {e}"))?;
+        }
+        // Normalize legacy recalled messages stored with raw `[chat.delete]` / `[chat.undo]` text.
+        let _ = self.conn.execute(
+            "UPDATE messages
+             SET deleted = 1, kind = 'text', text = 'Tin nhắn đã được thu hồi', url = '', thumb = ''
+             WHERE deleted = 0
+               AND (msg_type IN ('chat.delete', 'chat.undo')
+                    OR TRIM(text) IN ('[chat.delete]', '[chat.undo]'))",
+            [],
+        );
+        let _ = self.conn.execute(
+            "UPDATE conversations
+             SET last_message_preview = CASE
+                 WHEN last_message_preview LIKE 'Bạn: %' THEN 'Bạn: Tin nhắn đã được thu hồi'
+                 WHEN instr(last_message_preview, ': [chat.') > 0
+                     THEN substr(last_message_preview, 1, instr(last_message_preview, ': [chat.') + 1) || 'Tin nhắn đã được thu hồi'
+                 ELSE 'Tin nhắn đã được thu hồi'
+             END
+             WHERE last_message_preview LIKE '%[chat.delete]%'
+                OR last_message_preview LIKE '%[chat.undo]%'",
+            [],
+        );
+        // Upgrade legacy synced voice (`6`), location (`18`/`32`), sticker (`10`), and group event (`20`/`26`) rows.
+        let _ = self.conn.execute(
+            "UPDATE messages
+             SET kind = 'voice',
+                 text = CASE WHEN TRIM(text) IN ('', '[6]') THEN '[Tin nhắn thoại]' ELSE text END
+             WHERE msg_type = '6' AND kind != 'voice' AND deleted = 0",
+            [],
+        );
+        let _ = self.conn.execute(
+            "UPDATE messages
+             SET kind = 'location',
+                 text = CASE WHEN TRIM(text) IN ('', '[18]', '[32]') THEN 'Vị trí được chia sẻ' ELSE text END
+             WHERE msg_type IN ('18', '32') AND kind != 'location' AND deleted = 0",
+            [],
+        );
+        let _ = self.conn.execute(
+            "UPDATE messages
+             SET kind = 'sticker', text = '[Sticker]'
+             WHERE msg_type IN ('10', '3')
+               AND kind = 'text'
+               AND deleted = 0
+               AND (TRIM(text) = '[Sticker]' OR (TRIM(text) LIKE '[^%,%^]' AND length(TRIM(text)) < 32))",
+            [],
+        );
+        let _ = self.conn.execute(
+            "UPDATE messages
+             SET kind = 'system',
+                 text = COALESCE(NULLIF(TRIM(json_extract(raw_json, '$.msg')), ''), NULLIF(TRIM(text), ''), 'Thông báo nhóm')
+             WHERE msg_type IN ('20', '26') AND kind = 'text' AND deleted = 0 AND json_valid(raw_json)",
+            [],
+        );
         // Normalize any legacy self-reactions saved with `user_id = '0'` or `''` into `account_id`
         // so single reactions never render as duplicate counts.
         let _ = self.conn.execute(
@@ -1085,13 +1161,21 @@ fn insert_message_in_tx(
     } else {
         serde_json::to_string(&msg.attachments).unwrap_or_else(|_| "[]".to_string())
     };
-    let raw_preview = build_preview(&msg.kind, &msg.text, &msg.file_name);
-    let preview = format_conversation_preview(
-        msg.thread_type,
-        msg.is_self,
-        &msg.sender_name,
-        &raw_preview,
-    );
+    let raw_preview = if msg.deleted {
+        "Tin nhắn đã được thu hồi".to_string()
+    } else {
+        build_preview(&msg.kind, &msg.text, &msg.file_name)
+    };
+    let preview = if msg.kind == "system" {
+        raw_preview
+    } else {
+        format_conversation_preview(
+            msg.thread_type,
+            msg.is_self,
+            &msg.sender_name,
+            &raw_preview,
+        )
+    };
 
     let cli_trimmed = msg.cli_msg_id.trim();
     if !cli_trimmed.is_empty() && cli_trimmed != "0" {
@@ -1260,7 +1344,8 @@ impl ChatStore {
             .prepare(
                 "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
                         last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
-                        is_friend, resolve_status
+                        is_friend, resolve_status,
+                        last_delivered_ts, last_seen_ts, last_seen_uids
                  FROM conversations
                  WHERE account_id = ?1
                    AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
@@ -1288,7 +1373,8 @@ impl ChatStore {
                 .query_row(
                     "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
                             last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
-                            is_friend, resolve_status
+                            is_friend, resolve_status,
+                            last_delivered_ts, last_seen_ts, last_seen_uids
                      FROM conversations
                      WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?1
                        AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
@@ -1299,6 +1385,40 @@ impl ChatStore {
                 .optional()
             {
                 out.push(cloud_row);
+            }
+        }
+        // Enrich group rows with cached member counts and up to 4 member avatars for Zalo PC collage rendering.
+        let mut group_stats: HashMap<String, (i32, Vec<String>)> = HashMap::new();
+        if let Ok(mut g_stmt) = self.conn.prepare(
+            "SELECT group_id, COUNT(*), group_concat(NULLIF(avatar_url, ''), '|')
+             FROM group_members
+             WHERE account_id = ?1
+             GROUP BY group_id",
+        ) {
+            if let Ok(g_rows) = g_stmt.query_map(params![account_id], |row| {
+                let gid: String = row.get(0)?;
+                let cnt: i32 = row.get(1).unwrap_or(0);
+                let raw_avs: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+                let avs: Vec<String> = raw_avs
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("https://"))
+                    .take(4)
+                    .map(str::to_string)
+                    .collect();
+                Ok((gid, (cnt, avs)))
+            }) {
+                for (gid, info) in g_rows.flatten() {
+                    group_stats.insert(gid, info);
+                }
+            }
+        }
+        for c in &mut out {
+            if c.thread_type == 1 {
+                if let Some((cnt, avs)) = group_stats.get(&c.thread_id) {
+                    c.member_count = *cnt;
+                    c.member_avatars = avs.clone();
+                }
             }
         }
         Ok(out)
@@ -1725,6 +1845,149 @@ impl ChatStore {
         Ok(())
     }
 
+    /// Clears `unread_count` to `0` only if currently non-zero, returning `true` when updated.
+    pub fn clear_unread_if_needed(&self, account_id: &str, thread_type: i32, thread_id: &str) -> Result<bool, String> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE conversations SET unread_count = 0
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND unread_count != 0",
+                params![account_id, thread_type, thread_id],
+            )
+            .map_err(|e| format!("clear_unread_if_needed failed: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Applies authoritative remote `pinned`, `muted`, and `archived` conversation flags fetched from Zalo.
+    pub fn apply_remote_conversation_flags(
+        &mut self,
+        account_id: &str,
+        pinned: Option<&[(i32, String)]>,
+        muted: Option<&[(i32, String)]>,
+        archived: Option<&[(i32, String)]>,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin apply_remote_conversation_flags failed: {e}"))?;
+        if let Some(list) = pinned {
+            let _ = tx.execute(
+                "UPDATE conversations SET pinned = 0 WHERE account_id = ?1 AND pinned != 0",
+                params![account_id],
+            );
+            let mut stmt = tx
+                .prepare("UPDATE conversations SET pinned = 1 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3")
+                .map_err(|e| format!("Prepare pin update failed: {e}"))?;
+            for (tt, tid) in list {
+                let _ = stmt.execute(params![account_id, tt, tid]);
+            }
+        }
+        if let Some(list) = muted {
+            let _ = tx.execute(
+                "UPDATE conversations SET muted = 0 WHERE account_id = ?1 AND muted != 0",
+                params![account_id],
+            );
+            let mut stmt = tx
+                .prepare("UPDATE conversations SET muted = 1 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3")
+                .map_err(|e| format!("Prepare mute update failed: {e}"))?;
+            for (tt, tid) in list {
+                let _ = stmt.execute(params![account_id, tt, tid]);
+            }
+        }
+        if let Some(list) = archived {
+            let _ = tx.execute(
+                "UPDATE conversations SET archived = 0 WHERE account_id = ?1 AND archived != 0",
+                params![account_id],
+            );
+            let mut stmt = tx
+                .prepare("UPDATE conversations SET archived = 1 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3")
+                .map_err(|e| format!("Prepare archived update failed: {e}"))?;
+            for (tt, tid) in list {
+                let _ = stmt.execute(params![account_id, tt, tid]);
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("Commit apply_remote_conversation_flags failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Updates `last_delivered_ts`, `last_seen_ts`, and `last_seen_uids` monotonically for a thread.
+    /// When `msg_id_opt` is provided without a timestamp, resolves the message timestamp from `messages`.
+    pub fn record_delivery_receipt(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+        msg_id_opt: Option<&str>,
+        delivered_ts: i64,
+        seen_ts: i64,
+        seen_uids: &[String],
+    ) -> Result<(i64, i64, Vec<String>), String> {
+        let mut resolved_msg_ts = 0_i64;
+        if let Some(mid) = msg_id_opt.map(str::trim).filter(|s| !s.is_empty() && *s != "0") {
+            resolved_msg_ts = self
+                .conn
+                .query_row(
+                    "SELECT ts FROM messages WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND (msg_id = ?4 OR cli_msg_id = ?4) LIMIT 1",
+                    params![account_id, thread_type, thread_id, mid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+        }
+        let eff_delivered = if delivered_ts > 0 {
+            delivered_ts.max(resolved_msg_ts)
+        } else if seen_ts > 0 || !seen_uids.is_empty() {
+            resolved_msg_ts.max(seen_ts)
+        } else {
+            0
+        };
+        let eff_seen = if seen_ts > 0 {
+            seen_ts.max(resolved_msg_ts)
+        } else if !seen_uids.is_empty() {
+            resolved_msg_ts.max(chrono::Utc::now().timestamp_millis())
+        } else {
+            0
+        };
+
+        let existing: Option<(i64, i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT last_delivered_ts, last_seen_ts, last_seen_uids FROM conversations
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 LIMIT 1",
+                params![account_id, thread_type, thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let (prev_del, prev_seen, prev_uids_json) = existing.unwrap_or((0, 0, "[]".to_string()));
+        let new_del = prev_del.max(eff_delivered).max(eff_seen);
+        let new_seen = prev_seen.max(eff_seen);
+        let mut merged_uids: Vec<String> = serde_json::from_str(&prev_uids_json).unwrap_or_default();
+        if eff_seen > prev_seen && !seen_uids.is_empty() {
+            merged_uids = seen_uids.to_vec();
+        } else {
+            for u in seen_uids {
+                if !u.is_empty() && !merged_uids.contains(u) {
+                    merged_uids.push(u.clone());
+                }
+            }
+        }
+        let uids_json = serde_json::to_string(&merged_uids).unwrap_or_else(|_| "[]".to_string());
+        let _ = self.conn.execute(
+            "UPDATE conversations
+             SET last_delivered_ts = MAX(last_delivered_ts, ?4),
+                 last_seen_ts = MAX(last_seen_ts, ?5),
+                 last_seen_uids = ?6
+             WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+            params![account_id, thread_type, thread_id, new_del, new_seen, uids_json],
+        );
+        Ok((new_del, new_seen, merged_uids))
+    }
+
     /// Marks conversation as having at least 1 unread message.
     pub fn mark_conversation_unread(&self, account_id: &str, thread_type: i32, thread_id: &str) -> Result<(), String> {
         self.conn
@@ -1990,6 +2253,12 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
 /// Formats conversation sidebar preview with sender prefix for self (`"Bạn: ..."`)
 /// or group messages (`"{sender_name}: ..."`), returning `preview` unchanged for 1:1 peer texts.
 fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
+    let seen_uids_raw: String = row.get::<_, String>(15).unwrap_or_default();
+    let last_seen_uids = if seen_uids_raw.trim().is_empty() || seen_uids_raw == "[]" {
+        Vec::new()
+    } else {
+        serde_json::from_str(&seen_uids_raw).unwrap_or_default()
+    };
     Ok(Conversation {
         thread_type: row.get(0)?,
         thread_id: row.get(1)?,
@@ -2004,6 +2273,11 @@ fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversatio
         auto_delete_ms: row.get(10).unwrap_or(0),
         is_friend: row.get::<_, Option<i64>>(11).ok().flatten().map(|v| v != 0),
         resolve_status: row.get::<_, String>(12).unwrap_or_default(),
+        last_delivered_ts: row.get::<_, i64>(13).unwrap_or(0),
+        last_seen_ts: row.get::<_, i64>(14).unwrap_or(0),
+        last_seen_uids,
+        member_count: 0,
+        member_avatars: Vec::new(),
     })
 }
 
@@ -2088,21 +2362,43 @@ pub(crate) fn format_conversation_preview(
 
 fn build_preview(kind: &str, text: &str, file_name: &str) -> String {
     let trimmed = text.trim();
-    if !trimmed.is_empty() {
+    if !trimmed.is_empty() && kind != "image" && kind != "file" && kind != "sticker" {
         return trimmed.chars().take(120).collect();
     }
     match kind {
-        "image" => "[Hình ảnh]".to_string(),
+        "image" => {
+            if !trimmed.is_empty() {
+                format!("📷 {trimmed}").chars().take(120).collect()
+            } else {
+                "📷 Hình ảnh".to_string()
+            }
+        }
         "sticker" => "[Sticker]".to_string(),
         "file" => {
             if file_name.trim().is_empty() {
-                "[Tệp đính kèm]".to_string()
+                "📎 Tệp đính kèm".to_string()
             } else {
-                format!("[Tệp] {file_name}")
+                format!("📎 {file_name}").chars().take(120).collect()
             }
         }
-        "video" => "[Video]".to_string(),
-        "voice" => "[Tin nhắn thoại]".to_string(),
-        _ => "[Tin nhắn]".to_string(),
+        "video" => "🎬 Video".to_string(),
+        "voice" => "🎤 Tin nhắn thoại".to_string(),
+        "location" => "📍 Vị trí".to_string(),
+        "link" => {
+            if !trimmed.is_empty() {
+                trimmed.chars().take(120).collect()
+            } else if !file_name.trim().is_empty() {
+                format!("🔗 {file_name}").chars().take(120).collect()
+            } else {
+                "🔗 Liên kết".to_string()
+            }
+        }
+        _ => {
+            if !trimmed.is_empty() {
+                trimmed.chars().take(120).collect()
+            } else {
+                "[Tin nhắn]".to_string()
+            }
+        }
     }
 }

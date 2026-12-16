@@ -189,6 +189,204 @@ pub fn fetch_labels(agent: &ureq::Agent, session: &ZaloSession) -> Result<Vec<La
     Ok(out)
 }
 
+/// Fetches pinned conversation keys (`getPinConversations`) and parses `"u<uid>"` / `"g<gid>"` into `(thread_type, thread_id)`.
+pub fn fetch_pinned_conversations(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+) -> Result<Vec<(i32, String)>, String> {
+    let url = format!("{}/api/pinconvers/list", session.service_url("conversation")?);
+    let data = call_zalo_api(
+        agent,
+        session,
+        "GET",
+        &url,
+        &[],
+        Some(&json!({ "imei": session.imei })),
+    )?;
+    let mut out = Vec::new();
+    if let Some(arr) = data.get("conversations").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(raw) = item.as_str() {
+                if let Some(gid) = raw.strip_prefix('g') {
+                    if !gid.is_empty() {
+                        out.push((1, gid.to_string()));
+                    }
+                } else if let Some(uid) = raw.strip_prefix('u') {
+                    let canonical = crate::zalo::auth::canonical_thread_id(
+                        0,
+                        uid,
+                        &session.uid,
+                        &session.self_aliases,
+                    );
+                    if !canonical.is_empty() {
+                        out.push((0, canonical));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Fetches muted conversation list (`getMute`) as `(thread_type, thread_id)` pairs that are currently active.
+pub fn fetch_muted_conversations(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+) -> Result<Vec<(i32, String)>, String> {
+    let url = format!("{}/api/social/profile/getmute", session.service_url("profile")?);
+    let data = call_zalo_api(
+        agent,
+        session,
+        "GET",
+        &url,
+        &[],
+        Some(&json!({ "imei": session.imei })),
+    )?;
+    let now_s = chrono::Utc::now().timestamp();
+    let mut out = Vec::new();
+    for (key, tt) in [("chatEntries", 0_i32), ("groupChatEntries", 1_i32)] {
+        if let Some(arr) = data.get(key).and_then(|v| v.as_array()) {
+            for entry in arr {
+                let dur = entry.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+                let start = entry.get("startTime").and_then(|v| v.as_i64()).unwrap_or(0);
+                let active = dur < 0 || (dur > 0 && start + dur > now_s);
+                if active {
+                    if let Some(id) = value_to_string(entry.get("id")).filter(|s| !s.is_empty()) {
+                        out.push((tt, id));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Fetches archived conversation list (`getArchivedChatList`) as `(thread_type, thread_id)` pairs.
+pub fn fetch_archived_conversations(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+) -> Result<Vec<(i32, String)>, String> {
+    let url = format!("{}/api/archivedchat/list", session.service_url("label")?);
+    let data = call_zalo_api(
+        agent,
+        session,
+        "GET",
+        &url,
+        &[],
+        Some(&json!({ "version": 1, "imei": session.imei })),
+    )?;
+    let mut out = Vec::new();
+    if let Some(arr) = data.get("items").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if let Some(gid) = s.strip_prefix('g') {
+                    out.push((1, gid.to_string()));
+                } else if let Some(uid) = s.strip_prefix('u') {
+                    out.push((0, uid.to_string()));
+                } else if !s.is_empty() {
+                    out.push((0, s.to_string()));
+                }
+            } else if let Some(obj) = item.as_object() {
+                let id = value_to_string(obj.get("id").or_else(|| obj.get("threadId")))
+                    .unwrap_or_default();
+                let tt = obj
+                    .get("type")
+                    .or_else(|| obj.get("threadType"))
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| {
+                        obj.get("isGroup")
+                            .and_then(|v| v.as_bool())
+                            .map(i64::from)
+                    })
+                    .unwrap_or(0) as i32;
+                if !id.is_empty() {
+                    out.push((tt, id));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Toggles membership of `(thread_type, thread_id)` in a Zalo classification label (`updateLabels`).
+pub fn toggle_conversation_label(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    label_id: i64,
+    thread_id: &str,
+) -> Result<Vec<LabelItem>, String> {
+    let get_url = format!("{}/api/convlabel/get", session.service_url("label")?);
+    let cur = call_zalo_api(
+        agent,
+        session,
+        "GET",
+        &get_url,
+        &[],
+        Some(&json!({ "imei": session.imei })),
+    )?;
+    let version = cur.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+    let mut label_arr: Vec<Value> = match cur.get("labelData") {
+        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s).unwrap_or_default(),
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    let tid = thread_id.trim();
+    let mut found = false;
+    for item in &mut label_arr {
+        if item.get("id").and_then(|v| v.as_i64()) == Some(label_id) {
+            found = true;
+            let mut convs: Vec<String> = item
+                .get("conversations")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| value_to_string(Some(x))).collect())
+                .unwrap_or_default();
+            if let Some(pos) = convs.iter().position(|c| c == tid) {
+                convs.remove(pos);
+            } else {
+                convs.push(tid.to_string());
+            }
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("conversations".to_string(), json!(convs));
+            }
+        }
+    }
+    if !found {
+        return Err("Không tìm thấy nhãn phân loại cần cập nhật.".to_string());
+    }
+    let upd_url = format!("{}/api/convlabel/update", session.service_url("label")?);
+    let payload = json!({
+        "labelData": Value::Array(label_arr.clone()).to_string(),
+        "version": version,
+        "imei": session.imei,
+    });
+    let upd = call_zalo_api(agent, session, "POST", &upd_url, &[], Some(&payload))?;
+    let updated_val = match upd.get("labelData") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Array(label_arr)),
+        Some(v) if v.is_array() => v.clone(),
+        _ => Value::Array(label_arr),
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = updated_val.as_array() {
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let color = item.get("color").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let conversations: Vec<String> = item
+                .get("conversations")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| value_to_string(Some(x))).collect())
+                .unwrap_or_default();
+            out.push(LabelItem {
+                id,
+                text,
+                color,
+                conversations,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Lists saved quick-reply messages (`getQuickMessageList`).
 pub fn fetch_quick_messages(
     agent: &ureq::Agent,

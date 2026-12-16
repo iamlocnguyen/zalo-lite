@@ -147,12 +147,27 @@ pub fn is_borderless_sticker(m: &ChatMessage) -> bool {
     m.kind == "sticker" && !m.deleted && m.quote.is_none() && m.text.is_empty()
 }
 
+/// Returns `true` when `m` is a standalone single photo/image without caption or quote,
+/// which Zalo PC renders directly on the canvas with an `HD` pill and bottom timestamp pill.
+pub fn is_standalone_image(m: &ChatMessage) -> bool {
+    m.kind == "image"
+        && !m.deleted
+        && m.quote.is_none()
+        && m.text.is_empty()
+        && m.attachments.len() <= 1
+        && is_renderable_image_ref(primary_image_url(m))
+}
+
 /// Returns `true` when two adjacent messages belong to the same Zalo PC visual cluster.
 pub fn can_group_messages(prev: &ChatMessage, cur: &ChatMessage) -> bool {
-    if prev.deleted || cur.deleted {
+    if prev.deleted || cur.deleted || prev.kind == "system" || cur.kind == "system" {
         return false;
     }
-    if is_borderless_sticker(prev) || is_borderless_sticker(cur) {
+    if is_borderless_sticker(prev)
+        || is_borderless_sticker(cur)
+        || is_standalone_image(prev)
+        || is_standalone_image(cur)
+    {
         return false;
     }
     if prev.is_self != cur.is_self || prev.sender_id != cur.sender_id {
@@ -290,6 +305,24 @@ pub fn format_sidebar_ts(ts_ms: i64) -> String {
         .to_string();
     }
     dt.format("%d/%m").to_string()
+}
+
+/// Formats relative Zalo PC sidebar timestamps (`"Vài giây"`, `"X phút"`, `"X giờ"`, `"Hôm qua"`, `T2..CN`, `dd/MM`).
+pub fn format_sidebar_ts_relative(ts_ms: i64, now_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    let diff_s = ((now_ms - ts_ms) / 1000).max(0);
+    if diff_s < 60 {
+        return "Vài giây".to_string();
+    }
+    if diff_s < 3600 {
+        return format!("{} phút", diff_s / 60);
+    }
+    if diff_s < 86_400 && same_calendar_day(ts_ms, now_ms) {
+        return format!("{} giờ", diff_s / 3600);
+    }
+    format_sidebar_ts(ts_ms)
 }
 
 /// Formats `HH:MM` inside chat bubbles.
@@ -817,12 +850,17 @@ pub fn render_chat_feed(
     let mut top_visible_candidate: Option<(String, f32)> = None;
     let mut anchored_new_rel_top: Option<f32> = None;
 
-    // Identify the latest sent self message so only it displays the subtle "Đã gửi" status tick.
+    let active_conv = feed
+        .conversations
+        .iter()
+        .find(|c| c.thread_type == feed.thread_type && c.thread_id == feed.thread_id);
+
+    // Identify the latest sent self message so only it displays the subtle status pill (`Đã gửi`/`Đã nhận`/`Đã xem`).
     let latest_self_sent_id = feed
         .messages
         .iter()
         .rev()
-        .find(|m| m.is_self && !m.deleted && m.delivery == DeliveryStatus::Sent)
+        .find(|m| m.is_self && !m.deleted && m.kind != "system" && m.delivery == DeliveryStatus::Sent)
         .map(|m| m.msg_id.as_str());
 
     let scroll_out = egui::ScrollArea::vertical()
@@ -876,6 +914,20 @@ pub fn render_chat_feed(
                     ui.add_space(8.0);
                 }
 
+                if m.kind == "system" && !m.deleted {
+                    ui.add_space(4.0);
+                    let sys_txt = if m.text.trim().is_empty() {
+                        "Thông báo hệ thống"
+                    } else {
+                        m.text.trim()
+                    };
+                    render_centered_divider(ui, p, row_avail_w, sys_txt, false);
+                    ui.add_space(6.0);
+                    continue;
+                }
+
+                let standalone_img = is_standalone_image(m);
+                let borderless_media = meta.is_borderless_sticker || standalone_img;
                 let img_url = primary_image_url(m);
                 let inner_max = (max_bubble_w - 26.0).max(120.0);
                 let self_content_w = if m.is_self {
@@ -938,7 +990,7 @@ pub fn render_chat_feed(
                         }
                     }
                     if m.is_self {
-                        let pad = if meta.is_borderless_sticker { 4.0 } else { 26.0 };
+                        let pad = if borderless_media { 4.0 } else { 26.0 };
                         let total_w = (self_content_w + pad).min(max_bubble_w);
                         let spacer = (row_avail_w - total_w - select_gutter - 4.0).max(0.0);
                         ui.add_space(spacer);
@@ -1004,7 +1056,7 @@ pub fn render_chat_feed(
                         0.0
                     };
 
-                    let (mut bubble_bg, mut bubble_border) = if meta.is_borderless_sticker {
+                    let (mut bubble_bg, mut bubble_border) = if borderless_media {
                         (egui::Color32::TRANSPARENT, egui::Color32::TRANSPARENT)
                     } else if m.deleted {
                         (p.surface, p.border_soft)
@@ -1013,15 +1065,15 @@ pub fn render_chat_feed(
                     } else {
                         (p.peer_bubble, p.peer_border)
                     };
-                    if is_highlighted && !meta.is_borderless_sticker {
+                    if is_highlighted && !borderless_media {
                         bubble_bg = lerp_color(bubble_bg, p.primary_soft, 0.75 * highlight_mix);
                         bubble_border = lerp_color(bubble_border, p.primary, highlight_mix);
-                    } else if is_batch_selected && !meta.is_borderless_sticker {
+                    } else if is_batch_selected && !borderless_media {
                         bubble_bg = lerp_color(bubble_bg, p.primary_soft, 0.55);
                         bubble_border = p.primary;
                     }
 
-                    let frame = if meta.is_borderless_sticker {
+                    let frame = if borderless_media {
                         egui::Frame::NONE
                             .fill(egui::Color32::TRANSPARENT)
                             .stroke(if is_highlighted || is_batch_selected {
@@ -1226,6 +1278,66 @@ pub fn render_chat_feed(
                                                         .sense(egui::Sense::click());
                                                 }
                                                 let img_resp = ui.add(img_widget);
+                                                if standalone_img && att_kind == "image" {
+                                                    // Paint Zalo PC "HD" pill on top-left and quick 👍 circle on bottom-right.
+                                                    let hd_rect = egui::Rect::from_min_size(
+                                                        img_resp.rect.min + egui::vec2(7.0, 7.0),
+                                                        egui::vec2(26.0, 17.0),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        hd_rect,
+                                                        4.0,
+                                                        egui::Color32::from_black_alpha(150),
+                                                    );
+                                                    ui.painter().text(
+                                                        hd_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "HD",
+                                                        egui::FontId::proportional(10.0),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                    if !m.msg_id.is_empty() && m.delivery == DeliveryStatus::Sent {
+                                                        let like_center = egui::pos2(
+                                                            img_resp.rect.right() - 14.0,
+                                                            img_resp.rect.bottom() - 2.0,
+                                                        );
+                                                        let like_rect = egui::Rect::from_center_size(
+                                                            like_center,
+                                                            egui::vec2(22.0, 22.0),
+                                                        );
+                                                        let like_resp = ui
+                                                            .interact(
+                                                                like_rect,
+                                                                ui.id().with(("img_like", &m.msg_id)),
+                                                                egui::Sense::click(),
+                                                            )
+                                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                            .on_hover_text("Thả thích 👍");
+                                                        ui.painter().circle_filled(
+                                                            like_center,
+                                                            10.5,
+                                                            if like_resp.hovered() { p.elevated } else { p.surface },
+                                                        );
+                                                        ui.painter().circle_stroke(
+                                                            like_center,
+                                                            10.5,
+                                                            egui::Stroke::new(1.0_f32, p.border),
+                                                        );
+                                                        icons::paint_icon(
+                                                            ui.painter(),
+                                                            like_center,
+                                                            11.0,
+                                                            Icon::ThumbUp,
+                                                            if like_resp.hovered() { p.primary } else { p.subtext },
+                                                        );
+                                                        if like_resp.clicked() {
+                                                            actions.push(ChatFeedAction::React {
+                                                                msg_id: m.msg_id.clone(),
+                                                                icon: "/-strong".to_string(),
+                                                            });
+                                                        }
+                                                    }
+                                                }
                                                 if att_kind == "image"
                                                     && (att_url.starts_with("https://")
                                                         || slot_img.starts_with("https://"))
@@ -1387,14 +1499,27 @@ pub fn render_chat_feed(
                                         });
                                     }
 
-                                    if meta.show_timestamp {
-                                        ui.add_space(2.0);
+                                    if meta.show_timestamp || standalone_img {
+                                        ui.add_space(if standalone_img { 4.0 } else { 2.0 });
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 5.0;
-                                            ui.colored_label(
-                                                p.muted,
-                                                egui::RichText::new(format_hhmm(m.ts)).size(10.5),
-                                            );
+                                            if standalone_img || meta.is_borderless_sticker {
+                                                egui::Frame::NONE
+                                                    .fill(p.status_pill_bg)
+                                                    .corner_radius(9.0)
+                                                    .inner_margin(egui::Margin::symmetric(7, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.colored_label(
+                                                            egui::Color32::from_rgb(225, 230, 240),
+                                                            egui::RichText::new(format_hhmm(m.ts)).size(10.5),
+                                                        );
+                                                    });
+                                            } else {
+                                                ui.colored_label(
+                                                    p.muted,
+                                                    egui::RichText::new(format_hhmm(m.ts)).size(10.5),
+                                                );
+                                            }
                                             if m.is_self {
                                                 match m.delivery {
                                                     DeliveryStatus::Sending => {
@@ -1457,28 +1582,7 @@ pub fn render_chat_feed(
                                                             );
                                                         }
                                                     }
-                                                    DeliveryStatus::Sent => {
-                                                        if latest_self_sent_id
-                                                            == Some(m.msg_id.as_str())
-                                                        {
-                                                            let (ir, _) = ui.allocate_exact_size(
-                                                                egui::vec2(11.0, 11.0),
-                                                                egui::Sense::hover(),
-                                                            );
-                                                            icons::paint_icon(
-                                                                ui.painter(),
-                                                                ir.center(),
-                                                                10.0,
-                                                                Icon::Check,
-                                                                p.muted,
-                                                            );
-                                                            ui.colored_label(
-                                                                p.muted,
-                                                                egui::RichText::new("Đã gửi")
-                                                                    .size(10.5),
-                                                            );
-                                                        }
-                                                    }
+                                                    DeliveryStatus::Sent => {}
                                                 }
                                             }
                                         });
@@ -1493,7 +1597,7 @@ pub fn render_chat_feed(
                     } else {
                         bubble_resp
                     };
-                    if !meta.is_borderless_sticker
+                    if !borderless_media
                         && !m.deleted
                         && matches!(meta.pos, BubblePos::Single | BubblePos::First)
                         && bubble_resp.rect.height() >= 24.0
@@ -1528,6 +1632,63 @@ pub fn render_chat_feed(
                     }
                 })
                 .response;
+
+                // Zalo PC outside status pill directly below the latest self-sent message:
+                // "✓ Đã gửi" -> "✓✓ Đã nhận" -> "Đã xem" (+ viewer avatars in groups).
+                if latest_self_sent_id == Some(m.msg_id.as_str()) {
+                    let (is_seen, is_delivered, seen_uids) = active_conv
+                        .map(|c| {
+                            (
+                                c.last_seen_ts >= m.ts && m.ts > 0,
+                                c.last_delivered_ts >= m.ts && m.ts > 0,
+                                c.last_seen_uids.as_slice(),
+                            )
+                        })
+                        .unwrap_or((false, false, &[]));
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::Frame::NONE
+                                .fill(p.status_pill_bg)
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let (icon, label, tint) = if is_seen {
+                                            (
+                                                Icon::DoubleCheck,
+                                                if feed.thread_type == 1 && !seen_uids.is_empty() {
+                                                    format!("{} người đã xem", seen_uids.len())
+                                                } else {
+                                                    "Đã xem".to_string()
+                                                },
+                                                egui::Color32::from_rgb(147, 197, 253),
+                                            )
+                                        } else if is_delivered {
+                                            (
+                                                Icon::DoubleCheck,
+                                                "Đã nhận".to_string(),
+                                                egui::Color32::from_rgb(225, 230, 240),
+                                            )
+                                        } else {
+                                            (
+                                                Icon::Check,
+                                                "Đã gửi".to_string(),
+                                                egui::Color32::from_rgb(200, 206, 218),
+                                            )
+                                        };
+                                        let (ir, _) = ui.allocate_exact_size(
+                                            egui::vec2(12.0, 11.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        icons::paint_icon(ui.painter(), ir.center(), 10.5, icon, tint);
+                                        ui.colored_label(tint, egui::RichText::new(label).size(10.5));
+                                    });
+                                });
+                        });
+                    });
+                }
 
                 // Double-click empty row margin outside the bubble to quick-reply without breaking
                 // double-click word selection inside `.selectable(true)` message text.
@@ -2021,7 +2182,7 @@ fn compute_self_content_width(
     p: &ThemePalette,
     m: &ChatMessage,
     meta: MessageGroupMeta,
-    is_latest_self_sent: bool,
+    _is_latest_self_sent: bool,
     img_url: &str,
     inner_max: f32,
     image_cache: &HashMap<String, egui::TextureHandle>,
@@ -2036,10 +2197,10 @@ fn compute_self_content_width(
         };
     }
 
-    let mut cw = if m.delivery != DeliveryStatus::Sent || (meta.show_timestamp && is_latest_self_sent) {
+    let mut cw = if m.delivery != DeliveryStatus::Sent {
         118.0_f32
     } else if meta.show_timestamp {
-        56.0_f32
+        48.0_f32
     } else {
         18.0_f32
     };
@@ -2197,8 +2358,51 @@ fn render_rich_file_card(
     url: &str,
     actions: &mut Vec<ChatFeedAction>,
 ) {
-    let (ext_tag, ext_color) = theme::file_extension_badge(label, kind);
     ui.add_space(3.0);
+    if kind == "voice" {
+        egui::Frame::NONE
+            .fill(p.input_bg)
+            .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+            .corner_radius(14.0)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (mr, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                    ui.painter().circle_filled(mr.center(), 11.0, p.primary);
+                    icons::paint_icon(ui.painter(), mr.center(), 12.0, Icon::Mic, egui::Color32::WHITE);
+                    let (wr, _) = ui.allocate_exact_size(egui::vec2(72.0, 18.0), egui::Sense::hover());
+                    for (idx, h) in [4.0, 9.0, 14.0, 7.0, 12.0, 15.0, 8.0, 11.0, 5.0].iter().enumerate() {
+                        let x = wr.left() + 4.0 + idx as f32 * 7.5;
+                        ui.painter().line_segment(
+                            [egui::pos2(x, wr.center().y - h * 0.5), egui::pos2(x, wr.center().y + h * 0.5)],
+                            egui::Stroke::new(2.0_f32, p.primary),
+                        );
+                    }
+                    ui.hyperlink_to(egui::RichText::new("Nghe / Tải").small().color(p.primary), url)
+                        .on_hover_text("Mở tệp âm thanh");
+                });
+            });
+        return;
+    }
+    if kind == "link" {
+        egui::Frame::NONE
+            .fill(p.input_bg)
+            .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (lr, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                    icons::paint_icon(ui.painter(), lr.center(), 14.0, Icon::Link, p.primary);
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(label).small().strong().color(p.text)).truncate());
+                        ui.hyperlink_to(egui::RichText::new(url).small().color(p.primary), url);
+                    });
+                });
+            });
+        return;
+    }
+    let (ext_tag, ext_color) = theme::file_extension_badge(label, kind);
     egui::Frame::NONE
         .fill(p.input_bg)
         .stroke(egui::Stroke::new(1.0_f32, p.border_soft))

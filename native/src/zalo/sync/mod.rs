@@ -672,12 +672,12 @@ fn classify_proto_attach(a: &SyncProtoAttach) -> (String, String, String, String
         "video"
     } else if a_type.contains("voice") {
         "voice"
+    } else if a_type.contains("recommended") {
+        "link"
     } else if a_type.contains("photo") || a_type.contains("img") || a_type.contains("gif") || !thumb.is_empty() {
         "image"
     } else if a_type.contains("file") || (!file_name.is_empty() && !url.is_empty()) {
         "file"
-    } else if a_type.contains("recommended") {
-        "link"
     } else {
         "text"
     };
@@ -722,6 +722,7 @@ pub fn normalize_proto_message_with_aliases(
     let mut url = String::new();
     let mut thumb = String::new();
     let mut file_name = String::new();
+    let mut deleted = false;
 
     if let Some(a) = attach {
         let (k, u, t, f) = classify_proto_attach(a);
@@ -735,6 +736,45 @@ pub fn normalize_proto_message_with_aliases(
                 text = a.description.clone();
             } else if !a.title.is_empty() {
                 text = a.title.clone();
+            }
+        }
+    }
+
+    let trimmed = text.trim();
+    if trimmed == "[chat.delete]" || trimmed == "[chat.undo]" {
+        deleted = true;
+        kind = "text".to_string();
+        text = "Tin nhắn đã được thu hồi".to_string();
+        url.clear();
+        thumb.clear();
+    } else if msg.msg_type == 6 && kind == "text" {
+        kind = "voice".to_string();
+        if trimmed.is_empty() || trimmed == "[6]" {
+            text = "[Tin nhắn thoại]".to_string();
+        }
+    } else if matches!(msg.msg_type, 18 | 32) && kind == "text" {
+        kind = "location".to_string();
+        if trimmed.is_empty() || trimmed == "[18]" || trimmed == "[32]" {
+            text = "Vị trí được chia sẻ".to_string();
+        }
+    } else if matches!(msg.msg_type, 3 | 10)
+        && kind == "text"
+        && (trimmed == "[Sticker]"
+            || (trimmed.starts_with("[^") && trimmed.ends_with("^]") && trimmed.len() < 32))
+    {
+        kind = "sticker".to_string();
+        text = "[Sticker]".to_string();
+    } else if matches!(msg.msg_type, 20 | 26) && kind == "text" {
+        kind = "system".to_string();
+        if trimmed.is_empty() {
+            if let Some(msg_txt) = attach
+                .and_then(|a| serde_json::from_str::<Value>(&a.params).ok())
+                .and_then(|v| v.get("msg").and_then(|m| m.as_str()).map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+            {
+                text = msg_txt;
+            } else {
+                text = "Thông báo nhóm".to_string();
             }
         }
     }
@@ -816,7 +856,7 @@ pub fn normalize_proto_message_with_aliases(
         url,
         thumb,
         file_name,
-        deleted: false,
+        deleted,
         quote,
         attachments,
         msg_type: msg.msg_type.to_string(),
