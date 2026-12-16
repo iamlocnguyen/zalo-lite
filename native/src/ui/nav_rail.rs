@@ -1,10 +1,10 @@
-//! Official Zalo PC / Zalo Web far-left Navigation Rail (64px, Zalo Blue `#0068FF`).
+//! Official Zalo PC 26.12.10 far-left Navigation Rail (70px, `#005AE0` Light / `#121416` Dark).
 //! Uses pure `Painter` vector icons (0 GPU textures, 0 extra RAM) for Chat, Contacts,
-//! My Cloud, Quick Messages, and Settings, plus user avatar with online status dot.
+//! My Cloud, Quick Messages, and Settings, plus 48px user avatar with online status dot.
 use egui;
 
 use crate::ui::icons::{self, Icon};
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{self, ThemePalette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveNav {
@@ -20,7 +20,7 @@ pub enum NavRailAction {
     OpenSettings,
 }
 
-/// Renders the fixed 64px Zalo Blue left Navigation Rail matching official Zalo PC geometry.
+/// Renders the fixed 70px Zalo Blue left Navigation Rail matching official Zalo PC 26.12.10 geometry.
 pub fn render_nav_rail(
     ctx: &egui::Context,
     p: &ThemePalette,
@@ -36,17 +36,22 @@ pub fn render_nav_rail(
     let mut action: Option<NavRailAction> = None;
 
     egui::SidePanel::left("zalo_nav_rail")
-        .exact_width(64.0)
+        .exact_width(theme::NAV_RAIL_W)
         .resizable(false)
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
                 .fill(p.nav_rail_bg)
-                .inner_margin(egui::Margin::symmetric(0, 14)),
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: 0,
+                    top: 6,
+                    bottom: 12,
+                }),
         )
         .show(ctx, |ui| {
             if p.is_dark {
-                let rail_rect = ui.max_rect().expand2(egui::vec2(0.0, 14.0));
+                let rail_rect = ui.max_rect().expand2(egui::vec2(0.0, 12.0));
                 ui.painter().vline(
                     rail_rect.right(),
                     rail_rect.y_range(),
@@ -54,7 +59,7 @@ pub fn render_nav_rail(
                 );
             }
             ui.vertical_centered(|ui| {
-                // Top: My Avatar (click -> Profile & My QR)
+                // Top: My 48px Avatar (click -> Thông tin tài khoản & Mã QR)
                 let initial = account_name
                     .trim()
                     .chars()
@@ -62,29 +67,36 @@ pub fn render_nav_rail(
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_else(|| "Z".to_string());
                 let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+                    ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::click());
                 ui.painter().circle_stroke(
                     rect.center(),
-                    20.5,
+                    25.0,
                     egui::Stroke::new(
                         if resp.hovered() { 2.0_f32 } else { 1.0_f32 },
-                        egui::Color32::from_white_alpha(if resp.hovered() { 190 } else { 85 }),
+                        egui::Color32::from_white_alpha(if resp.hovered() { 210 } else { 115 }),
                     ),
                 );
                 if let Some(tex) = own_avatar {
-                    let img_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(38.0, 38.0));
+                    let img_rect = egui::Rect::from_center_size(
+                        rect.center(),
+                        egui::vec2(theme::AVATAR_L, theme::AVATAR_L),
+                    );
                     ui.put(
                         img_rect,
-                        egui::Image::new((tex.id(), img_rect.size())).corner_radius(19.0),
+                        egui::Image::new((tex.id(), img_rect.size()))
+                            .corner_radius(theme::AVATAR_L * 0.5),
                     );
                 } else {
-                    ui.painter()
-                        .circle_filled(rect.center(), 19.0, egui::Color32::WHITE);
+                    ui.painter().circle_filled(
+                        rect.center(),
+                        theme::AVATAR_L * 0.5,
+                        egui::Color32::WHITE,
+                    );
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         initial,
-                        egui::FontId::proportional(16.0),
+                        egui::FontId::proportional(18.0),
                         p.nav_blue,
                     );
                 }
@@ -197,7 +209,7 @@ pub fn render_nav_rail(
     action
 }
 
-/// Renders a single rounded Zalo PC rail button (46x46) centered in the 64px rail.
+/// Renders a single rounded Zalo PC rail button (52x52) centered in the 70px rail.
 fn rail_icon_button(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -206,8 +218,9 @@ fn rail_icon_button(
     selected: bool,
     badge: Option<&str>,
 ) -> egui::Response {
-    let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 46.0), egui::Sense::click());
-    let tile_rect = egui::Rect::from_center_size(row_rect.center(), egui::vec2(44.0, 44.0));
+    let (row_rect, resp) =
+        ui.allocate_exact_size(egui::vec2(theme::NAV_RAIL_W, 54.0), egui::Sense::click());
+    let tile_rect = egui::Rect::from_center_size(row_rect.center(), egui::vec2(48.0, 48.0));
     let bg = if selected {
         p.nav_rail_active
     } else if resp.hovered() {
@@ -230,7 +243,7 @@ fn rail_icon_button(
     } else {
         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 225)
     };
-    icons::paint_icon(ui.painter(), tile_rect.center(), 21.0, icon, icon_color);
+    icons::paint_icon(ui.painter(), tile_rect.center(), 23.0, icon, icon_color);
 
     if let Some(b) = badge {
         let b_w = if b.len() >= 3 { 24.0 } else { 18.0 };

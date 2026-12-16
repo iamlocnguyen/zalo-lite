@@ -61,6 +61,8 @@ pub enum ContactsAction {
     SendFriendRequest(String),
     JoinGroupInvite(String),
     JoinGroupByLink(String),
+    RemoveFriend(String),
+    SetBlockUser(String, bool),
     FetchAvatar(String),
 }
 
@@ -78,17 +80,25 @@ pub fn render_contacts_workspace(
 
     // Left sub-navigation matching official Zalo PC Contacts sidebar (304px)
     egui::SidePanel::left("contacts_sidebar")
-        .exact_width(304.0)
+        .exact_width(theme::SIDEBAR_W)
         .resizable(false)
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
                 .fill(p.sidebar)
                 .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
-                .inner_margin(egui::Margin::symmetric(12, 14)),
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 0,
+                    bottom: 14,
+                }),
         )
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            let hdr_resp = ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), theme::HEADER_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
                 ui.label(
                     egui::RichText::new("Danh bạ")
                         .strong()
@@ -125,8 +135,15 @@ pub fn render_contacts_workspace(
                         actions.push(ContactsAction::OpenFindPhone);
                     }
                 });
-            });
-            ui.add_space(12.0);
+                },
+            );
+            let hdr_rect = hdr_resp.response.rect;
+            ui.painter().hline(
+                (hdr_rect.left() - 12.0)..=(hdr_rect.right() + 12.0),
+                hdr_rect.bottom(),
+                egui::Stroke::new(1.0_f32, p.border_soft),
+            );
+            ui.add_space(10.0);
 
             let req_badge = state.incoming_requests.len();
             let inv_badge = state.group_invites.len();
@@ -187,52 +204,91 @@ pub fn render_contacts_workspace(
             }
         });
 
-    // Central panel displaying the selected Contacts tab
+    // Central panel displaying the 68px official Zalo header bar + active Contacts tab
     egui::CentralPanel::default()
-        .frame(
+        .frame(egui::Frame::NONE.fill(p.bg_canvas))
+        .show(ctx, |ui| {
+            let (hdr_icon, hdr_title) = match state.tab {
+                ContactsTab::Friends => (Icon::Contacts, "Danh sách bạn bè"),
+                ContactsTab::Groups => (Icon::UsersPlus, "Danh sách nhóm và cộng đồng"),
+                ContactsTab::FriendRequests => (Icon::UserPlus, "Lời mời kết bạn"),
+                ContactsTab::GroupInvites => (Icon::Pin, "Lời mời vào nhóm và cộng đồng"),
+            };
+            let full_w = ui.available_width();
+            let hdr_frame = egui::Frame::NONE
+                .fill(p.surface)
+                .inner_margin(egui::Margin::symmetric(22, 0))
+                .show(ui, |ui| {
+                    ui.set_min_width((full_w - 44.0).max(120.0));
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), theme::HEADER_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let (ir, _) = ui.allocate_exact_size(
+                                egui::vec2(22.0, 22.0),
+                                egui::Sense::hover(),
+                            );
+                            icons::paint_icon(ui.painter(), ir.center(), 18.0, hdr_icon, p.subtext);
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(hdr_title)
+                                    .strong()
+                                    .size(16.0)
+                                    .color(p.text),
+                            );
+                        },
+                    );
+                });
+            let hrect = hdr_frame.response.rect;
+            ui.painter().hline(
+                hrect.left()..=hrect.right(),
+                hrect.bottom(),
+                egui::Stroke::new(1.0_f32, p.border_soft),
+            );
+
             egui::Frame::NONE
-                .fill(p.bg_canvas)
-                .inner_margin(egui::Margin::symmetric(22, 16)),
-        )
-        .show(ctx, |ui| match state.tab {
-            ContactsTab::Friends => render_friends_tab(
-                ui,
-                p,
-                state,
-                conversations,
-                own_id,
-                avatar_cache,
-                &mut queued_avatars,
-                &mut actions,
-            ),
-            ContactsTab::Groups => render_groups_tab(
-                ui,
-                p,
-                state,
-                conversations,
-                own_id,
-                avatar_cache,
-                &mut queued_avatars,
-                &mut actions,
-            ),
-            ContactsTab::FriendRequests => render_requests_tab(
-                ui,
-                p,
-                state,
-                conversations,
-                avatar_cache,
-                &mut queued_avatars,
-                &mut actions,
-            ),
-            ContactsTab::GroupInvites => render_group_invites_tab(
-                ui,
-                p,
-                state,
-                conversations,
-                avatar_cache,
-                &mut queued_avatars,
-                &mut actions,
-            ),
+                .inner_margin(egui::Margin::symmetric(22, 16))
+                .show(ui, |ui| match state.tab {
+                    ContactsTab::Friends => render_friends_tab(
+                        ui,
+                        p,
+                        state,
+                        conversations,
+                        own_id,
+                        avatar_cache,
+                        &mut queued_avatars,
+                        &mut actions,
+                    ),
+                    ContactsTab::Groups => render_groups_tab(
+                        ui,
+                        p,
+                        state,
+                        conversations,
+                        own_id,
+                        avatar_cache,
+                        &mut queued_avatars,
+                        &mut actions,
+                    ),
+                    ContactsTab::FriendRequests => render_requests_tab(
+                        ui,
+                        p,
+                        state,
+                        conversations,
+                        avatar_cache,
+                        &mut queued_avatars,
+                        &mut actions,
+                    ),
+                    ContactsTab::GroupInvites => render_group_invites_tab(
+                        ui,
+                        p,
+                        state,
+                        conversations,
+                        avatar_cache,
+                        &mut queued_avatars,
+                        &mut actions,
+                    ),
+                });
         });
 
     actions
@@ -356,7 +412,7 @@ fn render_friends_tab(
                         queued_avatars,
                         actions,
                     );
-                    theme::draw_avatar_ex(ui, p, &disp, 34.0, false, false, av_tex, Some(is_on));
+                    theme::draw_avatar_ex(ui, p, &disp, 44.0, false, false, av_tex, Some(is_on));
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.add(
@@ -376,6 +432,34 @@ fn render_friends_tab(
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let disp_menu = disp.clone().into_owned();
+                        ui.menu_button("•••", |ui| {
+                            if ui.button("Nhắn tin").clicked() {
+                                actions.push(ContactsAction::OpenConversation(
+                                    0,
+                                    f.thread_id.clone(),
+                                    disp_menu.clone(),
+                                ));
+                                ui.close();
+                            }
+                            if ui.button("Chặn người này").clicked() {
+                                actions.push(ContactsAction::SetBlockUser(
+                                    f.thread_id.clone(),
+                                    true,
+                                ));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(egui::RichText::new("Hủy kết bạn").color(p.danger))
+                                .clicked()
+                            {
+                                actions.push(ContactsAction::RemoveFriend(
+                                    f.thread_id.clone(),
+                                ));
+                                ui.close();
+                            }
+                        });
                         if theme::primary_button(ui, p, "Nhắn tin").clicked() {
                             actions.push(ContactsAction::OpenConversation(
                                 0,
@@ -493,7 +577,7 @@ fn render_groups_tab(
                         queued_avatars,
                         actions,
                     );
-                    theme::draw_avatar_ex(ui, p, &disp, 34.0, true, false, av_tex, None);
+                    theme::draw_avatar_ex(ui, p, &disp, 44.0, true, false, av_tex, None);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.add(
@@ -585,7 +669,7 @@ fn render_requests_tab(
                         ui,
                         p,
                         &req.display_name,
-                        34.0,
+                        44.0,
                         false,
                         false,
                         av_tex,
@@ -637,7 +721,7 @@ fn render_requests_tab(
                         ui,
                         p,
                         &s.display_name,
-                        30.0,
+                        38.0,
                         false,
                         false,
                         av_tex,
@@ -687,7 +771,7 @@ fn render_requests_tab(
                         ui,
                         p,
                         &s.display_name,
-                        30.0,
+                        38.0,
                         false,
                         false,
                         av_tex,
@@ -754,7 +838,7 @@ fn render_group_invites_tab(
                         ui,
                         p,
                         &inv.group_name,
-                        34.0,
+                        44.0,
                         true,
                         false,
                         av_tex,

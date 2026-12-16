@@ -838,6 +838,7 @@ impl ZaloEngine {
                 sender_id: q.sender_id,
                 sender_name: q_name,
                 text: q.text,
+                thumb: q.thumb,
             }
         });
         let inc = IncomingMessage {

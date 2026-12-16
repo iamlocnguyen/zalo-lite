@@ -140,6 +140,56 @@ pub struct QuoteInfo {
     pub sender_name: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub thumb: String,
+}
+
+/// Contact name card payload extracted from `chat.recommended` (`recomm.userinfo` / `sendCard`).
+#[derive(Debug, Clone, Default)]
+pub struct ContactCardInfo {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: String,
+    pub phone: String,
+    pub qr_url: String,
+}
+
+/// Voice message duration metadata extracted from `chat.voice` `params`.
+#[derive(Debug, Clone, Default)]
+pub struct VoiceCardInfo {
+    pub duration_ms: i64,
+}
+
+/// Video message metadata extracted from `chat.video.msg` `params`.
+#[derive(Debug, Clone, Default)]
+pub struct VideoCardInfo {
+    pub duration_ms: i64,
+}
+
+/// Shared geographic location extracted from `chat.location.new` / `chat.livelocation`.
+#[derive(Debug, Clone, Default)]
+pub struct LocationCardInfo {
+    pub lat: f64,
+    pub lon: f64,
+    pub label: String,
+}
+
+/// Historical call log metadata extracted from Zalo call event messages.
+#[derive(Debug, Clone, Default)]
+pub struct CallLogInfo {
+    pub is_video: bool,
+    pub missed: bool,
+    pub duration_sec: i64,
+}
+
+/// Optional rich-card metadata hydrated from `raw_json` / `msg_type` for Zalo PC parity rendering.
+#[derive(Debug, Clone, Default)]
+pub struct RichCardMeta {
+    pub contact_card: Option<ContactCardInfo>,
+    pub voice: Option<VoiceCardInfo>,
+    pub video: Option<VideoCardInfo>,
+    pub location: Option<LocationCardInfo>,
+    pub call_log: Option<CallLogInfo>,
 }
 
 /// Aggregated reaction count pill.
@@ -224,6 +274,9 @@ pub struct ChatMessage {
     /// Lightweight sticker metadata preserved on optimistic sticker bubbles for one-click retry.
     #[serde(skip)]
     pub sticker_meta: Option<StickerItem>,
+    /// Parsed rich-card metadata (`card`, `voice`, `video`, `location`, `call`) hydrated from `raw_json`.
+    #[serde(skip)]
+    pub rich: RichCardMeta,
 }
 
 /// Owned payload returned only when an optimistic image/file upload fails so the user can retry
@@ -736,6 +789,10 @@ pub enum UiEvent {
     ConversationMuted(i32, String, bool),
     UpdateStatus(crate::updater::UpdateUiStatus),
     UpdateApplyResult(Result<crate::updater::UpdateApplyOutcome, String>),
+    VoiceAudioReady {
+        msg_id: String,
+        result: Result<std::path::PathBuf, String>,
+    },
     Toast(String),
 }
 

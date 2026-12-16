@@ -172,6 +172,17 @@ extern "system" {
     ) -> i32;
 }
 
+#[link(name = "winmm")]
+extern "system" {
+    fn mciSendStringW(
+        lpsz_command: *const u16,
+        lpsz_return_string: *mut u16,
+        cch_return: u32,
+        hwnd_callback: *mut c_void,
+    ) -> u32;
+    fn mciGetErrorStringW(fdw_error: u32, lpsz_error_text: *mut u16, cch_error_text: u32) -> i32;
+}
+
 /// RAII wrapper around COM initialization (`CoUninitialize` called only if this scope initialized COM).
 struct ComScope {
     should_uninit: bool,
@@ -559,6 +570,82 @@ pub fn self_check_com_and_version() -> Result<(), String> {
     })();
     let _ = std::fs::remove_dir_all(&tmp_root);
     res
+}
+
+/// Detects a suitable audio file extension from media magic bytes or URL fallback.
+pub fn detect_voice_extension(bytes: &[u8], url: &str) -> &'static str {
+    if bytes.len() >= 4 && &bytes[..4] == b"RIFF" {
+        "wav"
+    } else if bytes.len() >= 3 && (&bytes[..3] == b"ID3" || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)) {
+        "mp3"
+    } else if bytes.len() >= 4 && &bytes[..4] == b"OggS" {
+        "ogg"
+    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        "m4a"
+    } else {
+        let lower = url.to_ascii_lowercase();
+        if lower.contains(".wav") {
+            "wav"
+        } else if lower.contains(".mp3") {
+            "mp3"
+        } else if lower.contains(".ogg") {
+            "ogg"
+        } else if lower.contains(".aac") {
+            "aac"
+        } else {
+            "m4a"
+        }
+    }
+}
+
+fn run_mci(cmd: &str) -> Result<String, String> {
+    let wide = to_wide_null(cmd);
+    let mut ret = [0u16; 128];
+    let err = unsafe { mciSendStringW(wide.as_ptr(), ret.as_mut_ptr(), ret.len() as u32, null_mut()) };
+    if err == 0 {
+        let end = ret.iter().position(|&c| c == 0).unwrap_or(ret.len());
+        Ok(OsString::from_wide(&ret[..end]).to_string_lossy().into_owned())
+    } else {
+        let mut msg = [0u16; 256];
+        let ok = unsafe { mciGetErrorStringW(err, msg.as_mut_ptr(), msg.len() as u32) };
+        let desc = if ok != 0 {
+            let end = msg.iter().position(|&c| c == 0).unwrap_or(msg.len());
+            OsString::from_wide(&msg[..end]).to_string_lossy().into_owned()
+        } else {
+            format!("MCI error {err}")
+        };
+        Err(desc)
+    }
+}
+
+/// Stops any active Windows MCI voice playback (`zl_voice`) and removes the temporary audio file.
+/// Must be called from the UI thread because Windows MCI aliases are thread-affine.
+pub fn stop_voice_playback(temp_path: Option<&Path>) {
+    let _ = run_mci("close zl_voice");
+    if let Some(p) = temp_path {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Starts playing a local audio file via Windows MCI (`mpegvideo`).
+/// Must be called from the UI thread so subsequent [`is_voice_playing`] checks match the alias.
+pub fn play_voice_file(path: &Path) -> Result<(), String> {
+    let _ = run_mci("close zl_voice");
+    let escaped = path.to_string_lossy().replace('"', "");
+    let open_cmd = format!("open \"{escaped}\" type mpegvideo alias zl_voice");
+    run_mci(&open_cmd).or_else(|_| run_mci(&format!("open \"{escaped}\" alias zl_voice")))?;
+    if let Err(e) = run_mci("play zl_voice") {
+        let _ = run_mci("close zl_voice");
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Returns `true` while the active `zl_voice` MCI clip is actively playing.
+pub fn is_voice_playing() -> bool {
+    run_mci("status zl_voice mode")
+        .map(|s| s.trim().eq_ignore_ascii_case("playing"))
+        .unwrap_or(false)
 }
 
 fn notify_shell_shortcut_changed(shortcut_path: &Path, existed: bool) {

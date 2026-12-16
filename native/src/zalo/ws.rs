@@ -16,7 +16,10 @@ use tungstenite::http::Request;
 use tungstenite::{Connector, Message};
 use url::Url;
 
-use crate::models::{AccountInfo, BackendState, ChatMessage, QuoteInfo, SharedNotifyState, UiEvent};
+use crate::models::{
+    AccountInfo, BackendState, CallLogInfo, ChatMessage, ContactCardInfo, LocationCardInfo,
+    QuoteInfo, RichCardMeta, SharedNotifyState, UiEvent, VideoCardInfo, VoiceCardInfo,
+};
 use crate::zalo::auth::{value_to_string, ZaloSession};
 use crate::zalo::crypto::decode_ws_event_data;
 use crate::zalo::dpapi::data_dir;
@@ -1374,11 +1377,26 @@ pub fn normalize_ws_message_with_aliases(
         } else {
             String::new()
         };
+        let thumb = q
+            .get("attach")
+            .and_then(|a| {
+                if let Some(s) = a.as_str() {
+                    serde_json::from_str::<Value>(s).ok()
+                } else if a.is_object() {
+                    Some(a.clone())
+                } else {
+                    None
+                }
+            })
+            .and_then(|a| a.get("thumb").and_then(|v| v.as_str()).map(str::to_string))
+            .or_else(|| q.get("thumb").and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_default();
         Some(QuoteInfo {
             msg_id: value_to_string(q.get("globalMsgId")).unwrap_or_default(),
             sender_id: if owner_id == "0" { own_uid.to_string() } else { owner_id },
             sender_name,
             text: q.get("msg").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            thumb,
         })
     });
 
@@ -1510,23 +1528,40 @@ fn extract_content_full(
                 })
                 .unwrap_or_else(|| "{}".to_string());
             let params_obj = serde_json::from_str::<Value>(&params_str).ok();
+            let action_str = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let is_zinstant = params_str.contains("zinstantdata_id") || obj.contains_key("zinstantdata_id");
             let is_group_poll = !is_zinstant
                 && (mt_lower == "group.poll" || (mt_lower == "24" && thread_type == 1));
+            let is_contact_card = action_str.contains("recomm.userinfo")
+                || ((mt_lower.contains("recommended") || mt_lower == "12")
+                    && params_obj.as_ref().is_some_and(|p| {
+                        p.get("contactUid").is_some()
+                            || p.get("userId").is_some()
+                            || p.get("qrCodeUrl").is_some()
+                            || p.get("action").and_then(|v| v.as_str()).is_some_and(|a| a.contains("userinfo"))
+                    }));
+            let is_call_log = mt_lower.contains("call")
+                || params_obj.as_ref().is_some_and(|p| {
+                    p.get("callType").is_some() || p.get("callStatus").is_some() || p.get("isCaller").is_some()
+                });
             let is_webchat_system = mt_lower == "webchat"
                 && obj.get("msg").is_none()
                 && href.is_empty()
-                && !title.is_empty();
+                && !title.is_empty()
+                && !is_call_log;
             let is_group_event = mt_lower == "group.event"
                 || mt_lower == "event"
                 || mt_lower == "20"
-                || mt_lower == "26"
-                || (mt_lower == "24" && !is_group_poll)
+                || (mt_lower == "24" && !is_group_poll && !is_zinstant)
                 || is_webchat_system;
             let is_location = mt_lower.contains("location") || mt_lower == "18" || mt_lower == "32";
 
             let kind = if is_group_poll {
                 "poll"
+            } else if is_call_log {
+                "call"
+            } else if is_contact_card {
+                "card"
             } else if is_group_event {
                 "system"
             } else if is_location {
@@ -1541,7 +1576,7 @@ fn extract_content_full(
                 "voice"
             } else if mt_lower.contains("share.file") || (!title.is_empty() && !href.is_empty() && !mt_lower.contains("recommended")) {
                 "file"
-            } else if mt_lower.contains("recommended") || mt_lower == "12" {
+            } else if mt_lower.contains("recommended") || mt_lower == "12" || mt_lower.contains("webcontent") || mt_lower.contains("ecard") {
                 "link"
             } else {
                 "text"
@@ -1556,6 +1591,29 @@ fn extract_content_full(
                     .or_else(|| if !desc.is_empty() { Some(desc.as_str()) } else { None })
                     .unwrap_or("Cuộc bình chọn trong nhóm")
                     .to_string()
+            } else if kind == "card" {
+                if !title.is_empty() {
+                    title.clone()
+                } else {
+                    params_obj
+                        .as_ref()
+                        .and_then(|p| {
+                            p.get("displayName")
+                                .or_else(|| p.get("dName"))
+                                .or_else(|| p.get("name"))
+                                .and_then(|v| v.as_str())
+                        })
+                        .unwrap_or("Danh thiếp Zalo")
+                        .to_string()
+                }
+            } else if kind == "call" {
+                if !title.is_empty() {
+                    title.clone()
+                } else if !desc.is_empty() {
+                    desc.clone()
+                } else {
+                    "Cuộc gọi Zalo".to_string()
+                }
             } else if !desc.is_empty() {
                 desc
             } else if kind == "system" {
@@ -1573,7 +1631,11 @@ fn extract_content_full(
             } else if kind == "voice" {
                 "[Tin nhắn thoại]".to_string()
             } else if kind == "location" {
-                "Vị trí được chia sẻ".to_string()
+                if !title.is_empty() {
+                    title.clone()
+                } else {
+                    "Vị trí được chia sẻ".to_string()
+                }
             } else if kind == "link" {
                 if !title.is_empty() {
                     title.clone()
@@ -1584,7 +1646,13 @@ fn extract_content_full(
                 obj.get("msg")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("[{msg_type}]"))
+                    .unwrap_or_else(|| {
+                        if !title.is_empty() {
+                            title.clone()
+                        } else {
+                            format!("[{msg_type}]")
+                        }
+                    })
             } else {
                 String::new()
             };
@@ -1893,8 +1961,220 @@ pub(crate) fn extract_poll_id_from_raw_json(raw_json: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// Parses rich Zalo PC card metadata (`card`, `voice`, `video`, `location`, `call`) from
+/// `raw_json` + `msg_type`, returning the normalized `(kind, RichCardMeta)` pair.
+pub(crate) fn parse_rich_card_meta(
+    raw_kind: &str,
+    msg_type: &str,
+    title: &str,
+    text: &str,
+    url: &str,
+    thumb: &str,
+    raw_json: &str,
+) -> (String, RichCardMeta) {
+    let mut meta = RichCardMeta::default();
+    let mut kind = raw_kind.to_string();
+    let mt_lower = msg_type.to_ascii_lowercase();
+    let params = serde_json::from_str::<Value>(raw_json).ok();
+
+    let has_card_params = params.as_ref().is_some_and(|p| {
+        p.get("contactUid").is_some()
+            || p.get("userId").is_some()
+            || p.get("qrCodeUrl").is_some()
+            || p.get("phone").is_some()
+            || p.get("action")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a.contains("userinfo"))
+    });
+    if kind == "card"
+        || ((mt_lower.contains("recommended") || mt_lower == "12") && has_card_params)
+    {
+        kind = "card".to_string();
+        let uid = params
+            .as_ref()
+            .and_then(|p| {
+                value_to_string(p.get("contactUid").or_else(|| p.get("userId")))
+            })
+            .unwrap_or_default();
+        let display_name = if !title.trim().is_empty() {
+            title.trim().to_string()
+        } else if !text.trim().is_empty() {
+            text.trim().to_string()
+        } else {
+            params
+                .as_ref()
+                .and_then(|p| {
+                    p.get("displayName")
+                        .or_else(|| p.get("dName"))
+                        .or_else(|| p.get("name"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("Danh thiếp Zalo")
+                .to_string()
+        };
+        let avatar_url = if !thumb.trim().is_empty() {
+            thumb.trim().to_string()
+        } else {
+            params
+                .as_ref()
+                .and_then(|p| p.get("avatar").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string()
+        };
+        let phone = params
+            .as_ref()
+            .and_then(|p| value_to_string(p.get("phone")))
+            .unwrap_or_default();
+        let qr_url = params
+            .as_ref()
+            .and_then(|p| {
+                p.get("qrCodeUrl")
+                    .or_else(|| p.get("qr"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or(url)
+            .to_string();
+        meta.contact_card = Some(ContactCardInfo {
+            user_id: uid,
+            display_name,
+            avatar_url,
+            phone,
+            qr_url,
+        });
+        return (kind, meta);
+    }
+
+    if kind == "voice" || mt_lower.contains("voice") || mt_lower == "6" {
+        kind = "voice".to_string();
+        let dur_ms = params
+            .as_ref()
+            .and_then(|p| {
+                p.get("duration")
+                    .or_else(|| p.get("voiceDuration"))
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            })
+            .unwrap_or(0);
+        let norm_ms = if dur_ms > 0 && dur_ms < 1000 {
+            dur_ms * 1000
+        } else {
+            dur_ms
+        };
+        meta.voice = Some(VoiceCardInfo {
+            duration_ms: norm_ms.max(0),
+        });
+        return (kind, meta);
+    }
+
+    if kind == "video" || mt_lower.contains("video") {
+        kind = "video".to_string();
+        let dur_ms = params
+            .as_ref()
+            .and_then(|p| {
+                p.get("duration")
+                    .or_else(|| p.get("videoDuration"))
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            })
+            .unwrap_or(0);
+        let norm_ms = if dur_ms > 0 && dur_ms < 1000 {
+            dur_ms * 1000
+        } else {
+            dur_ms
+        };
+        meta.video = Some(VideoCardInfo {
+            duration_ms: norm_ms.max(0),
+        });
+        return (kind, meta);
+    }
+
+    if kind == "location" || mt_lower.contains("location") || mt_lower == "18" || mt_lower == "32" {
+        kind = "location".to_string();
+        let parse_f64 = |v: &Value| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        };
+        let lat = params
+            .as_ref()
+            .and_then(|p| p.get("lat").or_else(|| p.get("latitude")).and_then(parse_f64))
+            .unwrap_or(0.0);
+        let lon = params
+            .as_ref()
+            .and_then(|p| {
+                p.get("lon")
+                    .or_else(|| p.get("lng"))
+                    .or_else(|| p.get("longitude"))
+                    .and_then(parse_f64)
+            })
+            .unwrap_or(0.0);
+        let label = if !title.trim().is_empty() {
+            title.trim().to_string()
+        } else if !text.trim().is_empty() && text.trim() != "Vị trí được chia sẻ" {
+            text.trim().to_string()
+        } else {
+            params
+                .as_ref()
+                .and_then(|p| {
+                    p.get("address")
+                        .or_else(|| p.get("name"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("Vị trí được chia sẻ")
+                .to_string()
+        };
+        meta.location = Some(LocationCardInfo { lat, lon, label });
+        return (kind, meta);
+    }
+
+    if kind == "call"
+        || mt_lower.contains("call")
+        || params
+            .as_ref()
+            .is_some_and(|p| p.get("callType").is_some() || p.get("callStatus").is_some())
+    {
+        kind = "call".to_string();
+        let is_video = params
+            .as_ref()
+            .and_then(|p| {
+                p.get("isVideo")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| p.get("callType").and_then(|v| v.as_i64()).map(|c| c == 2))
+            })
+            .unwrap_or_else(|| text.to_lowercase().contains("video"));
+        let duration_sec = params
+            .as_ref()
+            .and_then(|p| {
+                p.get("duration")
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            })
+            .unwrap_or(0);
+        let missed = duration_sec <= 0
+            && (text.to_lowercase().contains("nhỡ")
+                || text.to_lowercase().contains("missed")
+                || params
+                    .as_ref()
+                    .and_then(|p| p.get("callStatus").and_then(|v| v.as_i64()))
+                    .is_some_and(|st| st != 1));
+        meta.call_log = Some(CallLogInfo {
+            is_video,
+            missed,
+            duration_sec: duration_sec.max(0),
+        });
+        return (kind, meta);
+    }
+
+    (kind, meta)
+}
+
 fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
-    let poll_id = if inc.kind == "poll" {
+    let (kind, rich) = parse_rich_card_meta(
+        &inc.kind,
+        &inc.msg_type,
+        &inc.file_name,
+        &inc.text,
+        &inc.url,
+        &inc.thumb,
+        &inc.raw_json,
+    );
+    let poll_id = if kind == "poll" {
         extract_poll_id_from_raw_json(&inc.raw_json)
     } else {
         0
@@ -1907,7 +2187,7 @@ fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
         sender_name: inc.sender_name.clone(),
         ts: inc.ts,
         is_self: inc.is_self,
-        kind: inc.kind.clone(),
+        kind,
         text: inc.text.clone(),
         url: inc.url.clone(),
         thumb: inc.thumb.clone(),
@@ -1917,6 +2197,7 @@ fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
         attachments: inc.attachments.clone(),
         reactions: Vec::new(),
         poll_id,
+        rich,
         ..Default::default()
     }
 }

@@ -5,6 +5,16 @@ use egui;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Exact Zalo PC 26.12.10 geometry constants (in logical points).
+pub const TITLEBAR_H: f32 = 32.0;
+pub const NAV_RAIL_W: f32 = 70.0;
+pub const SIDEBAR_W: f32 = 344.0;
+pub const HEADER_H: f32 = 68.0;
+pub const CONV_ROW_H: f32 = 72.0;
+pub const AVATAR_L: f32 = 48.0;
+pub const AVATAR_M: f32 = 40.0;
+pub const DRAWER_W: f32 = 344.0;
+
 /// User-selectable color theme matching official Zalo PC (`Light` default, `Dark` optional).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -152,6 +162,7 @@ pub struct ThemePalette {
     pub search_hit_bg: egui::Color32,
     pub jump_highlight_bg: egui::Color32,
     pub status_pill_bg: egui::Color32,
+    pub titlebar_bg: egui::Color32,
 }
 
 /// Official Zalo PC 26.12.10 Light Mode palette (`:root .light` CSS tokens).
@@ -200,6 +211,7 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     search_hit_bg: egui::Color32::from_rgb(0xFF, 0xE5, 0x8F),
     jump_highlight_bg: egui::Color32::from_rgb(0xE5, 0xF8, 0xFF),
     status_pill_bg: egui::Color32::from_rgb(0x77, 0x85, 0x9C),
+    titlebar_bg: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0),
 };
 
 /// Official Zalo PC 26.12.10 Dark Mode palette (`:root .dark` CSS tokens).
@@ -248,6 +260,7 @@ pub const ZALO_DARK: ThemePalette = ThemePalette {
     search_hit_bg: egui::Color32::from_rgb(0x8A, 0x6A, 0x00),
     jump_highlight_bg: egui::Color32::from_rgb(0x00, 0x2E, 0x3D),
     status_pill_bg: egui::Color32::from_rgb(0x28, 0x2D, 0x33),
+    titlebar_bg: egui::Color32::from_rgb(0x16, 0x19, 0x1D),
 };
 
 /// Returns the `ThemePalette` corresponding to `mode`.
@@ -613,6 +626,33 @@ pub fn card_frame(p: &ThemePalette) -> egui::Frame {
         .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
         .corner_radius(8.0)
         .inner_margin(egui::Margin::symmetric(12, 9))
+}
+
+/// Official Zalo PC `--shadow-bubble` elevation used on chat bubbles.
+pub fn bubble_shadow(p: &ThemePalette) -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 1],
+        blur: 2,
+        spread: 0,
+        color: egui::Color32::from_rgba_unmultiplied(
+            21,
+            39,
+            71,
+            if p.is_dark { 75 } else { 32 },
+        ),
+    }
+}
+
+/// Official Zalo PC 8px Info Drawer section divider band (`--layer-background-subtle`).
+pub fn drawer_band_divider(ui: &mut egui::Ui, p: &ThemePalette) {
+    ui.add_space(4.0);
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
+    let full = egui::Rect::from_min_max(
+        egui::pos2(r.left() - 14.0, r.top()),
+        egui::pos2(r.right() + 14.0, r.bottom()),
+    );
+    ui.painter().rect_filled(full, 0.0, p.titlebar_bg);
+    ui.add_space(4.0);
 }
 
 /// Draws a compact pill badge (e.g., unread counter).

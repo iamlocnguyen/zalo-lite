@@ -862,6 +862,7 @@ pub fn normalize_proto_message_with_aliases(
             sender_id: owner_id,
             sender_name: q.from_d.clone(),
             text: q_text,
+            thumb: String::new(),
         }
     });
 

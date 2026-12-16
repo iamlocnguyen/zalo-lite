@@ -196,17 +196,25 @@ pub fn render_info_drawer(
     egui::SidePanel::right("info_drawer")
         .resizable(true)
         .show_separator_line(false)
-        .default_width(304.0)
-        .min_width(272.0)
-        .max_width(360.0)
+        .default_width(theme::DRAWER_W)
+        .min_width(296.0)
+        .max_width(380.0)
         .frame(
             egui::Frame::NONE
                 .fill(p.sidebar)
                 .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
-                .inner_margin(egui::Margin::symmetric(14, 12)),
+                .inner_margin(egui::Margin {
+                    left: 14,
+                    right: 14,
+                    top: 0,
+                    bottom: 10,
+                }),
         )
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            let hdr_resp = ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), theme::HEADER_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
                 if state.tab == DrawerTab::Search {
                     ui.label(
                         egui::RichText::new("Tìm kiếm trong trò chuyện")
@@ -298,10 +306,15 @@ pub fn render_info_drawer(
                         }
                     });
                 }
-            });
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(8.0);
+                },
+            );
+            let hdr_rect = hdr_resp.response.rect;
+            ui.painter().hline(
+                (hdr_rect.left() - 14.0)..=(hdr_rect.right() + 14.0),
+                hdr_rect.bottom(),
+                egui::Stroke::new(1.0_f32, p.border_soft),
+            );
+            ui.add_space(10.0);
 
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 match state.tab {
@@ -508,7 +521,7 @@ fn render_info_tab(
     }
 
     ui.add_space(10.0);
-    ui.separator();
+    theme::drawer_band_divider(ui, p);
 
     // Reminders & Group Board quick rows ("Danh sách nhắc hẹn", "Ghi chú, ghim, bình chọn")
     let rem_resp = ui
@@ -553,7 +566,7 @@ fn render_info_tab(
             actions.push(DrawerAction::LoadReminders);
         }
     }
-    ui.separator();
+    theme::drawer_band_divider(ui, p);
 
     // Section: Ảnh/Video (4x2 thumbnail grid + "Xem tất cả")
     let mut recent_images: Vec<(String, String)> = Vec::new();
@@ -640,8 +653,7 @@ fn render_info_tab(
             }
         }
     }
-    ui.add_space(6.0);
-    ui.separator();
+    theme::drawer_band_divider(ui, p);
 
     // Section: File
     if drawer_section_header(ui, p, "File", &mut state.sec_files_open) {
@@ -689,8 +701,7 @@ fn render_info_tab(
             }
         }
     }
-    ui.add_space(6.0);
-    ui.separator();
+    theme::drawer_band_divider(ui, p);
 
     // Section: Link
     if drawer_section_header(ui, p, "Link", &mut state.sec_links_open) {
@@ -721,8 +732,7 @@ fn render_info_tab(
             }
         }
     }
-    ui.add_space(6.0);
-    ui.separator();
+    theme::drawer_band_divider(ui, p);
 
     // Section: Thiết lập bảo mật & Lưu trữ
     if drawer_section_header(ui, p, "Thiết lập bảo mật", &mut state.sec_security_open) {
@@ -757,9 +767,7 @@ fn render_info_tab(
         });
     }
 
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(6.0);
+    theme::drawer_band_divider(ui, p);
 
     if conv.thread_type == 1 {
         // Group management section
@@ -1104,7 +1112,7 @@ fn render_info_tab(
     }
 
     ui.add_space(10.0);
-    ui.separator();
+    theme::drawer_band_divider(ui, p);
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new("Vùng nguy hiểm")

@@ -46,6 +46,13 @@ pub enum Icon {
     Mic,
     DrawerToggle,
     Stranger,
+    WinMinimize,
+    WinMaximize,
+    WinRestore,
+    Play,
+    Pause,
+    MapPin,
+    PhoneCall,
 }
 
 /// Paints a crisp vector icon centered at `center` within a square of side `size`.
@@ -346,6 +353,52 @@ pub fn paint_icon(
                 egui::FontId::proportional(7.5 * s),
                 color,
             );
+        }
+        Icon::WinMinimize => {
+            painter.line_segment([p(-5.0, 0.0), p(5.0, 0.0)], stroke);
+        }
+        Icon::WinMaximize => {
+            let r = egui::Rect::from_center_size(center, egui::vec2(9.6 * s, 9.6 * s));
+            painter.rect_stroke(r, 1.0 * s, stroke, egui::StrokeKind::Middle);
+        }
+        Icon::WinRestore => {
+            let front = egui::Rect::from_min_max(p(-4.8, -2.0), p(2.4, 5.2));
+            painter.rect_stroke(front, 0.8 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(-2.2, -2.0), p(-2.2, -4.6)], stroke);
+            painter.line_segment([p(-2.2, -4.6), p(5.0, -4.6)], stroke);
+            painter.line_segment([p(5.0, -4.6), p(5.0, 2.6)], stroke);
+            painter.line_segment([p(5.0, 2.6), p(2.4, 2.6)], stroke);
+        }
+        Icon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(-3.5, -5.0), p(5.2, 0.0), p(-3.5, 5.0)],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        Icon::Pause => {
+            let left = egui::Rect::from_min_max(p(-4.0, -4.8), p(-1.2, 4.8));
+            let right = egui::Rect::from_min_max(p(1.2, -4.8), p(4.0, 4.8));
+            painter.rect_filled(left, 0.8 * s, color);
+            painter.rect_filled(right, 0.8 * s, color);
+        }
+        Icon::MapPin => {
+            painter.circle_stroke(p(0.0, -1.8), 3.8 * s, stroke);
+            painter.circle_filled(p(0.0, -1.8), 1.3 * s, color);
+            painter.line_segment([p(-3.1, 0.5), p(0.0, 6.0)], stroke);
+            painter.line_segment([p(3.1, 0.5), p(0.0, 6.0)], stroke);
+        }
+        Icon::PhoneCall => {
+            painter.line_segment([p(-4.5, -3.5), p(-2.0, -5.2)], stroke);
+            painter.line_segment([p(-2.0, -5.2), p(-0.5, -2.5)], stroke);
+            painter.line_segment([p(-0.5, -2.5), p(-2.0, -1.0)], stroke);
+            painter.line_segment([p(-2.0, -1.0), p(1.2, 2.2)], stroke);
+            painter.line_segment([p(1.2, 2.2), p(2.6, 0.8)], stroke);
+            painter.line_segment([p(2.6, 0.8), p(5.2, 2.4)], stroke);
+            painter.line_segment([p(5.2, 2.4), p(3.4, 4.8)], stroke);
+            painter.line_segment([p(-4.5, -3.5), p(-3.8, 0.2)], stroke);
+            painter.line_segment([p(-3.8, 0.2), p(0.0, 4.0)], stroke);
+            painter.line_segment([p(0.0, 4.0), p(3.4, 4.8)], stroke);
         }
     }
 }

@@ -27,6 +27,7 @@ pub struct StoredMessageMeta {
     pub ts: i64,
     pub msg_type: String,
     pub text: String,
+    pub thumb: String,
     pub ttl: i64,
 }
 
@@ -1850,7 +1851,7 @@ impl ChatStore {
     pub fn get_message_by_id(&self, account_id: &str, msg_id: &str) -> Result<Option<StoredMessageMeta>, String> {
         self.conn
             .query_row(
-                "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, text, ttl
+                "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, text, ttl, thumb
                  FROM messages WHERE account_id = ?1 AND msg_id = ?2 LIMIT 1",
                 params![account_id, msg_id],
                 |row| {
@@ -1864,6 +1865,7 @@ impl ChatStore {
                         msg_type: row.get(6).unwrap_or_default(),
                         text: row.get(7).unwrap_or_default(),
                         ttl: row.get(8).unwrap_or(0),
+                        thumb: row.get(9).unwrap_or_default(),
                     })
                 },
             )
@@ -1880,7 +1882,7 @@ impl ChatStore {
     ) -> Result<Option<StoredMessageMeta>, String> {
         self.conn
             .query_row(
-                "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, text, ttl
+                "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, text, ttl, thumb
                  FROM messages
                  WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
                  ORDER BY ts DESC LIMIT 1",
@@ -1896,6 +1898,7 @@ impl ChatStore {
                         msg_type: row.get(6).unwrap_or_default(),
                         text: row.get(7).unwrap_or_default(),
                         ttl: row.get(8).unwrap_or(0),
+                        thumb: row.get(9).unwrap_or_default(),
                     })
                 },
             )
@@ -2541,6 +2544,8 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     };
     let mut kind: String = row.get(7)?;
     let mut text: String = row.get(8)?;
+    let url: String = row.get(9)?;
+    let thumb: String = row.get(10)?;
     let mut file_name: String = row.get(11)?;
     let msg_type: String = row.get(15).unwrap_or_default();
     let raw_json: String = row.get(16).unwrap_or_default();
@@ -2548,14 +2553,21 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         kind = "system".to_string();
         text = file_name.clone();
         file_name.clear();
-    } else if msg_type.eq_ignore_ascii_case("chat.recommended") {
-        kind = "link".to_string();
     } else if msg_type.eq_ignore_ascii_case("group.poll") || text == "[group.poll]" {
         kind = "poll".to_string();
         if text == "[group.poll]" || text.is_empty() {
             text = "Cuộc bình chọn trong nhóm".to_string();
         }
     }
+    let (kind, rich) = crate::zalo::ws::parse_rich_card_meta(
+        &kind,
+        &msg_type,
+        &file_name,
+        &text,
+        &url,
+        &thumb,
+        &raw_json,
+    );
     let poll_id = if kind == "poll" {
         crate::zalo::ws::extract_poll_id_from_raw_json(&raw_json)
     } else {
@@ -2571,14 +2583,15 @@ fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         is_self: row.get::<_, i64>(6).unwrap_or(0) != 0,
         kind,
         text,
-        url: row.get(9)?,
-        thumb: row.get(10)?,
+        url,
+        thumb,
         file_name,
         deleted: row.get::<_, i64>(12).unwrap_or(0) != 0,
         quote,
         attachments,
         reactions: Vec::new(),
         poll_id,
+        rich,
         ..Default::default()
     })
 }

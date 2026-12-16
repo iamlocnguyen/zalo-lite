@@ -8,7 +8,6 @@ use egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
-    Profile,
     General,
     Appearance,
     Notifications,
@@ -28,13 +27,14 @@ pub struct SettingsModalState {
     pub qm_keyword: String,
     pub qm_title: String,
     pub auto_loaded_for_open: bool,
+    pub profile_auto_loaded: bool,
 }
 
 impl Default for SettingsModalState {
     fn default() -> Self {
         Self {
             open: false,
-            tab: SettingsTab::Profile,
+            tab: SettingsTab::General,
             profile: None,
             bio_input: String::new(),
             qr_texture: None,
@@ -43,6 +43,7 @@ impl Default for SettingsModalState {
             qm_keyword: String::new(),
             qm_title: String::new(),
             auto_loaded_for_open: false,
+            profile_auto_loaded: false,
         }
     }
 }
@@ -73,7 +74,161 @@ pub enum SettingsAction {
     QuitApp,
 }
 
-/// Renders the tabbed Profile / Privacy / Quick Messages / System modal.
+/// Renders the standalone Zalo PC "Thông tin tài khoản" modal (cover banner, 72px avatar, bio, and My QR).
+pub fn render_profile_modal(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    open_flag: &mut bool,
+    state: &mut SettingsModalState,
+    own_avatar_tex: Option<&egui::TextureHandle>,
+) -> Vec<SettingsAction> {
+    let mut actions = Vec::new();
+    if !*open_flag {
+        if !state.open {
+            state.qr_texture = None;
+            state.qr_error = None;
+        }
+        state.profile_auto_loaded = false;
+        return actions;
+    }
+
+    if !state.profile_auto_loaded {
+        state.profile_auto_loaded = true;
+        if state.profile.is_none() || state.qr_texture.is_none() {
+            actions.push(SettingsAction::LoadProfileAndQr);
+        }
+    }
+
+    let mut open = *open_flag;
+    let close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    egui::Window::new("Thông tin tài khoản")
+        .order(egui::Order::Foreground)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(406.0)
+        .show(ctx, |ui| {
+            ui.set_min_width(390.0);
+            let banner_w = ui.available_width();
+            let (banner_rect, _) =
+                ui.allocate_exact_size(egui::vec2(banner_w, 60.0), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(banner_rect, 8.0, p.primary);
+            painter.circle_filled(
+                egui::pos2(banner_rect.right() - 34.0, banner_rect.top() + 26.0),
+                42.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            );
+            painter.circle_filled(
+                egui::pos2(banner_rect.left() + 42.0, banner_rect.bottom() - 8.0),
+                28.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            );
+
+            ui.add_space(8.0);
+            if let Some(prof) = &state.profile {
+                ui.horizontal(|ui| {
+                    theme::draw_avatar_ex(
+                        ui,
+                        p,
+                        &prof.name,
+                        72.0,
+                        false,
+                        false,
+                        own_avatar_tex,
+                        Some(true),
+                    );
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(&prof.name)
+                                .strong()
+                                .size(17.5)
+                                .color(p.text),
+                        );
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "SĐT: {}  •  ID: {}",
+                                    if prof.phone.is_empty() { "Ẩn" } else { &prof.phone },
+                                    prof.user_id
+                                ))
+                                .small()
+                                .color(p.subtext),
+                            )
+                            .selectable(true),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.colored_label(
+                    p.subtext,
+                    egui::RichText::new("Tiểu sử (Bio, tối đa 200 ký tự):").small(),
+                );
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut state.bio_input)
+                            .char_limit(200)
+                            .hint_text("Nhập tiểu sử...")
+                            .desired_width((ui.available_width() - 86.0).max(160.0)),
+                    );
+                    let enter =
+                        r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if theme::primary_button(ui, p, "Lưu Bio").clicked() || enter {
+                        actions.push(SettingsAction::UpdateBio(
+                            state.bio_input.trim().to_string(),
+                        ));
+                    }
+                });
+            } else if theme::primary_button(ui, p, "Tải hồ sơ & Mã QR").clicked() {
+                actions.push(SettingsAction::LoadProfileAndQr);
+            }
+
+            if let Some(tex) = &state.qr_texture {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("Mã QR cá nhân của tôi")
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(egui::Color32::WHITE)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(12.0)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Image::new(tex)
+                                    .max_size(egui::vec2(175.0, 155.0))
+                                    .maintain_aspect_ratio(true),
+                            );
+                        });
+                });
+            } else if let Some(ref err) = state.qr_error {
+                ui.add_space(8.0);
+                ui.colored_label(p.danger, err);
+            } else if state.profile.is_some() {
+                ui.add_space(8.0);
+                ui.colored_label(p.muted, "Đang tải mã QR cá nhân...");
+            }
+        });
+
+    *open_flag = open && !close_now;
+    if !*open_flag && !state.open {
+        state.qr_texture = None;
+    }
+    actions
+}
+
+/// Renders the tabbed Settings, Privacy Controls, Quick Messages (`/`), and System modal.
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_modal(
     ctx: &egui::Context,
@@ -84,13 +239,15 @@ pub fn render_settings_modal(
     mute_notif_sound: bool,
     ui_prefs: &theme::UiPreferences,
     update_status: &UpdateUiStatus,
-    own_avatar_tex: Option<&egui::TextureHandle>,
+    profile_modal_open: bool,
 ) -> Vec<SettingsAction> {
     let mut actions = Vec::new();
     if !state.open {
-        // Ensure QR GPU texture is freed whenever closed
-        state.qr_texture = None;
-        state.qr_error = None;
+        if !profile_modal_open {
+            // Ensure QR GPU texture is freed whenever closed
+            state.qr_texture = None;
+            state.qr_error = None;
+        }
         state.auto_loaded_for_open = false;
         return actions;
     }
@@ -98,9 +255,6 @@ pub fn render_settings_modal(
     if !state.auto_loaded_for_open {
         state.auto_loaded_for_open = true;
         match state.tab {
-            SettingsTab::Profile if state.profile.is_none() || state.qr_texture.is_none() => {
-                actions.push(SettingsAction::LoadProfileAndQr);
-            }
             SettingsTab::Privacy if state.privacy.is_none() => {
                 actions.push(SettingsAction::LoadPrivacy);
             }
@@ -113,7 +267,7 @@ pub fn render_settings_modal(
 
     let mut open = state.open;
     let close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    egui::Window::new("Cài đặt Zalo Lite")
+    egui::Window::new("Cài đặt")
         .order(egui::Order::Foreground)
         .open(&mut open)
         .collapsible(false)
@@ -129,10 +283,10 @@ pub fn render_settings_modal(
                     .corner_radius(8.0)
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
-                        ui.set_width(168.0);
-                        ui.set_min_height(412.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(168.0);
+                            ui.set_min_height(412.0);
                         for (tab, lbl) in [
-                            (SettingsTab::Profile, "Tài khoản & QR"),
                             (SettingsTab::General, "Cài đặt chung"),
                             (SettingsTab::Appearance, "Giao diện"),
                             (SettingsTab::Notifications, "Thông báo"),
@@ -175,9 +329,6 @@ pub fn render_settings_modal(
                             {
                                 state.tab = tab;
                                 match tab {
-                                    SettingsTab::Profile => {
-                                        actions.push(SettingsAction::LoadProfileAndQr)
-                                    }
                                     SettingsTab::Privacy => actions.push(SettingsAction::LoadPrivacy),
                                     SettingsTab::QuickMessages => {
                                         actions.push(SettingsAction::LoadQuickMessages)
@@ -186,6 +337,7 @@ pub fn render_settings_modal(
                                 }
                             }
                         }
+                        });
                     });
 
                 ui.add_space(10.0);
@@ -198,97 +350,6 @@ pub fn render_settings_modal(
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
             match state.tab {
-                SettingsTab::Profile => {
-                    if let Some(prof) = &state.profile {
-                        theme::card_frame(p).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                theme::draw_avatar_ex(
-                                    ui,
-                                    p,
-                                    &prof.name,
-                                    46.0,
-                                    false,
-                                    false,
-                                    own_avatar_tex,
-                                    Some(true),
-                                );
-                                ui.add_space(6.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&prof.name)
-                                            .strong()
-                                            .size(16.0)
-                                            .color(p.text),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(format!(
-                                                "ID: {}  •  SĐT: {}",
-                                                prof.user_id,
-                                                if prof.phone.is_empty() { "Ẩn" } else { &prof.phone }
-                                            ))
-                                            .color(p.subtext),
-                                        )
-                                        .selectable(true),
-                                    );
-                                });
-                            });
-                            ui.add_space(10.0);
-                            ui.colored_label(
-                                p.subtext,
-                                egui::RichText::new("Tiểu sử (Bio, tối đa 200 ký tự):").small(),
-                            );
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut state.bio_input)
-                                        .char_limit(200)
-                                        .hint_text("Nhập tiểu sử...")
-                                        .desired_width((ui.available_width() - 86.0).max(160.0)),
-                                );
-                                let enter =
-                                    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if theme::primary_button(ui, p, "Lưu Bio").clicked() || enter {
-                                    actions.push(SettingsAction::UpdateBio(
-                                        state.bio_input.trim().to_string(),
-                                    ));
-                                }
-                            });
-                        });
-                    } else if theme::primary_button(ui, p, "Tải hồ sơ & Mã QR").clicked() {
-                        actions.push(SettingsAction::LoadProfileAndQr);
-                    }
-
-                    if let Some(tex) = &state.qr_texture {
-                        ui.add_space(10.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                egui::RichText::new("Mã QR cá nhân của tôi")
-                                    .strong()
-                                    .color(p.text),
-                            );
-                            ui.add_space(6.0);
-                            egui::Frame::NONE
-                                .fill(egui::Color32::WHITE)
-                                .stroke(egui::Stroke::new(1.0_f32, p.border))
-                                .corner_radius(12.0)
-                                .inner_margin(egui::Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Image::new(tex)
-                                            .max_size(egui::vec2(240.0, 185.0))
-                                            .maintain_aspect_ratio(true),
-                                    );
-                                });
-                        });
-                    } else if let Some(ref err) = state.qr_error {
-                        ui.add_space(8.0);
-                        ui.colored_label(p.danger, err);
-                    } else if state.profile.is_some() {
-                        ui.add_space(8.0);
-                        ui.colored_label(p.muted, "Đang tải mã QR cá nhân...");
-                    }
-                }
                 SettingsTab::Privacy => {
                     if let Some(ref mut priv_cfg) = state.privacy {
                         theme::card_frame(p).show(ui, |ui| {
@@ -826,7 +887,7 @@ pub fn render_settings_modal(
         });
 
     state.open = open && !close_now;
-    if !state.open {
+    if !state.open && !profile_modal_open {
         state.qr_texture = None;
     }
     actions

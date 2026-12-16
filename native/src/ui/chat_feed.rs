@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Local, TimeZone};
 use egui;
 
-use crate::models::{BoardItem, ChatMessage, Conversation, DeliveryStatus, GroupMember};
+use crate::models::{
+    BoardItem, CallLogInfo, ChatMessage, ContactCardInfo, Conversation, DeliveryStatus,
+    GroupMember, LocationCardInfo, VideoCardInfo, VoiceCardInfo,
+};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
 
@@ -93,6 +96,8 @@ pub struct ChatFeedContext<'a> {
     pub multi_select_mode: bool,
     pub selected_msg_ids: &'a HashSet<String>,
     pub board_items: &'a [BoardItem],
+    pub playing_voice_msg_id: Option<&'a str>,
+    pub loading_voice_msg_id: Option<&'a str>,
 }
 
 /// Mutable overlay/menu/scroll state mutated cleanly during [`render_chat_feed`].
@@ -150,6 +155,17 @@ pub enum ChatFeedAction {
     },
     OpenPollModal(i64),
     OpenGroupBoardPinned,
+    ToggleVoicePlay {
+        msg_id: String,
+        url: String,
+    },
+    OpenContactCard {
+        user_id: String,
+        display_name: String,
+    },
+    AddFriendFromCard {
+        user_id: String,
+    },
 }
 
 /// Returns `true` when `m` is a standalone sticker that should render borderless without a bubble frame.
@@ -426,7 +442,9 @@ pub fn find_folded_match_ranges(text: &str, folded_needle: &str) -> Vec<(usize, 
     ranges
 }
 
-/// Appends `seg` into `job` while highlighting any `search_folded` matches using `hit_bg`.
+/// Appends `seg` into `job` while highlighting `@mention` tokens in `mention_color` and
+/// `search_folded` matches using `hit_bg`.
+#[allow(clippy::too_many_arguments)]
 fn append_highlighted_segment(
     job: &mut egui::text::LayoutJob,
     seg: &str,
@@ -435,11 +453,43 @@ fn append_highlighted_segment(
     base_bg: egui::Color32,
     hit_bg: egui::Color32,
     search_folded: Option<&str>,
+    mention_tokens: &[String],
+    mention_color: egui::Color32,
 ) {
-    let ranges = search_folded
+    let mut mention_ranges: Vec<(usize, usize)> = Vec::new();
+    if !mention_tokens.is_empty() && seg.contains('@') {
+        for tok in mention_tokens {
+            if tok.len() < 2 {
+                continue;
+            }
+            let mut from = 0usize;
+            while let Some(rel) = seg[from..].find(tok.as_str()) {
+                let s = from + rel;
+                let e = s + tok.len();
+                let left_ok = s == 0
+                    || seg[..s]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | ',' | ':'));
+                let right_ok = e == seg.len()
+                    || seg[e..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_whitespace() || matches!(c, '.' | ',' | '!' | '?' | ':' | ')' | ']'));
+                if left_ok && right_ok {
+                    mention_ranges.push((s, e));
+                }
+                from = e;
+            }
+        }
+        mention_ranges.sort_by_key(|r| r.0);
+    }
+
+    let search_ranges = search_folded
         .map(|q| find_folded_match_ranges(seg, q))
         .unwrap_or_default();
-    if ranges.is_empty() {
+
+    if mention_ranges.is_empty() && search_ranges.is_empty() {
         job.append(
             seg,
             0.0,
@@ -452,54 +502,50 @@ fn append_highlighted_segment(
         );
         return;
     }
-    let mut cursor = 0usize;
-    for (s, e) in ranges {
-        if s > cursor {
-            job.append(
-                &seg[cursor..s],
-                0.0,
-                egui::TextFormat {
-                    font_id: font_id.clone(),
-                    color: fg,
-                    background: base_bg,
-                    ..Default::default()
-                },
-            );
+
+    // Merge byte boundaries for both mention styling and search highlights without allocating.
+    let mut cuts: Vec<usize> = vec![0, seg.len()];
+    for &(s, e) in &mention_ranges {
+        cuts.push(s);
+        cuts.push(e);
+    }
+    for &(s, e) in &search_ranges {
+        cuts.push(s);
+        cuts.push(e);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    for win in cuts.windows(2) {
+        let (s, e) = (win[0], win[1]);
+        if s >= e {
+            continue;
         }
+        let is_mention = mention_ranges.iter().any(|&(ms, me)| s >= ms && e <= me);
+        let is_hit = search_ranges.iter().any(|&(hs, he)| s >= hs && e <= he);
         job.append(
             &seg[s..e],
             0.0,
             egui::TextFormat {
                 font_id: font_id.clone(),
-                color: fg,
-                background: hit_bg,
-                ..Default::default()
-            },
-        );
-        cursor = e;
-    }
-    if cursor < seg.len() {
-        job.append(
-            &seg[cursor..],
-            0.0,
-            egui::TextFormat {
-                font_id,
-                color: fg,
-                background: base_bg,
+                color: if is_mention { mention_color } else { fg },
+                background: if is_hit { hit_bg } else { base_bg },
                 ..Default::default()
             },
         );
     }
 }
 
-/// Renders a single line segment supporting inline `` `code` `` spans and `Ctrl+F` search highlight.
+/// Renders a single line segment supporting inline `` `code` `` spans, `@mention` blue spans,
+/// and `Ctrl+F` search highlight.
 fn render_inline_segment(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     seg: &str,
     search_folded: Option<&str>,
+    mention_tokens: &[String],
 ) {
-    if !seg.contains('`') && search_folded.is_none() {
+    let has_mention = !mention_tokens.is_empty() && seg.contains('@');
+    if !seg.contains('`') && search_folded.is_none() && !has_mention {
         ui.add(egui::Label::new(egui::RichText::new(seg).color(p.text)).selectable(true));
         return;
     }
@@ -517,6 +563,8 @@ fn render_inline_segment(
                 egui::Color32::TRANSPARENT,
                 p.search_hit_bg,
                 search_folded,
+                mention_tokens,
+                p.primary,
             );
         }
         let after = &rest[start + 1..];
@@ -531,6 +579,8 @@ fn render_inline_segment(
                     egui::Color32::TRANSPARENT,
                     p.search_hit_bg,
                     search_folded,
+                    mention_tokens,
+                    p.primary,
                 );
             } else {
                 append_highlighted_segment(
@@ -541,6 +591,8 @@ fn render_inline_segment(
                     p.code_bg,
                     p.search_hit_bg,
                     search_folded,
+                    &[],
+                    p.primary,
                 );
             }
             rest = &after[end + 1..];
@@ -553,6 +605,8 @@ fn render_inline_segment(
                 egui::Color32::TRANSPARENT,
                 p.search_hit_bg,
                 search_folded,
+                mention_tokens,
+                p.primary,
             );
             rest = "";
             break;
@@ -567,22 +621,25 @@ fn render_inline_segment(
             egui::Color32::TRANSPARENT,
             p.search_hit_bg,
             search_folded,
+            mention_tokens,
+            p.primary,
         );
     }
     ui.add(egui::Label::new(job).selectable(true));
 }
 
 /// Renders plain text lines with clickable `http://`/`https://` links, inline `` `code` ``,
-/// and `Ctrl+F` search term highlights.
+/// `@mention` blue spans, and `Ctrl+F` search term highlights.
 fn render_plain_or_linked_block(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     block: &str,
     search_folded: Option<&str>,
+    mention_tokens: &[String],
 ) {
     for line in block.split('\n') {
         if !line.contains("http://") && !line.contains("https://") {
-            render_inline_segment(ui, p, line, search_folded);
+            render_inline_segment(ui, p, line, search_folded, mention_tokens);
             continue;
         }
         ui.horizontal_wrapped(|ui| {
@@ -590,7 +647,7 @@ fn render_plain_or_linked_block(
             let mut rest = line;
             while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
                 if pos > 0 {
-                    render_inline_segment(ui, p, &rest[..pos], search_folded);
+                    render_inline_segment(ui, p, &rest[..pos], search_folded, mention_tokens);
                 }
                 let after = &rest[pos..];
                 let end = after
@@ -606,28 +663,29 @@ fn render_plain_or_linked_block(
                     clean_url,
                 );
                 if !trailing.is_empty() {
-                    render_inline_segment(ui, p, trailing, search_folded);
+                    render_inline_segment(ui, p, trailing, search_folded, mention_tokens);
                 }
                 rest = &after[end..];
             }
             if !rest.is_empty() {
-                render_inline_segment(ui, p, rest, search_folded);
+                render_inline_segment(ui, p, rest, search_folded, mention_tokens);
             }
         });
     }
 }
 
 /// Renders chat message text with fenced ```` ```code``` ```` blocks (1-click Copy),
-/// inline `` `code` `` spans, clickable URLs, and optional `Ctrl+F` search highlight.
+/// inline `` `code` `` spans, `@mention` blue spans, clickable URLs, and `Ctrl+F` highlight.
 pub fn render_message_text_with_links(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     text: &str,
     search_folded: Option<&str>,
+    mention_tokens: &[String],
     actions: &mut Vec<ChatFeedAction>,
 ) {
     if !text.contains("```") {
-        render_plain_or_linked_block(ui, p, text, search_folded);
+        render_plain_or_linked_block(ui, p, text, search_folded, mention_tokens);
         return;
     }
 
@@ -635,11 +693,17 @@ pub fn render_message_text_with_links(
     while let Some(open_idx) = rest.find("```") {
         let before = &rest[..open_idx];
         if !before.is_empty() {
-            render_plain_or_linked_block(ui, p, before.trim_end_matches('\n'), search_folded);
+            render_plain_or_linked_block(
+                ui,
+                p,
+                before.trim_end_matches('\n'),
+                search_folded,
+                mention_tokens,
+            );
         }
         let after_fence = &rest[open_idx + 3..];
         let Some(close_rel) = after_fence.find("```") else {
-            render_plain_or_linked_block(ui, p, &rest[open_idx..], search_folded);
+            render_plain_or_linked_block(ui, p, &rest[open_idx..], search_folded, mention_tokens);
             rest = "";
             break;
         };
@@ -682,6 +746,8 @@ pub fn render_message_text_with_links(
                     egui::Color32::TRANSPARENT,
                     p.search_hit_bg,
                     search_folded,
+                    &[],
+                    p.primary,
                 );
                 ui.add(egui::Label::new(job).selectable(true));
             });
@@ -690,7 +756,7 @@ pub fn render_message_text_with_links(
         rest = after_fence[close_rel + 3..].trim_start_matches('\n');
     }
     if !rest.is_empty() {
-        render_plain_or_linked_block(ui, p, rest, search_folded);
+        render_plain_or_linked_block(ui, p, rest, search_folded, mention_tokens);
     }
 }
 
@@ -864,6 +930,27 @@ pub fn render_chat_feed(
         .conversations
         .iter()
         .find(|c| c.thread_type == feed.thread_type && c.thread_id == feed.thread_id);
+
+    let mention_tokens: Vec<String> = if feed.thread_type == 1 {
+        let mut toks = vec!["@All".to_string()];
+        if let Some(gms) = feed.group_members {
+            for gm in gms.iter().take(60) {
+                let n = gm.display_name.trim();
+                if !n.is_empty() {
+                    toks.push(format!("@{n}"));
+                }
+            }
+        }
+        toks
+    } else {
+        Vec::new()
+    };
+    let react_picker_id = egui::Id::new("zalo_react_picker_msg");
+    let mut active_react_picker: Option<String> =
+        ctx.data(|d| d.get_temp::<String>(react_picker_id));
+    if close_menu_requested || feed.is_modal_open {
+        active_react_picker = None;
+    }
 
     // Identify the latest sent self message so only it displays the subtle status pill (`Đã gửi`/`Đã nhận`/`Đã xem`).
     let latest_self_sent_id = feed
@@ -1151,7 +1238,16 @@ pub fn render_chat_feed(
                         };
                         let av_resp = ui
                             .scope(|ui| {
-                                theme::draw_avatar_ex(ui, p, who, 30.0, false, false, av_tex, None);
+                                theme::draw_avatar_ex(
+                                    ui,
+                                    p,
+                                    who,
+                                    theme::AVATAR_M,
+                                    false,
+                                    false,
+                                    av_tex,
+                                    None,
+                                );
                             })
                             .response;
                         if feed.thread_type == 1 && !m.sender_id.is_empty() {
@@ -1168,7 +1264,7 @@ pub fn render_chat_feed(
                             }
                         }
                     } else {
-                        ui.add_space(30.0);
+                        ui.add_space(theme::AVATAR_M);
                     }
 
                     let is_highlighted = feed.highlight_msg_id == Some(m.msg_id.as_str());
@@ -1213,26 +1309,16 @@ pub fn render_chat_feed(
                     } else {
                         egui::Frame::NONE
                             .fill(bubble_bg)
-                            .stroke(egui::Stroke::new(
-                                if is_highlighted || is_batch_selected {
-                                    1.5_f32
-                                } else {
-                                    1.0_f32
-                                },
-                                bubble_border,
-                            ))
-                            .shadow(egui::Shadow {
-                                offset: [0, 1],
-                                blur: 2,
-                                spread: 0,
-                                color: egui::Color32::from_black_alpha(if p.is_dark {
-                                    65
-                                } else {
-                                    18
-                                }),
+                            .stroke(if is_highlighted || is_batch_selected {
+                                egui::Stroke::new(1.5_f32, bubble_border)
+                            } else if p.is_dark {
+                                egui::Stroke::new(0.8_f32, bubble_border)
+                            } else {
+                                egui::Stroke::NONE
                             })
+                            .shadow(theme::bubble_shadow(p))
                             .corner_radius(bubble_rounding(meta.pos, m.is_self))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .inner_margin(egui::Margin::symmetric(12, 9))
                     };
 
                     let bubble_resp = frame
@@ -1273,7 +1359,7 @@ pub fn render_chat_feed(
                                         egui::RichText::new("Tin nhắn đã bị thu hồi").italics(),
                                     );
                                 } else {
-                                    // Clickable Quote block: clicking jumps & highlights original message.
+                                    // Clickable Quote block with optional media thumbnail: clicking jumps & highlights original message.
                                     if let Some(q) = &m.quote {
                                         let q_resp = egui::Frame::NONE
                                             .fill(p.quote_bg)
@@ -1285,20 +1371,35 @@ pub fn render_chat_feed(
                                                 bottom: 5,
                                             })
                                             .show(ui, |ui| {
-                                                ui.colored_label(
-                                                    p.primary,
-                                                    egui::RichText::new(&q.sender_name)
-                                                        .small()
-                                                        .strong(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&q.text)
-                                                            .small()
-                                                            .color(p.subtext),
-                                                    )
-                                                    .truncate(),
-                                                );
+                                                ui.horizontal(|ui| {
+                                                    if is_renderable_image_ref(&q.thumb) {
+                                                        ui_state.visible_image_urls.insert(q.thumb.clone());
+                                                        if let Some(qtex) = feed.image_cache.get(&q.thumb) {
+                                                            ui.add(
+                                                                egui::Image::new((qtex.id(), egui::vec2(32.0, 32.0)))
+                                                                    .corner_radius(4.0),
+                                                            );
+                                                        } else {
+                                                            actions.push(ChatFeedAction::FetchImage(q.thumb.clone()));
+                                                        }
+                                                    }
+                                                    ui.vertical(|ui| {
+                                                        ui.colored_label(
+                                                            p.primary,
+                                                            egui::RichText::new(&q.sender_name)
+                                                                .small()
+                                                                .strong(),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&q.text)
+                                                                    .small()
+                                                                    .color(p.subtext),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    });
+                                                });
                                             })
                                             .response;
                                         let q_bar = egui::Rect::from_min_size(
@@ -1320,12 +1421,21 @@ pub fn render_chat_feed(
                                         ui.add_space(4.0);
                                     }
 
-                                    if !m.text.is_empty() && m.kind != "sticker" && m.kind != "link" {
+                                    let is_rich_special = matches!(
+                                        m.kind.as_str(),
+                                        "card" | "voice" | "video" | "location" | "call"
+                                    );
+                                    if !m.text.is_empty()
+                                        && m.kind != "sticker"
+                                        && m.kind != "link"
+                                        && !is_rich_special
+                                    {
                                         render_message_text_with_links(
                                             ui,
                                             p,
                                             &m.text,
                                             feed.search_highlight,
+                                            &mention_tokens,
                                             &mut actions,
                                         );
                                     } else if m.kind == "link" && !m.url.is_empty() {
@@ -1334,12 +1444,54 @@ pub fn render_chat_feed(
                                             p,
                                             &m.url,
                                             feed.search_highlight,
+                                            &mention_tokens,
                                             &mut actions,
                                         );
                                     }
 
+                                    if let Some(ref card) = m.rich.contact_card {
+                                        render_contact_card_bubble(
+                                            ui,
+                                            p,
+                                            card,
+                                            feed.conversations,
+                                            feed.avatar_cache,
+                                            &mut queued_avatars,
+                                            &mut actions,
+                                        );
+                                    } else if let Some(ref voice) = m.rich.voice {
+                                        render_voice_card_bubble(
+                                            ui,
+                                            p,
+                                            m,
+                                            voice,
+                                            feed.playing_voice_msg_id == Some(m.msg_id.as_str()),
+                                            feed.loading_voice_msg_id == Some(m.msg_id.as_str()),
+                                            &mut actions,
+                                        );
+                                    } else if let Some(ref video) = m.rich.video {
+                                        render_video_card_bubble(
+                                            ui,
+                                            p,
+                                            m,
+                                            video,
+                                            inner_max,
+                                            feed.image_cache,
+                                            ui_state.visible_image_urls,
+                                            &mut actions,
+                                        );
+                                    } else if let Some(ref loc) = m.rich.location {
+                                        render_location_card_bubble(ui, p, loc);
+                                    } else if let Some(ref call) = m.rich.call_log {
+                                        render_call_log_bubble(ui, p, call);
+                                    }
+
                                     // Render 1 or more attachments inside the bubble (2/3-col grid for >= 2 photos).
-                                    let slots = collect_message_slots(m);
+                                    let slots = if is_rich_special {
+                                        Vec::new()
+                                    } else {
+                                        collect_message_slots(m)
+                                    };
                                     let (grid_cols, _grid_w, grid_cells) =
                                         compute_image_grid_cells(&slots, inner_max);
                                     let rendered_image_grid = grid_cells.len() >= 2;
@@ -2000,9 +2152,8 @@ pub fn render_chat_feed(
                             close_menu_requested = false;
                         }
 
-                        // Actual rendered hover pill (6 emojis + Reply + More) is ~262px wide; reserve 268px
-                        // so side placement never overlaps the top-left of right-aligned bubbles.
-                        let pill_size = egui::vec2(268.0, 30.0);
+                        // Zalo PC Hover Action Pill (Reply, Forward, More) + bottom-right Reaction trigger (.msg-reaction-icon)
+                        let pill_size = egui::vec2(92.0, 28.0);
                         let (ideal_x, side_fits) = if m.is_self {
                             let lx = b_rect.left() - pill_size.x - 6.0;
                             (lx.max(feed_clip.left() + 6.0), lx >= feed_clip.left() + 6.0)
@@ -2020,10 +2171,9 @@ pub fn render_chat_feed(
                         } else {
                             b_rect.left().min(feed_clip.right() - pill_size.x - 6.0)
                         };
-                        // Place pill cleanly above the bubble whenever side placement would overlap text.
                         let pill_y = if side_fits {
-                            (b_rect.top() - 4.0)
-                                .clamp(feed_clip.top() + 2.0, feed_clip.bottom() - 32.0)
+                            (b_rect.top() - 2.0)
+                                .clamp(feed_clip.top() + 2.0, feed_clip.bottom() - 30.0)
                         } else {
                             let above = b_rect.top() - pill_size.y - 4.0;
                             if above >= feed_clip.top() + 2.0 {
@@ -2035,10 +2185,38 @@ pub fn render_chat_feed(
                         };
                         let pill_pos = egui::pos2(pill_x, pill_y);
                         let pill_rect = egui::Rect::from_min_size(pill_pos, pill_size);
-                        let hover_zone = b_rect.expand(6.0).union(pill_rect.expand(6.0));
+
+                        let react_btn_center = egui::pos2(
+                            (b_rect.right() - 10.0).min(feed_clip.right() - 16.0),
+                            (b_rect.bottom() - 2.0).min(feed_clip.bottom() - 16.0),
+                        );
+                        let react_btn_rect = egui::Rect::from_center_size(
+                            react_btn_center,
+                            egui::vec2(26.0, 26.0),
+                        );
+                        let react_picker_size = egui::vec2(194.0, 34.0);
+                        let react_picker_pos = egui::pos2(
+                            (react_btn_center.x - react_picker_size.x * 0.5)
+                                .clamp(feed_clip.left() + 8.0, feed_clip.right() - react_picker_size.x - 8.0),
+                            (react_btn_rect.top() - react_picker_size.y - 6.0)
+                                .max(feed_clip.top() + 4.0),
+                        );
+                        let react_picker_rect =
+                            egui::Rect::from_min_size(react_picker_pos, react_picker_size);
+
                         let menu_open = ui_state.active_msg_menu.as_deref() == Some(m.msg_id.as_str());
-                        let hovered =
-                            menu_open || pointer_pos.is_some_and(|pt| hover_zone.contains(pt));
+                        let picker_open =
+                            active_react_picker.as_deref() == Some(m.msg_id.as_str());
+                        let mut hover_zone = b_rect
+                            .expand(6.0)
+                            .union(pill_rect.expand(6.0))
+                            .union(react_btn_rect.expand(6.0));
+                        if picker_open {
+                            hover_zone = hover_zone.union(react_picker_rect.expand(6.0));
+                        }
+                        let hovered = menu_open
+                            || picker_open
+                            || pointer_pos.is_some_and(|pt| hover_zone.contains(pt));
 
                         if hovered && (!is_optimistic || menu_open) {
                             let pill_resp = egui::Area::new(egui::Id::new(("msg_pill", &m.msg_id)))
@@ -2046,38 +2224,13 @@ pub fn render_chat_feed(
                                 .fixed_pos(pill_pos)
                                 .show(ctx, |ui| {
                                     egui::Frame::NONE
-                                        .fill(p.surface)
-                                        .stroke(egui::Stroke::new(1.0_f32, p.border))
-                                        .corner_radius(14.0)
-                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .fill(p.reaction_bg)
+                                        .stroke(egui::Stroke::new(0.8_f32, p.border_soft))
+                                        .corner_radius(8.0)
+                                        .inner_margin(egui::Margin::symmetric(4, 2))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 1.0;
-                                                for (code, emoji, name) in REACTIONS {
-                                                    if ui
-                                                        .add_sized(
-                                                            [22.0, 22.0],
-                                                            egui::Button::new(
-                                                                egui::RichText::new(*emoji)
-                                                                    .size(13.0),
-                                                            )
-                                                            .fill(egui::Color32::TRANSPARENT)
-                                                            .stroke(egui::Stroke::NONE)
-                                                            .corner_radius(10.0),
-                                                        )
-                                                        .on_hover_cursor(
-                                                            egui::CursorIcon::PointingHand,
-                                                        )
-                                                        .on_hover_text(*name)
-                                                        .clicked()
-                                                    {
-                                                        actions.push(ChatFeedAction::React {
-                                                            msg_id: m.msg_id.clone(),
-                                                            icon: (*code).to_string(),
-                                                        });
-                                                        close_menu_requested = true;
-                                                    }
-                                                }
+                                                ui.spacing_mut().item_spacing.x = 2.0;
                                                 if icons::icon_button(
                                                     ui,
                                                     p,
@@ -2086,7 +2239,7 @@ pub fn render_chat_feed(
                                                     egui::vec2(24.0, 22.0),
                                                     p.subtext,
                                                     false,
-                                                    "Phản hồi",
+                                                    "Trả lời",
                                                 )
                                                 .clicked()
                                                 {
@@ -2100,12 +2253,29 @@ pub fn render_chat_feed(
                                                 if icons::icon_button(
                                                     ui,
                                                     p,
+                                                    Icon::Send,
+                                                    13.0,
+                                                    egui::vec2(24.0, 22.0),
+                                                    p.subtext,
+                                                    false,
+                                                    "Chia sẻ / Chuyển tiếp",
+                                                )
+                                                .clicked()
+                                                {
+                                                    actions.push(ChatFeedAction::Forward(
+                                                        m.msg_id.clone(),
+                                                    ));
+                                                    close_menu_requested = true;
+                                                }
+                                                if icons::icon_button(
+                                                    ui,
+                                                    p,
                                                     Icon::More,
                                                     13.5,
                                                     egui::vec2(24.0, 22.0),
                                                     p.subtext,
                                                     menu_open,
-                                                    "Thêm thao tác",
+                                                    "Thêm",
                                                 )
                                                 .clicked()
                                                 {
@@ -2122,6 +2292,101 @@ pub fn render_chat_feed(
                                         });
                                 })
                                 .response;
+
+                            // Bottom-right circular reaction trigger (.msg-reaction-icon)
+                            if !is_optimistic && !standalone_img {
+                                let react_trig = egui::Area::new(egui::Id::new(("msg_react_trig", &m.msg_id)))
+                                    .order(egui::Order::Foreground)
+                                    .fixed_pos(react_btn_rect.min)
+                                    .show(ctx, |ui| {
+                                        let (rr, rresp) = ui.allocate_exact_size(
+                                            egui::vec2(26.0, 26.0),
+                                            egui::Sense::click(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            rr.center(),
+                                            12.5,
+                                            if picker_open || rresp.hovered() {
+                                                p.elevated
+                                            } else {
+                                                p.reaction_bg
+                                            },
+                                        );
+                                        ui.painter().circle_stroke(
+                                            rr.center(),
+                                            12.5,
+                                            egui::Stroke::new(0.8_f32, p.reaction_border),
+                                        );
+                                        icons::paint_icon(
+                                            ui.painter(),
+                                            rr.center(),
+                                            12.0,
+                                            Icon::ThumbUp,
+                                            if picker_open || rresp.hovered() {
+                                                p.primary
+                                            } else {
+                                                p.subtext
+                                            },
+                                        );
+                                        rresp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Thả cảm xúc")
+                                    })
+                                    .inner;
+                                if react_trig.clicked() {
+                                    if picker_open {
+                                        active_react_picker = None;
+                                    } else {
+                                        active_react_picker = Some(m.msg_id.clone());
+                                    }
+                                } else if react_trig.hovered() && !picker_open {
+                                    active_react_picker = Some(m.msg_id.clone());
+                                }
+                            }
+
+                            if picker_open && !is_optimistic {
+                                egui::Area::new(egui::Id::new(("msg_react_bar", &m.msg_id)))
+                                    .order(egui::Order::Tooltip)
+                                    .fixed_pos(react_picker_pos)
+                                    .show(ctx, |ui| {
+                                        egui::Frame::NONE
+                                            .fill(p.reaction_bg)
+                                            .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                                            .corner_radius(18.0)
+                                            .shadow(theme::bubble_shadow(p))
+                                            .inner_margin(egui::Margin::symmetric(8, 4))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                                    for (code, emoji, name) in REACTIONS {
+                                                        if ui
+                                                            .add_sized(
+                                                                [26.0, 26.0],
+                                                                egui::Button::new(
+                                                                    egui::RichText::new(*emoji)
+                                                                        .size(16.0),
+                                                                )
+                                                                .fill(egui::Color32::TRANSPARENT)
+                                                                .stroke(egui::Stroke::NONE)
+                                                                .corner_radius(13.0),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text(*name)
+                                                            .clicked()
+                                                        {
+                                                            actions.push(ChatFeedAction::React {
+                                                                msg_id: m.msg_id.clone(),
+                                                                icon: (*code).to_string(),
+                                                            });
+                                                            active_react_picker = None;
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                    });
+                            }
 
                             if menu_open {
                                 let screen = ctx.content_rect();
@@ -2305,11 +2570,21 @@ pub fn render_chat_feed(
                                 }
                             }
                         }
+                    } else if active_react_picker.as_deref() == Some(m.msg_id.as_str()) {
+                        active_react_picker = None;
                     }
                 }
 
                 ui.add_space(meta.bottom_spacing);
             }
+
+            ctx.data_mut(|d| {
+                if let Some(ref pid) = active_react_picker {
+                    d.insert_temp(react_picker_id, pid.clone());
+                } else {
+                    d.remove::<String>(react_picker_id);
+                }
+            });
 
             if feed.is_peer_typing {
                 render_typing_indicator_bubble(ctx, ui, p);
@@ -2590,10 +2865,23 @@ fn compute_self_content_width(
         }
     }
     if let Some(q) = &m.quote {
+        let thumb_pad = if is_renderable_image_ref(&q.thumb) { 38.0 } else { 0.0 };
         let qw = (q.sender_name.chars().count().max(q.text.chars().count().min(48)) as f32 * 7.2
-            + 26.0)
+            + 26.0
+            + thumb_pad)
             .clamp(120.0, inner_max);
         cw = cw.max(qw);
+    }
+    if m.rich.contact_card.is_some() {
+        cw = cw.max(246.0_f32.min(inner_max));
+    } else if m.rich.voice.is_some() {
+        cw = cw.max(220.0_f32.min(inner_max));
+    } else if m.rich.video.is_some() {
+        cw = cw.max(240.0_f32.min(inner_max));
+    } else if m.rich.location.is_some() {
+        cw = cw.max(236.0_f32.min(inner_max));
+    } else if m.rich.call_log.is_some() {
+        cw = cw.max(198.0_f32.min(inner_max));
     }
 
     let slots = collect_message_slots(m);
@@ -3024,11 +3312,371 @@ fn render_rich_file_card(
         });
 }
 
+/// Formats millisecond or second durations cleanly as `M:SS` for voice and video cards.
+fn format_media_duration(ms: i64) -> String {
+    let total_secs = (ms.max(0) / 1000).max(1);
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins}:{secs:02}")
+}
+
+/// Renders an official Zalo PC Contact Name Card (`chat.recommended` / `recomm.userinfo`).
+#[allow(clippy::too_many_arguments)]
+fn render_contact_card_bubble(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    card: &ContactCardInfo,
+    conversations: &[Conversation],
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
+    queued_avatars: &mut HashSet<String>,
+    actions: &mut Vec<ChatFeedAction>,
+) {
+    let av_tex = if card.avatar_url.starts_with("https://") {
+        if let Some(tex) = avatar_cache.get(&card.avatar_url) {
+            Some(tex)
+        } else {
+            if queued_avatars.insert(card.avatar_url.clone()) {
+                actions.push(ChatFeedAction::FetchAvatar(card.avatar_url.clone()));
+            }
+            None
+        }
+    } else {
+        None
+    };
+    let is_friend = !card.user_id.is_empty()
+        && conversations
+            .iter()
+            .any(|c| c.thread_type == 0 && c.thread_id == card.user_id && c.is_friend == Some(true));
+
+    ui.add_space(2.0);
+    egui::Frame::NONE
+        .fill(if p.is_dark { p.elevated } else { p.surface })
+        .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(220.0);
+            ui.horizontal(|ui| {
+                theme::draw_avatar_ex(
+                    ui,
+                    p,
+                    &card.display_name,
+                    42.0,
+                    false,
+                    false,
+                    av_tex,
+                    None,
+                );
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.colored_label(p.muted, egui::RichText::new("Danh thiếp Zalo").size(10.5));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&card.display_name)
+                                .strong()
+                                .size(13.5)
+                                .color(p.text),
+                        )
+                        .truncate(),
+                    );
+                    if !card.phone.is_empty() {
+                        ui.colored_label(p.subtext, egui::RichText::new(&card.phone).size(11.5));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if !card.user_id.is_empty() {
+                    if theme::ghost_button(ui, p, "Nhắn tin").clicked() {
+                        actions.push(ChatFeedAction::OpenContactCard {
+                            user_id: card.user_id.clone(),
+                            display_name: card.display_name.clone(),
+                        });
+                    }
+                    if !is_friend && theme::ghost_button(ui, p, "Kết bạn").clicked() {
+                        actions.push(ChatFeedAction::AddFriendFromCard {
+                            user_id: card.user_id.clone(),
+                        });
+                    }
+                } else if card.qr_url.starts_with("https://") {
+                    ui.hyperlink_to(
+                        egui::RichText::new("Xem QR danh thiếp").small().color(p.primary),
+                        &card.qr_url,
+                    );
+                }
+            });
+        });
+}
+
+/// Renders an interactive Zalo PC Voice Message card with Play/Pause toggle, waveform, and duration.
+fn render_voice_card_bubble(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    m: &ChatMessage,
+    voice: &VoiceCardInfo,
+    is_playing: bool,
+    is_loading: bool,
+    actions: &mut Vec<ChatFeedAction>,
+) {
+    ui.add_space(2.0);
+    egui::Frame::NONE
+        .fill(if p.is_dark { p.elevated } else { p.primary_soft })
+        .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+        .corner_radius(14.0)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (pr, presp) =
+                    ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                ui.painter().circle_filled(
+                    pr.center(),
+                    14.0,
+                    if presp.hovered() { p.nav_blue_active } else { p.nav_blue },
+                );
+                icons::paint_icon(
+                    ui.painter(),
+                    pr.center(),
+                    13.0,
+                    if is_playing { Icon::Pause } else { Icon::Play },
+                    egui::Color32::WHITE,
+                );
+                if presp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if is_playing { "Dừng phát" } else { "Nghe tin nhắn thoại" })
+                    .clicked()
+                    && m.url.starts_with("https://")
+                {
+                    actions.push(ChatFeedAction::ToggleVoicePlay {
+                        msg_id: m.msg_id.clone(),
+                        url: m.url.clone(),
+                    });
+                }
+
+                let (wr, _) =
+                    ui.allocate_exact_size(egui::vec2(106.0, 20.0), egui::Sense::hover());
+                let bars = [5.0, 11.0, 15.0, 8.0, 13.0, 17.0, 10.0, 14.0, 7.0, 12.0, 16.0, 9.0, 6.0];
+                for (idx, h) in bars.iter().enumerate() {
+                    let x = wr.left() + 4.0 + idx as f32 * 8.0;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(x, wr.center().y - h * 0.5),
+                            egui::pos2(x, wr.center().y + h * 0.5),
+                        ],
+                        egui::Stroke::new(
+                            2.2_f32,
+                            if is_playing { p.primary } else { p.subtext },
+                        ),
+                    );
+                }
+
+                let dur_lbl = if is_loading {
+                    "...".to_string()
+                } else if voice.duration_ms > 0 {
+                    format_media_duration(voice.duration_ms)
+                } else {
+                    "Thoại".to_string()
+                };
+                ui.colored_label(p.text, egui::RichText::new(dur_lbl).size(11.5).strong());
+                if m.url.starts_with("https://") {
+                    if icons::icon_button(
+                        ui,
+                        p,
+                        Icon::ArrowDown,
+                        12.5,
+                        egui::vec2(22.0, 22.0),
+                        p.subtext,
+                        false,
+                        "Lưu tin nhắn thoại",
+                    )
+                    .clicked()
+                    {
+                        actions.push(ChatFeedAction::SaveFile {
+                            url: m.url.clone(),
+                            file_name: format!("voice_{}.m4a", m.msg_id),
+                        });
+                    }
+                }
+            });
+        });
+}
+
+/// Renders a Zalo PC Video Thumbnail card with centered Play overlay, duration badge, and Save/Open action.
+#[allow(clippy::too_many_arguments)]
+fn render_video_card_bubble(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    m: &ChatMessage,
+    video: &VideoCardInfo,
+    inner_max: f32,
+    image_cache: &HashMap<String, egui::TextureHandle>,
+    visible_image_urls: &mut HashSet<String>,
+    actions: &mut Vec<ChatFeedAction>,
+) {
+    let card_sz = egui::vec2(236.0_f32.min(inner_max), 142.0);
+    ui.add_space(2.0);
+    let (rect, resp) = ui.allocate_exact_size(card_sz, egui::Sense::click());
+    if is_renderable_image_ref(&m.thumb) {
+        visible_image_urls.insert(m.thumb.clone());
+        if let Some(tex) = image_cache.get(&m.thumb) {
+            ui.put(
+                rect,
+                egui::Image::new((tex.id(), rect.size())).corner_radius(8.0),
+            );
+        } else {
+            actions.push(ChatFeedAction::FetchImage(m.thumb.clone()));
+            ui.painter()
+                .rect_filled(rect, 8.0, egui::Color32::from_rgb(24, 32, 46));
+        }
+    } else {
+        ui.painter()
+            .rect_filled(rect, 8.0, egui::Color32::from_rgb(24, 32, 46));
+    }
+
+    // Centered circular Play button overlay
+    ui.painter().circle_filled(
+        rect.center(),
+        21.0,
+        egui::Color32::from_black_alpha(if resp.hovered() { 190 } else { 145 }),
+    );
+    icons::paint_icon(
+        ui.painter(),
+        rect.center() + egui::vec2(1.5, 0.0),
+        18.0,
+        Icon::Play,
+        egui::Color32::WHITE,
+    );
+
+    // Bottom-right duration badge
+    let dur_txt = if video.duration_ms > 0 {
+        format_media_duration(video.duration_ms)
+    } else {
+        "VIDEO".to_string()
+    };
+    let badge_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 50.0, rect.bottom() - 24.0),
+        egui::vec2(42.0, 18.0),
+    );
+    ui.painter()
+        .rect_filled(badge_rect, 4.0, egui::Color32::from_black_alpha(155));
+    ui.painter().text(
+        badge_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        dur_txt,
+        egui::FontId::proportional(10.5),
+        egui::Color32::WHITE,
+    );
+
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Mở / Lưu video")
+        .clicked()
+        && m.url.starts_with("https://")
+    {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(&m.url));
+    }
+    if m.url.starts_with("https://") {
+        ui.add_space(3.0);
+        if theme::ghost_button(ui, p, "Lưu video về máy").clicked() {
+            let fname = if m.file_name.trim().is_empty() {
+                format!("video_{}.mp4", m.msg_id)
+            } else {
+                m.file_name.clone()
+            };
+            actions.push(ChatFeedAction::SaveFile {
+                url: m.url.clone(),
+                file_name: fname,
+            });
+        }
+    }
+}
+
+/// Renders a Zalo PC Location card (`chat.location.new`) with map link.
+fn render_location_card_bubble(ui: &mut egui::Ui, p: &ThemePalette, loc: &LocationCardInfo) {
+    ui.add_space(2.0);
+    let has_coords = loc.lat.abs() > 0.0001 || loc.lon.abs() > 0.0001;
+    let map_url = format!("https://maps.google.com/?q={:.6},{:.6}", loc.lat, loc.lon);
+    let card_resp = egui::Frame::NONE
+        .fill(if p.is_dark { p.elevated } else { p.surface })
+        .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+                ui.painter().circle_filled(ir.center(), 15.0, p.primary_soft);
+                icons::paint_icon(ui.painter(), ir.center(), 16.0, Icon::MapPin, p.primary);
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&loc.label).strong().size(13.0).color(p.text),
+                        )
+                        .wrap(),
+                    );
+                    if has_coords {
+                        ui.colored_label(
+                            p.subtext,
+                            egui::RichText::new(format!("{:.5}, {:.5}", loc.lat, loc.lon)).size(11.0),
+                        );
+                    }
+                });
+            });
+        })
+        .response;
+    if has_coords
+        && card_resp
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Mở vị trí trên bản đồ")
+            .clicked()
+    {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(map_url));
+    }
+}
+
+/// Renders a Zalo PC historical Call Log bubble card.
+fn render_call_log_bubble(ui: &mut egui::Ui, p: &ThemePalette, call: &CallLogInfo) {
+    let icon = if call.is_video {
+        Icon::Video
+    } else {
+        Icon::PhoneCall
+    };
+    let tint = if call.missed { p.danger } else { p.primary };
+    let title = match (call.is_video, call.missed) {
+        (true, true) => "Cuộc gọi video nhỡ",
+        (true, false) => "Cuộc gọi video",
+        (false, true) => "Cuộc gọi thoại nhỡ",
+        (false, false) => "Cuộc gọi thoại",
+    };
+    ui.horizontal(|ui| {
+        let (ir, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+        ui.painter().circle_filled(
+            ir.center(),
+            13.0,
+            if call.missed { p.danger_bg } else { p.primary_soft },
+        );
+        icons::paint_icon(ui.painter(), ir.center(), 13.5, icon, tint);
+        ui.vertical(|ui| {
+            ui.colored_label(
+                if call.missed { p.danger } else { p.text },
+                egui::RichText::new(title).size(13.0).strong(),
+            );
+            if call.duration_sec > 0 {
+                ui.colored_label(
+                    p.subtext,
+                    egui::RichText::new(format_media_duration(call.duration_sec * 1000)).size(11.0),
+                );
+            }
+        });
+    });
+}
+
 /// Renders a lightweight animated 3-dot typing indicator bubble when the peer is actively typing.
 fn render_typing_indicator_bubble(ctx: &egui::Context, ui: &mut egui::Ui, p: &ThemePalette) {
     let phase = ((ctx.input(|i| i.time) * 4.0) as usize) % 3;
     ui.horizontal(|ui| {
-        ui.add_space(38.0);
+        ui.add_space(theme::AVATAR_M + 8.0);
         egui::Frame::NONE
             .fill(p.peer_bubble)
             .stroke(egui::Stroke::new(1.0_f32, p.peer_border))
