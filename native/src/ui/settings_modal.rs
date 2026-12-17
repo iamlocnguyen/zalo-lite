@@ -1,6 +1,9 @@
 //! Tabbed Settings, Own Profile, My QR Code, Privacy Controls, and Quick Messages (`/`) modal.
 //! Releases the My QR `TextureHandle` immediately on close to keep RAM strictly under 200 MB.
-use crate::models::{BlockedUserItem, OwnProfile, PrivacySettings, QuickMessageItem};
+use crate::models::{
+    BlockedUserItem, OwnProfile, OwnProfileUpdate, PrivacySettings, QuickMessageItem,
+    SavedAccountSummary,
+};
 use crate::ui::theme::{self, ThemeMode, ThemePalette};
 use crate::updater::UpdateUiStatus;
 use crate::version;
@@ -23,6 +26,9 @@ pub struct SettingsModalState {
     pub open: bool,
     pub tab: SettingsTab,
     pub profile: Option<OwnProfile>,
+    pub name_input: String,
+    pub gender_input: i32,
+    pub dob_input: String,
     pub bio_input: String,
     pub qr_texture: Option<egui::TextureHandle>,
     pub qr_error: Option<String>,
@@ -45,6 +51,9 @@ impl Default for SettingsModalState {
             open: false,
             tab: SettingsTab::General,
             profile: None,
+            name_input: String::new(),
+            gender_input: 0,
+            dob_input: String::new(),
             bio_input: String::new(),
             qr_texture: None,
             qr_error: None,
@@ -66,6 +75,8 @@ impl Default for SettingsModalState {
 pub enum SettingsAction {
     LoadProfileAndQr,
     UpdateBio(String),
+    UpdateOwnProfile(OwnProfileUpdate),
+    PickOwnAvatar,
     LoadPrivacy,
     UpdatePrivacy(String, i32),
     LoadBlockedUsers,
@@ -88,6 +99,13 @@ pub enum SettingsAction {
     ClearDownloadDir,
     ClearDiskCache,
     RefreshCacheStats,
+    BackupDatabase,
+    RestoreDatabase,
+    ExportActiveChat,
+    LoadSavedAccounts,
+    SwitchAccount(String),
+    RemoveSavedAccount(String),
+    AddAccountQr,
     OpenShortcuts,
     UpdateUtilityPrefs {
         show_link_preview: bool,
@@ -191,23 +209,65 @@ pub fn render_profile_modal(
                 });
 
                 ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::secondary_button(ui, p, "Đổi ảnh đại diện...").clicked() {
+                        actions.push(SettingsAction::PickOwnAvatar);
+                    }
+                });
+                ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.colored_label(p.subtext, egui::RichText::new("Tên hiển thị:").small());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.name_input)
+                            .char_limit(40)
+                            .hint_text("Tên hiển thị Zalo...")
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.colored_label(p.subtext, egui::RichText::new("Giới tính:").small());
+                    for (g_val, g_lbl) in [(1, "Nam"), (2, "Nữ"), (0, "Không chọn")] {
+                        if theme::pill_tab(ui, p, state.gender_input == g_val, g_lbl).clicked() {
+                            state.gender_input = g_val;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.colored_label(p.subtext, egui::RichText::new("Ngày sinh:").small());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.dob_input)
+                            .char_limit(10)
+                            .hint_text("YYYY-MM-DD")
+                            .desired_width(130.0),
+                    );
+                });
+                ui.add_space(6.0);
                 ui.colored_label(
                     p.subtext,
                     egui::RichText::new("Tiểu sử (Bio, tối đa 200 ký tự):").small(),
                 );
                 ui.add_space(3.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.bio_input)
+                        .char_limit(200)
+                        .hint_text("Nhập tiểu sử...")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut state.bio_input)
-                            .char_limit(200)
-                            .hint_text("Nhập tiểu sử...")
-                            .desired_width((ui.available_width() - 86.0).max(160.0)),
-                    );
-                    let enter =
-                        r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if theme::primary_button(ui, p, "Lưu Bio").clicked() || enter {
+                    if theme::primary_button(ui, p, "Lưu cập nhật hồ sơ").clicked() {
+                        actions.push(SettingsAction::UpdateOwnProfile(OwnProfileUpdate {
+                            name: state.name_input.trim().to_string(),
+                            gender: state.gender_input,
+                            dob: state.dob_input.trim().to_string(),
+                            bio: state.bio_input.trim().to_string(),
+                        }));
+                    }
+                    if theme::ghost_button(ui, p, "Chỉ lưu Bio").clicked() {
                         actions.push(SettingsAction::UpdateBio(
                             state.bio_input.trim().to_string(),
                         ));
@@ -267,6 +327,8 @@ pub fn render_settings_modal(
     ui_prefs: &theme::UiPreferences,
     update_status: &UpdateUiStatus,
     profile_modal_open: bool,
+    saved_accounts: &[SavedAccountSummary],
+    has_active_thread: bool,
 ) -> Vec<SettingsAction> {
     let mut actions = Vec::new();
     if !state.open {
@@ -292,6 +354,9 @@ pub fn render_settings_modal(
             }
             SettingsTab::DataStorage => {
                 actions.push(SettingsAction::RefreshCacheStats);
+            }
+            SettingsTab::Security => {
+                actions.push(SettingsAction::LoadSavedAccounts);
             }
             SettingsTab::QuickMessages if quick_messages.is_empty() => {
                 actions.push(SettingsAction::LoadQuickMessages);
@@ -375,6 +440,9 @@ pub fn render_settings_modal(
                                     }
                                     SettingsTab::DataStorage => {
                                         actions.push(SettingsAction::RefreshCacheStats);
+                                    }
+                                    SettingsTab::Security => {
+                                        actions.push(SettingsAction::LoadSavedAccounts);
                                     }
                                     SettingsTab::QuickMessages => {
                                         actions.push(SettingsAction::LoadQuickMessages)
@@ -645,6 +713,61 @@ pub fn render_settings_modal(
                             }
                         });
                     });
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new("Quản lý nhiều tài khoản (Multi-Account)")
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    theme::card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if saved_accounts.is_empty() {
+                            ui.colored_label(
+                                p.subtext,
+                                egui::RichText::new("Chưa có tài khoản lưu thêm.").small(),
+                            );
+                        } else {
+                            for acc in saved_accounts {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&acc.name)
+                                            .strong()
+                                            .color(if acc.is_active { p.primary } else { p.text }),
+                                    );
+                                    ui.colored_label(
+                                        p.muted,
+                                        egui::RichText::new(format!("({})", acc.user_id)).small(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if theme::ghost_button(ui, p, "Gỡ").clicked() {
+                                                actions.push(SettingsAction::RemoveSavedAccount(
+                                                    acc.user_id.clone(),
+                                                ));
+                                            }
+                                            if acc.is_active {
+                                                theme::badge_pill(ui, "Đang dùng", p.online);
+                                            } else if theme::secondary_button(ui, p, "Chuyển")
+                                                .clicked()
+                                            {
+                                                actions.push(SettingsAction::SwitchAccount(
+                                                    acc.user_id.clone(),
+                                                ));
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(3.0);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        if theme::primary_button(ui, p, "+ Đăng nhập thêm tài khoản (QR)").clicked() {
+                            actions.push(SettingsAction::AddAccountQr);
+                        }
+                    });
                 }
                 SettingsTab::DataStorage => {
                     ui.label(
@@ -702,6 +825,38 @@ pub fn render_settings_modal(
                             if theme::ghost_button(ui, p, "Cập nhật dung lượng").clicked() {
                                 actions.push(SettingsAction::RefreshCacheStats);
                             }
+                        });
+                    });
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new("Sao lưu, Khôi phục & Xuất lịch sử")
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    theme::card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.colored_label(
+                            p.subtext,
+                            egui::RichText::new(
+                                "Sao lưu toàn bộ cơ sở dữ liệu tin nhắn (SQLite) hoặc xuất cuộc trò chuyện đang mở ra tệp HTML đọc ngoại tuyến.",
+                            )
+                            .small(),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if theme::primary_button(ui, p, "Sao lưu dữ liệu (.db)").clicked() {
+                                actions.push(SettingsAction::BackupDatabase);
+                            }
+                            if theme::secondary_button(ui, p, "Khôi phục từ bản sao lưu...").clicked() {
+                                actions.push(SettingsAction::RestoreDatabase);
+                            }
+                            ui.add_enabled_ui(has_active_thread, |ui| {
+                                if theme::secondary_button(ui, p, "Xuất chat đang mở (HTML)").clicked() {
+                                    actions.push(SettingsAction::ExportActiveChat);
+                                }
+                            });
                         });
                     });
                 }

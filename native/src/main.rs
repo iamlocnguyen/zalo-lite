@@ -28,6 +28,8 @@ mod win_tray;
 #[cfg(target_os = "macos")]
 #[path = "mac_tray.rs"]
 mod win_tray;
+#[cfg(windows)]
+mod win_video;
 mod zalo;
 mod zalo_icon;
 
@@ -49,8 +51,8 @@ use crate::sw_host::SwApp;
 use crate::models::{
     BackendState, ChatMessage, ClipboardImagePayload, Conversation, DeliveryStatus,
     FailedMediaPayload, FoundUser, GroupMember, LabelItem, LinkPreviewMeta, MentionSpan,
-    QuickMessageItem, QuoteInfo, SearchResult, SharedNotifyState, StickerItem, ThreadDraftRecord,
-    UiEvent,
+    QuickMessageItem, QuoteInfo, SavedAccountSummary, SearchResult, SharedNotifyState, StickerItem,
+    ThreadDraftRecord, UiEvent,
 };
 use crate::ui::chat_feed::{
     self, ChatFeedAction, ChatFeedContext, ChatFeedUiState, ChatScrollState,
@@ -65,6 +67,9 @@ use crate::ui::icons::{self, Icon};
 use crate::ui::info_drawer::{render_info_drawer, DrawerAction, DrawerState, DrawerTab};
 use crate::ui::lightbox::{render_lightbox, LightboxAction, LightboxState};
 use crate::ui::nav_rail::{render_nav_rail, ActiveNav, NavRailAction};
+use crate::ui::profile_modal::{
+    render_peer_profile_modal, PeerProfileAction, PeerProfileModalState,
+};
 use crate::ui::screenshot_overlay::{
     render_screenshot_overlay, ScreenshotAction, ScreenshotOverlayState,
 };
@@ -73,6 +78,10 @@ use crate::ui::settings_modal::{
     SettingsModalState, SettingsTab,
 };
 use crate::ui::theme::{self, ThemeMode, ThemePalette};
+use crate::ui::todo_view::{
+    render_create_todo_modal, render_todo_workspace, TodoAction, TodoWorkspaceState,
+};
+use crate::ui::video_player::{render_video_player_modal, VideoPlayerAction, VideoPlayerState};
 
 const MAX_UI_MESSAGES: usize = 40;
 const MAX_EXPANDED_MESSAGES: usize = 800;
@@ -103,6 +112,7 @@ enum PendingConfirmAction {
     RemoveReminder(String),
     RemoveQuickMessage(i64),
     DeleteChatHistory(i32, String),
+    TransferGroupOwner(String, String),
 }
 
 struct PendingConfirm {
@@ -571,6 +581,12 @@ struct ZaloLiteApp {
     link_url: String,
     link_msg: String,
 
+    // Send location modal
+    show_location_modal: bool,
+    loc_label: String,
+    loc_lat: String,
+    loc_lon: String,
+
     // Label manager modal (Quản lý thẻ phân loại)
     show_label_modal: bool,
     label_new_text: String,
@@ -644,6 +660,11 @@ struct ZaloLiteApp {
     hidden_chats_unlocked: bool,
     show_pin_unlock_modal: bool,
     pin_unlock_input: String,
+    peer_profile: PeerProfileModalState,
+    todo_state: TodoWorkspaceState,
+    video_player: VideoPlayerState,
+    saved_accounts: Vec<SavedAccountSummary>,
+    last_online_refresh: Option<Instant>,
 
     // Auto-updater state (startup gate + background 6h enforcement + Settings -> System)
     backend_started: bool,
@@ -847,6 +868,7 @@ impl ZaloLiteApp {
             });
         }
 
+        let saved_accounts = api.list_saved_accounts();
         let mut app = Self {
             _backend_proc: backend_proc,
             api,
@@ -954,6 +976,10 @@ impl ZaloLiteApp {
             show_link_modal: false,
             link_url: String::new(),
             link_msg: String::new(),
+            show_location_modal: false,
+            loc_label: String::new(),
+            loc_lat: "10.77689".to_string(),
+            loc_lon: "106.70098".to_string(),
             show_label_modal: false,
             label_new_text: String::new(),
             label_new_color: "#0068FF".to_string(),
@@ -1016,6 +1042,11 @@ impl ZaloLiteApp {
             hidden_chats_unlocked: false,
             show_pin_unlock_modal: false,
             pin_unlock_input: String::new(),
+            peer_profile: PeerProfileModalState::default(),
+            todo_state: TodoWorkspaceState::default(),
+            video_player: VideoPlayerState::default(),
+            saved_accounts,
+            last_online_refresh: None,
             backend_started: false,
             startup_gate,
             pending_auto_apply: None,
@@ -1057,9 +1088,13 @@ impl ZaloLiteApp {
             || self.msg_detail_target.is_some()
             || self.show_card_modal
             || self.show_link_modal
+            || self.show_location_modal
             || self.show_label_modal
             || self.settings_modal.open
             || self.profile_modal_open
+            || self.peer_profile.open
+            || self.todo_state.create_modal_open
+            || self.video_player.open
             || self.create_group.open
             || self.show_shortcuts_modal
             || self.show_pin_unlock_modal
@@ -1099,6 +1134,9 @@ impl ZaloLiteApp {
         let top_is_handled_elsewhere = self.pending_confirm.is_none()
             && (self.settings_modal.open
                 || self.profile_modal_open
+                || self.peer_profile.open
+                || self.todo_state.create_modal_open
+                || self.video_player.open
                 || self.create_group.open
                 || self.show_shortcuts_modal);
         if top_is_handled_elsewhere {
@@ -1116,6 +1154,8 @@ impl ZaloLiteApp {
         } else if self.show_label_modal {
             self.show_label_modal = false;
             self.label_edit_id = None;
+        } else if self.show_location_modal {
+            self.show_location_modal = false;
         } else if self.show_link_modal {
             self.show_link_modal = false;
         } else if self.show_card_modal {
@@ -1215,12 +1255,17 @@ impl ZaloLiteApp {
         self.drawer = DrawerState::default();
         self.create_group = CreateGroupState::default();
         self.lightbox.close();
+        self.video_player.close();
+        self.peer_profile = PeerProfileModalState::default();
+        self.todo_state = TodoWorkspaceState::default();
+        self.active_nav = ActiveNav::Messages;
         self.pending_confirm = None;
         self.forward_msg_ids.clear();
         self.show_phone_modal = false;
         self.show_poll_modal = false;
         self.show_card_modal = false;
         self.show_link_modal = false;
+        self.show_location_modal = false;
         self.show_label_modal = false;
         self.label_edit_id = None;
         self.queue_evicted_banner = false;
@@ -2288,6 +2333,8 @@ impl ZaloLiteApp {
                     self.state = st;
                     if now_logged_in && !was_logged_in {
                         self.reload_conversations(ctx);
+                        self.saved_accounts = self.api.list_saved_accounts();
+                        self.last_online_refresh = Some(Instant::now());
                         if !self.labels_auto_loaded {
                             self.labels_auto_loaded = true;
                             self.spawn_task(ctx, |api, tx| {
@@ -2296,6 +2343,12 @@ impl ZaloLiteApp {
                                 }
                                 if let Ok(qms) = api.get_quick_messages() {
                                     let _ = tx.send(UiEvent::QuickMessagesLoaded(qms));
+                                }
+                                if let Ok(todos) = api.list_todos() {
+                                    let _ = tx.send(UiEvent::TodosLoaded(todos));
+                                }
+                                if let Ok(onlines) = api.get_online_friends() {
+                                    let _ = tx.send(UiEvent::OnlineFriends(onlines));
                                 }
                             });
                         }
@@ -3010,6 +3063,9 @@ impl ZaloLiteApp {
                     self.drawer.pending_members = users;
                 }
                 UiEvent::OwnProfileLoaded(profile) => {
+                    self.settings_modal.name_input = profile.name.clone();
+                    self.settings_modal.gender_input = profile.gender;
+                    self.settings_modal.dob_input = profile.dob.clone();
                     self.settings_modal.bio_input = profile.bio.clone();
                     self.settings_modal.profile = Some(profile);
                 }
@@ -3514,6 +3570,112 @@ impl ZaloLiteApp {
                         self.drawer.mutual_groups = groups;
                     }
                 }
+                UiEvent::PeerProfileLoaded(res) => match res {
+                    Ok(detail) => {
+                        self.peer_profile.set_loaded(detail);
+                    }
+                    Err(e) => {
+                        self.peer_profile.loading = false;
+                        self.peer_profile.error = Some(e);
+                    }
+                },
+                UiEvent::OwnProfileUpdated(res) => match res {
+                    Ok(prof) => {
+                        self.settings_modal.name_input = prof.name.clone();
+                        self.settings_modal.gender_input = prof.gender;
+                        self.settings_modal.dob_input = prof.dob.clone();
+                        self.settings_modal.bio_input = prof.bio.clone();
+                        if let Some(ref mut acc) = self.state.account {
+                            acc.name = prof.name.clone();
+                            if !prof.avatar.is_empty() {
+                                acc.avatar = prof.avatar.clone();
+                            }
+                        }
+                        self.settings_modal.profile = Some(prof);
+                        self.saved_accounts = self.api.list_saved_accounts();
+                        self.toast("Đã cập nhật hồ sơ cá nhân.");
+                    }
+                    Err(e) => self.toast(format!("Cập nhật hồ sơ lỗi: {e}")),
+                },
+                UiEvent::TodosLoaded(items) => {
+                    self.todo_state.loading = false;
+                    self.todo_state.items = items;
+                }
+                UiEvent::TodoSaved(res) => match res {
+                    Ok(item) => {
+                        if let Some(pos) = self.todo_state.items.iter().position(|t| t.id == item.id) {
+                            self.todo_state.items[pos] = item;
+                        } else {
+                            self.todo_state.items.insert(0, item);
+                        }
+                        self.toast("Đã lưu công việc.");
+                    }
+                    Err(e) => self.toast(e),
+                },
+                UiEvent::TodoDeleted(res) => match res {
+                    Ok(id) => {
+                        self.todo_state.items.retain(|t| t.id != id);
+                        self.toast("Đã xóa công việc.");
+                    }
+                    Err(e) => self.toast(e),
+                },
+                UiEvent::SavedAccountsLoaded(list) => {
+                    self.saved_accounts = list;
+                }
+                UiEvent::AccountSwitched(res) => match res {
+                    Ok(_uid) => {
+                        self.reset_logged_out_ui_state();
+                        self.saved_accounts = self.api.list_saved_accounts();
+                        self.toast("Đang chuyển tài khoản...");
+                    }
+                    Err(e) => self.toast(format!("Chuyển tài khoản lỗi: {e}")),
+                },
+                UiEvent::BackupCompleted(res) => match res {
+                    Ok(msg) => self.toast(msg),
+                    Err(e) => self.toast(e),
+                },
+                UiEvent::RestoreCompleted(res) => match res {
+                    Ok(msg) => {
+                        self.reload_conversations(ctx);
+                        if let Some((tt, tid, name)) = self.active_thread.clone() {
+                            self.select_conversation(ctx, tt, tid, name);
+                        }
+                        self.toast(msg);
+                    }
+                    Err(e) => self.toast(e),
+                },
+                UiEvent::VideoDownloadReady { msg_id, result } => {
+                    if self.video_player.open && self.video_player.msg_id == msg_id {
+                        match result {
+                            Ok(path) => self.video_player.attach_local_file(ctx, path),
+                            Err(e) => {
+                                self.video_player.loading = false;
+                                self.video_player.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                UiEvent::GroupAvatarUpdated(res) => match res {
+                    Ok(_gid) => {
+                        self.reload_conversations(ctx);
+                        self.toast("Đã cập nhật ảnh đại diện nhóm.");
+                    }
+                    Err(e) => self.toast(e),
+                },
+                UiEvent::GroupOwnerTransferred(res) => match res {
+                    Ok(gid) => {
+                        self.spawn_task(ctx, move |api, tx| {
+                            if let Ok(members) = api.refresh_group_members(&gid) {
+                                let _ = tx.send(UiEvent::GroupMembers {
+                                    group_id: gid,
+                                    members,
+                                });
+                            }
+                        });
+                        self.toast("Đã chuyển quyền trưởng nhóm.");
+                    }
+                    Err(e) => self.toast(e),
+                },
                 UiEvent::Toast(msg) => {
                     self.toast(msg);
                 }
@@ -4639,6 +4801,33 @@ impl ZaloLiteApp {
                                                     let _ = tx.send(UiEvent::Toast(e));
                                                 }
                                             });
+                                        }
+                                    }
+                                    if !self.saved_accounts.is_empty() {
+                                        ui.add_space(12.0);
+                                        ui.separator();
+                                        ui.add_space(8.0);
+                                        ui.colored_label(
+                                            p.subtext,
+                                            egui::RichText::new("Tài khoản đã lưu trên máy:").small(),
+                                        );
+                                        ui.add_space(4.0);
+                                        let accs = self.saved_accounts.clone();
+                                        for acc in accs {
+                                            if theme::secondary_button(
+                                                ui,
+                                                &p,
+                                                &format!("Đăng nhập nhanh: {}", acc.name),
+                                            )
+                                            .clicked()
+                                            {
+                                                let uid = acc.user_id.clone();
+                                                self.spawn_task(ctx, move |api, tx| {
+                                                    let res = api.switch_account(&uid);
+                                                    let _ = tx.send(UiEvent::AccountSwitched(res));
+                                                });
+                                            }
+                                            ui.add_space(3.0);
                                         }
                                     }
                                 });
@@ -5842,6 +6031,18 @@ impl ZaloLiteApp {
                                                             c.member_count,
                                                         );
                                                     } else {
+                                                        let peer_online = if !is_cloud
+                                                            && !c.is_oa
+                                                            && self
+                                                                .contacts
+                                                                .online_friends
+                                                                .iter()
+                                                                .any(|o| o.user_id == c.thread_id)
+                                                        {
+                                                            Some(true)
+                                                        } else {
+                                                            None
+                                                        };
                                                         theme::draw_avatar_ex(
                                                             ui,
                                                             &p,
@@ -5850,7 +6051,7 @@ impl ZaloLiteApp {
                                                             false,
                                                             is_cloud,
                                                             avatar_tex,
-                                                            None,
+                                                            peer_online,
                                                         );
                                                     }
                                                     let text_col_w = ui.available_width().max(60.0);
@@ -6733,16 +6934,68 @@ impl ZaloLiteApp {
                     } else {
                         self.avatar_tex(&header_avatar_url)
                     };
-                    theme::draw_avatar_ex(
+                    let peer_online_now = active_tt == 0
+                        && !is_cloud_header
+                        && self
+                            .contacts
+                            .online_friends
+                            .iter()
+                            .any(|o| o.user_id == active_tid);
+                    if active_tt == 1 {
+                        let missing_avs: Vec<String> = if header_avatar_tex.is_none() {
+                            active_meta
+                                .as_ref()
+                                .map(|meta| {
+                                    meta.member_avatars
+                                        .iter()
+                                        .filter(|av| !av.is_empty() && !self.avatar_cache.contains_key(*av))
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        for av in missing_avs {
+                            self.request_avatar(&av);
+                        }
+                        let header_avatar_tex = self.avatar_tex(&header_avatar_url);
+                        let mut m_texs: Vec<&egui::TextureHandle> = Vec::new();
+                        if header_avatar_tex.is_none() {
+                            if let Some(meta) = active_meta.as_ref() {
+                                for av in &meta.member_avatars {
+                                    if let Some(t) = self.avatar_tex(av) {
+                                        m_texs.push(t);
+                                    }
+                                }
+                            }
+                        }
+                        let m_cnt = active_meta.as_ref().map(|c| c.member_count).unwrap_or(0);
+                        theme::draw_group_avatar(
+                            ui,
+                            &p,
+                            &active_name,
+                            theme::AVATAR_L,
+                            header_avatar_tex,
+                            &m_texs,
+                            m_cnt,
+                        );
+                    } else if theme::draw_clickable_avatar_ex(
                         ui,
                         &p,
                         &active_name,
                         theme::AVATAR_L,
-                        active_tt == 1,
+                        false,
                         is_cloud_header,
                         header_avatar_tex,
-                        None,
-                    );
+                        if peer_online_now { Some(true) } else { None },
+                        if is_cloud_header { "" } else { "Xem hồ sơ" },
+                    )
+                    .clicked()
+                        && !is_cloud_header
+                    {
+                        self.open_peer_profile(ctx, active_tid.clone());
+                    }
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
                         ui.set_max_width((left_max_w - 60.0).max(60.0));
@@ -6870,6 +7123,8 @@ impl ZaloLiteApp {
                                 "Tài khoản chính thức (OA)".to_string()
                             } else if is_stranger {
                                 "Người lạ".to_string()
+                            } else if peer_online_now {
+                                "● Đang hoạt động".to_string()
                             } else {
                                 String::new()
                             };
@@ -6877,6 +7132,8 @@ impl ZaloLiteApp {
                                 ui.colored_label(
                                     if is_stranger {
                                         p.warn
+                                    } else if peer_online_now {
+                                        p.online
                                     } else if is_oa_header {
                                         p.primary
                                     } else {
@@ -8719,6 +8976,17 @@ impl ZaloLiteApp {
                         self.note_modal_pin = false;
                     }
                 }
+                ComposerPopupAction::OpenCreateTodo => {
+                    self.todo_state.open_create_modal(
+                        self.composer_text.trim().to_string(),
+                        active_tt,
+                        active_tid.clone(),
+                        active_name.clone(),
+                    );
+                }
+                ComposerPopupAction::OpenSendLocation => {
+                    self.show_location_modal = true;
+                }
             }
         }
         composer_popups::render_drag_drop_overlay(ctx, &p, can_send_global);
@@ -9334,6 +9602,24 @@ impl ZaloLiteApp {
                                     }
                                 });
                             }
+                        }
+                        ChatFeedAction::ViewUserProfile(user_id) => {
+                            self.open_peer_profile(ctx, user_id);
+                        }
+                        ChatFeedAction::OpenVideoPlayer {
+                            msg_id,
+                            url,
+                            file_name,
+                        } => {
+                            self.open_video_player(ctx, msg_id, url, file_name);
+                        }
+                        ChatFeedAction::CreateTodoFromMessage(text) => {
+                            self.todo_state.open_create_modal(
+                                text,
+                                active_tt,
+                                active_tid.clone(),
+                                active_name.clone(),
+                            );
                         }
                         ChatFeedAction::SyncThreadFromPhone => {
                             self.start_sync_single_thread(
@@ -10353,6 +10639,75 @@ impl ZaloLiteApp {
             }
         }
 
+        // 6b. Send Location modal
+        if self.show_location_modal {
+            let mut open = self.show_location_modal;
+            let mut submit = false;
+            egui::Window::new("Gửi vị trí")
+                .open(&mut open)
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.label("Tên địa điểm / Mô tả:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.loc_label)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("VD: Văn phòng Quận 1, TP.HCM"),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Vĩ độ (Lat):");
+                        ui.add(egui::TextEdit::singleline(&mut self.loc_lat).desired_width(100.0));
+                        ui.label("Kinh độ (Lon):");
+                        ui.add(egui::TextEdit::singleline(&mut self.loc_lon).desired_width(100.0));
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(ui, &p, "Gửi vị trí").clicked() {
+                            submit = true;
+                        }
+                        if theme::secondary_button(ui, &p, "Hủy").clicked() {
+                            self.show_location_modal = false;
+                        }
+                    });
+                });
+            if submit {
+                if let Some((tt, tid, _)) = self.active_thread.clone() {
+                    let lat = self.loc_lat.trim().parse::<f64>().unwrap_or(f64::NAN);
+                    let lon = self.loc_lon.trim().parse::<f64>().unwrap_or(f64::NAN);
+                    let label = self.loc_label.trim().to_string();
+                    if !lat.is_finite()
+                        || !lon.is_finite()
+                        || !(-90.0..=90.0).contains(&lat)
+                        || !(-180.0..=180.0).contains(&lon)
+                    {
+                        self.toast("Tọa độ vị trí không hợp lệ.");
+                    } else {
+                        self.show_location_modal = false;
+                        self.spawn_task(ctx, move |api, tx| {
+                            match api.send_location_message(tt, &tid, lat, lon, &label) {
+                                Ok(msg) => {
+                                    let _ = tx.send(UiEvent::IncomingMessage {
+                                        message: msg,
+                                        live: true,
+                                    });
+                                    let _ = tx.send(UiEvent::Toast("Đã gửi vị trí.".into()));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(UiEvent::Toast(e));
+                                }
+                            }
+                        });
+                    }
+                }
+            } else if !open {
+                self.show_location_modal = false;
+            }
+        }
+
         // 7. Label CRUD manager modal (Quản lý thẻ phân loại)
         if self.show_label_modal {
             let mut open = self.show_label_modal;
@@ -11093,6 +11448,51 @@ impl ZaloLiteApp {
                         }
                     });
                 }
+                DrawerAction::ViewUserProfile(uid) => {
+                    self.open_peer_profile(ctx, uid);
+                }
+                DrawerAction::UpdateGroupAvatar => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Ảnh nhóm", &["png", "jpg", "jpeg", "webp"])
+                        .pick_file()
+                    {
+                        let gid = active_tid.clone();
+                        self.toast("Đang cập nhật ảnh nhóm...");
+                        self.spawn_task(ctx, move |api, tx| {
+                            let res = api.update_group_avatar_path(&gid, &path);
+                            let _ = tx.send(UiEvent::GroupAvatarUpdated(res));
+                        });
+                    }
+                }
+                DrawerAction::TransferGroupOwner(uid) => {
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Chuyển quyền trưởng nhóm?".to_string(),
+                        body: "Bạn sẽ nhường quyền trưởng nhóm cao nhất cho thành viên này."
+                            .to_string(),
+                        confirm_label: "Chuyển quyền".to_string(),
+                        is_danger: true,
+                        action: PendingConfirmAction::TransferGroupOwner(
+                            active_tid.clone(),
+                            uid,
+                        ),
+                    });
+                }
+                DrawerAction::ExportChatHtml => {
+                    let safe_title = zalo::api::sanitize_file_name(&active_name);
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name(format!("{safe_title}_zalo.html"))
+                        .add_filter("HTML", &["html"])
+                        .save_file()
+                    {
+                        let tid = active_tid.clone();
+                        let name = active_name.clone();
+                        self.toast("Đang xuất lịch sử trò chuyện...");
+                        self.spawn_task(ctx, move |api, tx| {
+                            let res = api.export_conversation_html(active_tt, &tid, &name, &dest);
+                            let _ = tx.send(UiEvent::BackupCompleted(res));
+                        });
+                    }
+                }
             }
         }
     }
@@ -11211,6 +11611,12 @@ impl ZaloLiteApp {
         });
         let pending_contacts_badge =
             self.contacts.incoming_requests.len() + self.contacts.group_invites.len();
+        let open_todos_badge = self
+            .todo_state
+            .items
+            .iter()
+            .filter(|t| t.status == 0)
+            .count();
         if let Some(action) = render_nav_rail(
             ctx,
             &self.palette,
@@ -11218,14 +11624,38 @@ impl ZaloLiteApp {
             is_cloud_active,
             total_unread,
             pending_contacts_badge,
+            open_todos_badge,
             self.settings_modal.open,
             &account_name,
             own_avatar_tex,
             is_online,
+            &self.saved_accounts,
         ) {
             match action {
                 NavRailAction::SwitchNav(nav) => {
                     self.active_nav = nav;
+                    if nav == ActiveNav::Todo {
+                        self.todo_state.loading = true;
+                        self.spawn_task(ctx, |api, tx| {
+                            if let Ok(items) = api.list_todos() {
+                                let _ = tx.send(UiEvent::TodosLoaded(items));
+                            }
+                        });
+                    }
+                }
+                NavRailAction::SwitchAccount(uid) => {
+                    self.spawn_task(ctx, move |api, tx| {
+                        let res = api.switch_account(&uid);
+                        let _ = tx.send(UiEvent::AccountSwitched(res));
+                    });
+                }
+                NavRailAction::AddAccountQr => {
+                    self.spawn_task(ctx, |api, tx| {
+                        let _ = api.logout();
+                        if let Err(e) = api.start_qr() {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
                 }
                 NavRailAction::OpenMyCloud => {
                     // Open cached "Cloud của tôi" immediately (even offline) while syncing latest messages.
@@ -11510,6 +11940,9 @@ impl ZaloLiteApp {
                         action: PendingConfirmAction::SetBlockUser(uid, blocked),
                     });
                 }
+                ContactsAction::ViewUserProfile(uid) => {
+                    self.open_peer_profile(ctx, uid);
+                }
                 ContactsAction::FetchAvatar(url) => {
                     self.request_avatar(&url);
                 }
@@ -11553,6 +11986,8 @@ impl ZaloLiteApp {
             &self.ui_prefs,
             &self.update_status,
             self.profile_modal_open,
+            &self.saved_accounts,
+            self.active_thread.is_some(),
         );
         self.apply_settings_actions(ctx, actions);
     }
@@ -11570,6 +12005,96 @@ impl ZaloLiteApp {
                             let _ = tx.send(UiEvent::Toast("Đã cập nhật tiểu sử.".into()));
                         }
                         Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::UpdateOwnProfile(upd) => {
+                    self.spawn_task(ctx, move |api, tx| {
+                        let res = api.update_own_profile(&upd);
+                        let _ = tx.send(UiEvent::OwnProfileUpdated(res));
+                    });
+                }
+                SettingsAction::PickOwnAvatar => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Ảnh đại diện", &["png", "jpg", "jpeg", "webp"])
+                        .pick_file()
+                    {
+                        self.toast("Đang tải lên ảnh đại diện mới...");
+                        self.spawn_task(ctx, move |api, tx| {
+                            let res = api.update_own_avatar_path(&path);
+                            let _ = tx.send(UiEvent::OwnProfileUpdated(res));
+                        });
+                    }
+                }
+                SettingsAction::BackupDatabase => {
+                    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name(format!("zalo_lite_backup_{stamp}.db"))
+                        .add_filter("SQLite Backup", &["db"])
+                        .save_file()
+                    {
+                        self.toast("Đang sao lưu dữ liệu...");
+                        self.spawn_task(ctx, move |api, tx| {
+                            let res = api.backup_database_to(&dest);
+                            let _ = tx.send(UiEvent::BackupCompleted(res));
+                        });
+                    }
+                }
+                SettingsAction::RestoreDatabase => {
+                    if let Some(src) = rfd::FileDialog::new()
+                        .add_filter("SQLite Backup", &["db"])
+                        .pick_file()
+                    {
+                        self.toast("Đang khôi phục dữ liệu...");
+                        self.spawn_task(ctx, move |api, tx| {
+                            let res = api.restore_database_from(&src);
+                            let _ = tx.send(UiEvent::RestoreCompleted(res));
+                        });
+                    }
+                }
+                SettingsAction::ExportActiveChat => {
+                    if let Some((tt, tid, name)) = self.active_thread.clone() {
+                        let safe = zalo::api::sanitize_file_name(&name);
+                        if let Some(dest) = rfd::FileDialog::new()
+                            .set_file_name(format!("{safe}_zalo.html"))
+                            .add_filter("HTML", &["html"])
+                            .save_file()
+                        {
+                            self.toast("Đang xuất lịch sử trò chuyện...");
+                            self.spawn_task(ctx, move |api, tx| {
+                                let res = api.export_conversation_html(tt, &tid, &name, &dest);
+                                let _ = tx.send(UiEvent::BackupCompleted(res));
+                            });
+                        }
+                    }
+                }
+                SettingsAction::LoadSavedAccounts => {
+                    self.saved_accounts = self.api.list_saved_accounts();
+                }
+                SettingsAction::SwitchAccount(uid) => {
+                    self.settings_modal.open = false;
+                    self.spawn_task(ctx, move |api, tx| {
+                        let res = api.switch_account(&uid);
+                        let _ = tx.send(UiEvent::AccountSwitched(res));
+                    });
+                }
+                SettingsAction::RemoveSavedAccount(uid) => {
+                    self.spawn_task(ctx, move |api, tx| match api.remove_saved_account(&uid) {
+                        Ok(list) => {
+                            let _ = tx.send(UiEvent::SavedAccountsLoaded(list));
+                            let _ = tx.send(UiEvent::Toast("Đã gỡ tài khoản khỏi máy.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                SettingsAction::AddAccountQr => {
+                    self.settings_modal.open = false;
+                    self.spawn_task(ctx, |api, tx| {
+                        let _ = api.logout();
+                        if let Err(e) = api.start_qr() {
                             let _ = tx.send(UiEvent::Toast(e));
                         }
                     });
@@ -12133,6 +12658,223 @@ impl ZaloLiteApp {
                     }
                 });
             }
+            PendingConfirmAction::TransferGroupOwner(gid, uid) => {
+                self.spawn_task(ctx, move |api, tx| {
+                    let res = api.transfer_group_owner(&gid, &uid);
+                    let _ = tx.send(UiEvent::GroupOwnerTransferred(res));
+                });
+            }
+        }
+    }
+
+    /// Opens the Zalo PC Peer User Profile modal for `user_id` and fetches latest details.
+    fn open_peer_profile(&mut self, ctx: &egui::Context, user_id: String) {
+        let clean = user_id.trim().to_string();
+        if clean.is_empty() || clean == "0" {
+            return;
+        }
+        self.peer_profile.open_loading();
+        self.spawn_task(ctx, move |api, tx| {
+            let res = api.get_peer_profile_detail(&clean);
+            let _ = tx.send(UiEvent::PeerProfileLoaded(res));
+        });
+    }
+
+    /// Downloads a Zalo CDN MP4 video into the local video cache and opens the in-app Video Player.
+    fn open_video_player(
+        &mut self,
+        ctx: &egui::Context,
+        msg_id: String,
+        url: String,
+        file_name: String,
+    ) {
+        self.video_player
+            .open_video(msg_id.clone(), url.clone(), file_name);
+        self.spawn_task(ctx, move |api, tx| {
+            let res = api.download_video_to_cache(&url);
+            let _ = tx.send(UiEvent::VideoDownloadReady { msg_id, result: res });
+        });
+    }
+
+    fn render_todo_panel(&mut self, ctx: &egui::Context) {
+        let own_uid = self
+            .state
+            .account
+            .as_ref()
+            .map(|a| a.user_id.clone())
+            .unwrap_or_default();
+        let actions = render_todo_workspace(ctx, &self.palette, &mut self.todo_state, &own_uid);
+        self.dispatch_todo_actions(ctx, actions);
+    }
+
+    fn dispatch_todo_actions(&mut self, ctx: &egui::Context, actions: Vec<TodoAction>) {
+        for act in actions {
+            match act {
+                TodoAction::Refresh => {
+                    self.todo_state.loading = true;
+                    self.spawn_task(ctx, |api, tx| {
+                        if let Ok(items) = api.list_todos() {
+                            let _ = tx.send(UiEvent::TodosLoaded(items));
+                        }
+                    });
+                }
+                TodoAction::CreateTask(item) => {
+                    self.spawn_task(ctx, move |api, tx| {
+                        let res = api.save_todo(*item);
+                        let _ = tx.send(UiEvent::TodoSaved(res));
+                    });
+                }
+                TodoAction::ToggleDone { id, done } => {
+                    self.spawn_task(ctx, move |api, tx| match api.toggle_todo_done(&id, done) {
+                        Ok(items) => {
+                            let _ = tx.send(UiEvent::TodosLoaded(items));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                TodoAction::DeleteTask(id) => {
+                    self.spawn_task(ctx, move |api, tx| {
+                        let res = api.delete_todo(&id);
+                        let _ = tx.send(UiEvent::TodoDeleted(res));
+                    });
+                }
+                TodoAction::OpenConversation {
+                    thread_type,
+                    thread_id,
+                    name,
+                } => {
+                    self.active_nav = ActiveNav::Messages;
+                    self.select_conversation(ctx, thread_type, thread_id, name);
+                }
+            }
+        }
+    }
+
+    fn render_peer_profile_panel(&mut self, ctx: &egui::Context) {
+        let own_uid = self
+            .state
+            .account
+            .as_ref()
+            .map(|a| a.user_id.clone())
+            .unwrap_or_default();
+        let actions = render_peer_profile_modal(
+            ctx,
+            &self.palette,
+            &mut self.peer_profile,
+            &own_uid,
+            &self.avatar_cache,
+        );
+        for act in actions {
+            match act {
+                PeerProfileAction::OpenConversation {
+                    thread_type,
+                    thread_id,
+                    name,
+                } => {
+                    self.active_nav = ActiveNav::Messages;
+                    self.select_conversation(ctx, thread_type, thread_id, name);
+                }
+                PeerProfileAction::SaveAlias { user_id, alias } => {
+                    let uid = user_id.clone();
+                    self.spawn_task(ctx, move |api, tx| match api.change_friend_alias(&uid, &alias) {
+                        Ok(()) => {
+                            let _ = tx.send(UiEvent::ContactsSynced);
+                            if let Ok(detail) = api.get_peer_profile_detail(&uid) {
+                                let _ = tx.send(UiEvent::PeerProfileLoaded(Ok(detail)));
+                            }
+                            let _ = tx.send(UiEvent::Toast("Đã đổi tên gợi nhớ.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                PeerProfileAction::SendFriendRequest { user_id, message } => {
+                    self.spawn_task(ctx, move |api, tx| {
+                        match api.send_friend_request(&user_id, &message) {
+                            Ok(()) => {
+                                let _ = tx.send(UiEvent::Toast("Đã gửi lời mời kết bạn.".into()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(e));
+                            }
+                        }
+                    });
+                }
+                PeerProfileAction::RemoveFriend(uid) => {
+                    self.peer_profile.open = false;
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: "Hủy kết bạn?".to_string(),
+                        body: "Bạn sẽ không còn là bạn bè với người dùng này.".to_string(),
+                        confirm_label: "Hủy kết bạn".to_string(),
+                        is_danger: true,
+                        action: PendingConfirmAction::RemoveFriend(uid),
+                    });
+                }
+                PeerProfileAction::ToggleBlock { user_id, blocked } => {
+                    self.peer_profile.open = false;
+                    self.pending_confirm = Some(PendingConfirm {
+                        title: if blocked {
+                            "Chặn người dùng này?".to_string()
+                        } else {
+                            "Bỏ chặn người dùng này?".to_string()
+                        },
+                        body: if blocked {
+                            "Người này sẽ không thể gửi tin nhắn cho bạn.".to_string()
+                        } else {
+                            "Cho phép người dùng này liên lạc lại với bạn.".to_string()
+                        },
+                        confirm_label: if blocked { "Chặn" } else { "Bỏ chặn" }.to_string(),
+                        is_danger: blocked,
+                        action: PendingConfirmAction::SetBlockUser(user_id, blocked),
+                    });
+                }
+                PeerProfileAction::FetchAvatar(url) => {
+                    self.request_avatar(&url);
+                }
+            }
+        }
+    }
+
+    fn render_video_player_panel(&mut self, ctx: &egui::Context) {
+        let actions = render_video_player_modal(ctx, &self.palette, &mut self.video_player);
+        for act in actions {
+            match act {
+                VideoPlayerAction::SaveVideo { url, file_name } => {
+                    let clean_fname = zalo::api::sanitize_file_name(&file_name);
+                    let dl_dir = self.ui_prefs.download_dir.clone();
+                    self.toast(format!("Đang lưu {clean_fname}..."));
+                    self.spawn_task(ctx, move |api, tx| match api.download_video_to_cache(&url) {
+                        Ok(cached_path) => match std::fs::read(&cached_path) {
+                            Ok(bytes) => {
+                                match save_bytes_to_download_dir_or_dialog(&dl_dir, &clean_fname, &bytes) {
+                                    Ok(Some(saved)) => {
+                                        let _ = tx.send(UiEvent::Toast(format!(
+                                            "Đã lưu video {}.",
+                                            saved.file_name().and_then(|s| s.to_str()).unwrap_or(&clean_fname)
+                                        )));
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        let _ = tx.send(UiEvent::Toast(e));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::Toast(format!("Đọc video lỗi: {e}")));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::Toast(e));
+                        }
+                    });
+                }
+                VideoPlayerAction::OpenExternal(url) => {
+                    ctx.open_url(egui::OpenUrl::new_tab(&url));
+                }
+            }
         }
     }
 
@@ -12404,6 +13146,7 @@ impl SwApp for ZaloLiteApp {
         self.qr_texture = None;
         self.qr_cached_src.clear();
         self.lightbox.close();
+        self.video_player.close();
         self.drawer.reset_for_thread("");
         self.in_flight_msg_gen = None;
         self.highlight_until = None;
@@ -12643,6 +13386,21 @@ impl SwApp for ZaloLiteApp {
             self.trim_ram_if_due(30);
         }
 
+        if self.state.account.is_some()
+            && self.state.status == "online"
+            && self.window_focused
+            && self
+                .last_online_refresh
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            self.last_online_refresh = Some(Instant::now());
+            self.spawn_task(ctx, |api, tx| {
+                if let Ok(onlines) = api.get_online_friends() {
+                    let _ = tx.send(UiEvent::OnlineFriends(onlines));
+                }
+            });
+        }
+
         if self.state.account.is_none() {
             self.render_update_banner(ctx);
             self.render_auth_screen(ctx);
@@ -12658,11 +13416,31 @@ impl SwApp for ZaloLiteApp {
                 ActiveNav::Contacts => {
                     self.render_contacts_panel(ctx);
                 }
+                ActiveNav::Todo => {
+                    self.render_todo_panel(ctx);
+                }
             }
             self.render_modal_backdrop(ctx);
             self.handle_top_modal_escape(ctx);
             self.render_modals(ctx);
             self.render_phase1_modals(ctx);
+            self.render_peer_profile_panel(ctx);
+            self.render_video_player_panel(ctx);
+            let own_uid = self
+                .state
+                .account
+                .as_ref()
+                .map(|a| a.user_id.clone())
+                .unwrap_or_default();
+            if let Some(todo_act) = render_create_todo_modal(
+                ctx,
+                &self.palette,
+                &mut self.todo_state,
+                &self.conversations,
+                &own_uid,
+            ) {
+                self.dispatch_todo_actions(ctx, vec![todo_act]);
+            }
             self.render_profile_modal_panel(ctx);
             self.render_settings_modal_panel(ctx);
             render_shortcuts_modal(ctx, &self.palette, &mut self.show_shortcuts_modal);
@@ -13766,6 +14544,115 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
         let highlight_match_ok = hl_ranges.len() == 1
             && &hl_sample[hl_ranges[0].0..hl_ranges[0].1] == "Nguyễn";
         let anim_gif_ok = ui::anim_gif::self_check_gif_decoder().is_ok();
+        #[cfg(windows)]
+        let media_foundation_ok = win_video::self_check_media_foundation().is_ok();
+        #[cfg(not(windows))]
+        let media_foundation_ok = true;
+        let zalo_emoticon_ok = composer_popups::replace_zalo_emoticons("Chào :) /-heart https://zalo.me/:)")
+            == "Chào 😊 ❤️ https://zalo.me/:)";
+        let multi_account_ok = {
+            let ma_dir = std::env::temp_dir().join(format!("zalo_ma_check_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&ma_dir);
+            let bad_uid_rejected = zalo::accounts_store::sanitize_account_id("../evil").is_err()
+                && zalo::accounts_store::sanitize_account_id("0").is_err();
+            let dummy_sess = zalo::dpapi::SavedSession {
+                cookie: serde_json::json!([{"key":"zpsid","value":"v","domain":"zalo.me","path":"/"}]),
+                imei: "selfcheck-imei".to_string(),
+                user_agent: "ZaloLiteSelfCheck".to_string(),
+                language: Some("vi".to_string()),
+            };
+            let s1 = zalo::accounts_store::save_account_slot(&ma_dir, "1001", "Alice", "", &dummy_sess).is_ok();
+            let s2 = zalo::accounts_store::save_account_slot(&ma_dir, "1002", "Bob", "", &dummy_sess).is_ok();
+            let listed = zalo::accounts_store::list_saved_accounts(&ma_dir, Some("1002"));
+            let sw = zalo::accounts_store::switch_account_slot(&ma_dir, "1001").is_ok();
+            let rm = zalo::accounts_store::remove_account_slot(&ma_dir, "1001", true).is_ok();
+            let after_rm = zalo::accounts_store::list_saved_accounts(&ma_dir, None);
+            let _ = std::fs::remove_dir_all(&ma_dir);
+            bad_uid_rejected
+                && s1
+                && s2
+                && listed.len() == 2
+                && listed[0].user_id == "1002"
+                && listed[0].is_active
+                && sw
+                && rm
+                && after_rm.len() == 1
+                && after_rm[0].user_id == "1002"
+        };
+        let todo_backup_export_ok = {
+            let bdir = std::env::temp_dir().join(format!("zalo_backup_check_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&bdir);
+            let _ = std::fs::create_dir_all(&bdir);
+            let src_db_path = bdir.join("src.db");
+            let bak_db_path = bdir.join("bak.db");
+            let dst_db_path = bdir.join("dst.db");
+            let html_path = bdir.join("export.html");
+            let corrupt_path = bdir.join("corrupt.db");
+            let _ = std::fs::write(&corrupt_path, b"not-a-sqlite-file");
+            let ok = if let Ok(src_store) = zalo::store::ChatStore::open(&src_db_path) {
+                let mut t = models::TodoItem {
+                    id: "t1".into(),
+                    title: "Kiểm tra báo cáo".into(),
+                    description: "Chi tiết".into(),
+                    status: 0,
+                    created_at_ms: 1000,
+                    updated_at_ms: 1000,
+                    ..Default::default()
+                };
+                let t_ins = src_store.upsert_todo("acc1", &t).is_ok();
+                let t_list1 = src_store.list_todos("acc1").map(|v| v.len() == 1).unwrap_or(false);
+                let t_done = src_store.set_todo_status("acc1", "t1", true).is_ok();
+                let t_list2 = src_store
+                    .list_todos("acc1")
+                    .map(|v| v.len() == 1 && v[0].status == 1)
+                    .unwrap_or(false);
+                t.status = 1;
+                let t_del = src_store.delete_todo("acc1", "t1").is_ok();
+                let mut src_mut = src_store;
+                let saved_msg = src_mut
+                    .save_message(
+                        "acc1",
+                        &zalo::store::IncomingMessage {
+                            thread_type: 0,
+                            thread_id: "peer1".into(),
+                            msg_id: "m1".into(),
+                            sender_id: "peer1".into(),
+                            sender_name: "<script>alert(1)</script>".into(),
+                            ts: 1_700_000_000_000,
+                            kind: "text".into(),
+                            text: "Xin chào & <b>test</b>".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_or(false);
+                let bak_ok = src_mut.backup_database_to(&bak_db_path).is_ok() && bak_db_path.exists();
+                let exp_ok = src_mut
+                    .export_conversation_html("acc1", 0, "peer1", "<Test>", &html_path)
+                    .is_ok();
+                let html_safe = std::fs::read_to_string(&html_path)
+                    .map(|s| {
+                        !s.contains("<script>")
+                            && s.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+                            && s.contains("Xin chào &amp; &lt;b&gt;test&lt;/b&gt;")
+                    })
+                    .unwrap_or(false);
+                let restore_ok = if let Ok(mut dst_store) = zalo::store::ChatStore::open(&dst_db_path) {
+                    let bad_rej = dst_store.restore_database_from(&corrupt_path).is_err();
+                    let good_res = dst_store
+                        .restore_database_from(&bak_db_path)
+                        .map(|(c, m)| c >= 1 && m >= 1)
+                        .unwrap_or(false);
+                    bad_rej && good_res
+                } else {
+                    false
+                };
+                t_ins && t_list1 && t_done && t_list2 && t_del && saved_msg && bak_ok && exp_ok && html_safe && restore_ok
+            } else {
+                false
+            };
+            let _ = std::fs::remove_dir_all(&bdir);
+            ok
+        };
         if grouping_ok
             && rounding_ok
             && day_today
@@ -13782,11 +14669,15 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
             && inline_trigger_ok
             && highlight_match_ok
             && anim_gif_ok
+            && media_foundation_ok
+            && zalo_emoticon_ok
+            && multi_account_ok
+            && todo_backup_export_ok
         {
             "OK".to_string()
         } else {
             format!(
-                "FAIL(grp={grouping_ok},rnd={rounding_ok},today={day_today},yday={day_yesterday},sy={side_yesterday},prefs={prefs_ok},clip={clip_reject_zero},dib={clip_dib_rt},vi={vi_fold_ok},cur={cursor_ok},grid={grid_ok},ssrf={file_ssrf_ok},trig={inline_trigger_ok},hl={highlight_match_ok},gif={anim_gif_ok})"
+                "FAIL(grp={grouping_ok},rnd={rounding_ok},today={day_today},yday={day_yesterday},sy={side_yesterday},prefs={prefs_ok},clip={clip_reject_zero},dib={clip_dib_rt},vi={vi_fold_ok},cur={cursor_ok},grid={grid_ok},ssrf={file_ssrf_ok},trig={inline_trigger_ok},hl={highlight_match_ok},gif={anim_gif_ok},mf={media_foundation_ok},emo={zalo_emoticon_ok},ma={multi_account_ok},tbe={todo_backup_export_ok})"
             )
         }
     };

@@ -4,7 +4,9 @@
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-use crate::models::{BlockedUserItem, FriendRecommItem, OnlineFriend, SentFriendRequest};
+use crate::models::{
+    BlockedUserItem, FriendRecommItem, OnlineFriend, SentFriendRequest, UserProfileDetail,
+};
 use crate::zalo::api::call_zalo_api;
 use crate::zalo::auth::{value_to_string, ZaloSession};
 use crate::zalo::store::ConversationSeed;
@@ -425,4 +427,134 @@ pub fn fetch_profiles_by_ids(
         }
     }
     Ok(out)
+}
+
+/// Fetches detailed user profile fields (`/api/social/friend/getprofiles/v2`) for the Profile Inspector modal.
+pub fn fetch_peer_profile_detail(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    user_id: &str,
+) -> Result<UserProfileDetail, String> {
+    let uid = user_id.trim();
+    if uid.is_empty() || uid == "0" {
+        return Err("Thiếu mã người dùng.".to_string());
+    }
+    let profile_url = format!(
+        "{}/api/social/friend/getprofiles/v2",
+        session.service_url("profile")?
+    );
+    let formatted = if uid.contains('_') {
+        uid.to_string()
+    } else {
+        format!("{uid}_0")
+    };
+    let payload = json!({
+        "phonebook_version": 0,
+        "friend_pversion_map": [formatted],
+        "avatar_size": 240,
+        "language": session.language,
+        "show_online_status": 1,
+        "imei": session.imei,
+    });
+    let prof_data = call_zalo_api(agent, session, "POST", &profile_url, &[], Some(&payload))?;
+    let mut found_prof: Option<&Value> = None;
+    for map_key in ["changed_profiles", "unchanged_profiles"] {
+        if let Some(map) = prof_data.get(map_key).and_then(|v| v.as_object()) {
+            for (k, v) in map {
+                let base_k = k.split('_').next().unwrap_or(k).trim();
+                if base_k == uid {
+                    found_prof = Some(v);
+                    break;
+                }
+            }
+            if found_prof.is_none() {
+                found_prof = map.values().next();
+            }
+            if found_prof.is_some() {
+                break;
+            }
+        }
+    }
+    let Some(prof) = found_prof else {
+        return Err("Không tìm thấy thông tin hồ sơ người dùng.".to_string());
+    };
+    let display_name = prof
+        .get("displayName")
+        .or_else(|| prof.get("oaName"))
+        .or_else(|| prof.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let zalo_name = prof
+        .get("zaloName")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&display_name)
+        .trim()
+        .to_string();
+    let avatar = prof
+        .get("avatar")
+        .or_else(|| prof.get("avt"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let cover = prof
+        .get("cover")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let bio = prof
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let phone = prof
+        .get("phoneNumber")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let gender = prof
+        .get("gender")
+        .and_then(|v| v.as_i64())
+        .map(|g| match g {
+            1 | 2 => g as i32,
+            _ => 0,
+        })
+        .unwrap_or(0);
+    let dob = prof
+        .get("sdob")
+        .or_else(|| prof.get("dob"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let is_oa = uid == "418510880572375244"
+        || prof.get("type").and_then(|v| v.as_i64()) == Some(1)
+        || prof.get("oaInfo").is_some_and(|v| !v.is_null());
+
+    Ok(UserProfileDetail {
+        user_id: uid.to_string(),
+        display_name: if display_name.is_empty() {
+            zalo_name.clone()
+        } else {
+            display_name
+        },
+        zalo_name,
+        alias: String::new(),
+        avatar,
+        cover,
+        bio,
+        phone,
+        gender,
+        dob,
+        is_friend: None,
+        is_blocked: false,
+        is_oa,
+        online_status: String::new(),
+        mutual_groups: Vec::new(),
+    })
 }

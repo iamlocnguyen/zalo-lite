@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use crate::models::{
     BlockedUserItem, BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem,
     GroupInviteItem, GroupLinkInfo, GroupMember, GroupSettingUpdate, LabelItem, LinkPreviewMeta,
-    MentionSpan, OnlineFriend, OwnProfile, PendingMemberItem, PrivacySettings, QuickMessageItem,
-    ReactionCount, ReminderItem, SearchResult, SentFriendRequest, SharedMediaItem,
-    SharedNotifyState, StickerCategory, StickerItem, ThreadDraftRecord, UiEvent,
+    MentionSpan, OnlineFriend, OwnProfile, OwnProfileUpdate, PendingMemberItem, PrivacySettings,
+    QuickMessageItem, ReactionCount, ReminderItem, SavedAccountSummary, SearchResult,
+    SentFriendRequest, SharedMediaItem, SharedNotifyState, StickerCategory, StickerItem,
+    ThreadDraftRecord, TodoItem, UiEvent, UserProfileDetail,
 };
 use crate::zalo::engine::ZaloEngine;
 
@@ -742,6 +743,89 @@ impl ApiClient {
 
     pub fn sync_cloud_messages(&self) -> Result<(String, usize), String> {
         self.engine.sync_cloud_messages()
+    }
+
+    pub fn list_saved_accounts(&self) -> Vec<SavedAccountSummary> {
+        self.engine.list_saved_accounts()
+    }
+
+    pub fn switch_account(&self, target_uid: &str) -> Result<String, String> {
+        self.engine.switch_account(target_uid)
+    }
+
+    pub fn remove_saved_account(&self, target_uid: &str) -> Result<Vec<SavedAccountSummary>, String> {
+        self.engine.remove_saved_account(target_uid)
+    }
+
+    pub fn get_peer_profile_detail(&self, user_id: &str) -> Result<UserProfileDetail, String> {
+        self.engine.get_peer_profile_detail(user_id)
+    }
+
+    pub fn update_own_profile(&self, update: &OwnProfileUpdate) -> Result<OwnProfile, String> {
+        self.engine.update_own_profile(update)
+    }
+
+    pub fn update_own_avatar_path(&self, path: &Path) -> Result<OwnProfile, String> {
+        self.engine.update_own_avatar_path(path)
+    }
+
+    pub fn transfer_group_owner(&self, group_id: &str, new_owner_id: &str) -> Result<String, String> {
+        self.engine.transfer_group_owner(group_id, new_owner_id)
+    }
+
+    pub fn update_group_avatar_path(&self, group_id: &str, path: &Path) -> Result<String, String> {
+        self.engine.update_group_avatar_path(group_id, path)
+    }
+
+    pub fn send_location_message(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        lat: f64,
+        lon: f64,
+        label: &str,
+    ) -> Result<ChatMessage, String> {
+        self.engine
+            .send_location_message(thread_type, thread_id, lat, lon, label)
+    }
+
+    pub fn list_todos(&self) -> Result<Vec<TodoItem>, String> {
+        self.engine.list_todos()
+    }
+
+    pub fn save_todo(&self, item: TodoItem) -> Result<TodoItem, String> {
+        self.engine.save_todo(item)
+    }
+
+    pub fn toggle_todo_done(&self, id: &str, done: bool) -> Result<Vec<TodoItem>, String> {
+        self.engine.toggle_todo_done(id, done)
+    }
+
+    pub fn delete_todo(&self, id: &str) -> Result<String, String> {
+        self.engine.delete_todo(id)
+    }
+
+    pub fn backup_database_to(&self, dest_path: &Path) -> Result<String, String> {
+        self.engine.backup_database_to(dest_path)
+    }
+
+    pub fn restore_database_from(&self, src_path: &Path) -> Result<String, String> {
+        self.engine.restore_database_from(src_path)
+    }
+
+    pub fn export_conversation_html(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        conv_name: &str,
+        dest_path: &Path,
+    ) -> Result<String, String> {
+        self.engine
+            .export_conversation_html(thread_type, thread_id, conv_name, dest_path)
+    }
+
+    pub fn download_video_to_cache(&self, remote_url: &str) -> Result<PathBuf, String> {
+        self.engine.download_video_to_cache(remote_url)
     }
 }
 

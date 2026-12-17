@@ -1624,3 +1624,71 @@ pub fn renew_media_link(
     }
     Ok((new_url, new_thumb))
 }
+
+/// Sends a shared geographic location card (`chat.location.new`) with coordinate validation,
+/// falling back cleanly to a clickable Google Maps rich link if the location endpoint rejects.
+pub fn send_location(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    lat: f64,
+    lon: f64,
+    label: &str,
+) -> Result<(String, String), String> {
+    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err("Tọa độ vị trí không hợp lệ (vĩ độ -90..90, kinh độ -180..180).".to_string());
+    }
+    let clean_label = label.trim();
+    let display_label = if clean_label.is_empty() {
+        format!("Vị trí ({lat:.5}, {lon:.5})")
+    } else {
+        clean_label.to_string()
+    };
+    let is_group = thread_type == 1;
+    let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
+    let client_id = chrono::Utc::now().timestamp_millis();
+
+    let mut params = serde_json::Map::new();
+    params.insert("lat".to_string(), json!(lat));
+    params.insert("lon".to_string(), json!(lon));
+    params.insert("locationName".to_string(), json!(display_label));
+    params.insert("address".to_string(), json!(display_label));
+    params.insert("clientId".to_string(), json!(client_id));
+    params.insert("ttl".to_string(), json!(0));
+    params.insert("imei".to_string(), json!(session.imei));
+    if is_group {
+        params.insert("grid".to_string(), json!(target_id));
+    } else {
+        params.insert("toid".to_string(), json!(target_id));
+    }
+
+    let endpoint = if is_group {
+        format!("{}/api/group/sendlocation", session.service_url("group")?)
+    } else {
+        format!("{}/api/message/sendlocation", session.service_url("chat")?)
+    };
+    match call_zalo_api(agent, session, "POST", &endpoint, &[], Some(&Value::Object(params))) {
+        Ok(data) => {
+            let msg_id = value_to_string(data.get("msgId"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| client_id.to_string());
+            Ok((msg_id, client_id.to_string()))
+        }
+        Err(_) => {
+            let map_url = format!("https://maps.google.com/?q={lat:.6},{lon:.6}");
+            send_link_with_preview(
+                agent,
+                session,
+                thread_type,
+                thread_id,
+                &map_url,
+                &format!("📍 {display_label}"),
+                &display_label,
+                &format!("Tọa độ: {lat:.5}, {lon:.5}"),
+                "",
+            )?;
+            Ok((client_id.to_string(), client_id.to_string()))
+        }
+    }
+}

@@ -815,6 +815,50 @@ pub fn cancel_voice_recording() {
     let _ = run_mci("close zl_rec");
 }
 
+/// Opens a local MP4 video file's audio track via Windows MCI (`zl_vid_aud`).
+/// Must be called from the UI thread.
+pub fn open_video_audio(path: &Path, muted: bool) -> Result<(), String> {
+    let _ = run_mci("close zl_vid_aud");
+    let escaped = path.to_string_lossy().replace('"', "");
+    run_mci(&format!("open \"{escaped}\" type mpegvideo alias zl_vid_aud"))
+        .or_else(|_| run_mci(&format!("open \"{escaped}\" alias zl_vid_aud")))?;
+    let _ = run_mci("set zl_vid_aud time format ms");
+    if muted {
+        let _ = run_mci("setaudio zl_vid_aud off");
+    }
+    Ok(())
+}
+
+/// Starts or resumes `zl_vid_aud` playback from `pos_ms` milliseconds.
+pub fn play_video_audio_from(pos_ms: u64, muted: bool) {
+    let _ = run_mci(&format!("play zl_vid_aud from {pos_ms}"));
+    let _ = run_mci(if muted {
+        "setaudio zl_vid_aud off"
+    } else {
+        "setaudio zl_vid_aud on"
+    });
+}
+
+/// Pauses `zl_vid_aud` audio playback.
+pub fn pause_video_audio() {
+    let _ = run_mci("pause zl_vid_aud");
+}
+
+/// Toggles mute state on `zl_vid_aud`.
+pub fn set_video_audio_muted(muted: bool) {
+    let _ = run_mci(if muted {
+        "setaudio zl_vid_aud off"
+    } else {
+        "setaudio zl_vid_aud on"
+    });
+}
+
+/// Stops and closes `zl_vid_aud`.
+pub fn stop_video_audio() {
+    let _ = run_mci("stop zl_vid_aud");
+    let _ = run_mci("close zl_vid_aud");
+}
+
 /// Raw RGBA pixel buffer captured from the desktop screen.
 #[derive(Debug)]
 pub struct CapturedScreen {

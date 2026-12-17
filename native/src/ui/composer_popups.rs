@@ -186,6 +186,97 @@ pub enum ComposerPopupAction {
     OpenCreatePoll,
     OpenCreateReminder,
     OpenCreateNote,
+    OpenCreateTodo,
+    OpenSendLocation,
+}
+
+/// Classic Zalo text emoticon tokens mapped to expressive Unicode emojis for display parity.
+pub const ZALO_EMOTICONS: &[(&str, &str, &str)] = &[
+    ("/-heart", "❤️", "tim"),
+    ("/-strong", "👍", "like"),
+    ("/-weak", "👎", "dislike"),
+    ("/-ok", "👌", "ok"),
+    ("/-rose", "🌹", "hoa hong"),
+    ("/-fade", "🥀", "hoa heo"),
+    ("/-coffee", "☕", "ca phe"),
+    ("/-beer", "🍺", "bia"),
+    ("/-clap", "👏", "vo tay"),
+    ("/-cake", "🎂", "sinh nhat"),
+    ("/-bye", "👋", "tam biet"),
+    ("/-hi", "🙌", "xin chao"),
+    ("/-v", "✌️", "hi"),
+    ("/-punch", "👊", "dam"),
+    ("/-share", "🎁", "qua"),
+    ("/-shit", "💩", "shit"),
+    (":))", "😂", "cuoi lon"),
+    (":D", "😁", "cuoi tuoi"),
+    (":-)", "😊", "cuoi"),
+    (":)", "😊", "cuoi"),
+    (":(", "😔", "buon"),
+    (":-((", "😭", "khoc"),
+    (";)", "😉", "nhay mat"),
+    (":P", "😜", "le luoi"),
+    (":*", "😘", "hon"),
+    ("<3", "❤️", "yeu"),
+];
+
+/// Replaces standalone Zalo classic emoticon codes (`/-heart`, `:)`, `:D`, `:(`, etc.)
+/// with visual emoji glyphs when rendering chat messages, while leaving URLs untouched.
+pub fn replace_zalo_emoticons(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('/') && !text.contains(':') && !text.contains(';') && !text.contains('<') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        let rest = &text[i..];
+        // Skip URLs so `https://` or `http://` never match `:/` or `:)` patterns.
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            i += end;
+            continue;
+        }
+        let mut matched: Option<(&str, &str)> = None;
+        let prev_ok = i == 0
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        if prev_ok {
+            for (tok, glyph, _) in ZALO_EMOTICONS {
+                if rest.starts_with(tok) {
+                    let after_idx = i + tok.len();
+                    let next_ok = after_idx == text.len()
+                        || text[after_idx..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?'));
+                    if next_ok {
+                        matched = Some((tok, glyph));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((tok, glyph)) = matched {
+            out.push_str(glyph);
+            i += tok.len();
+            changed = true;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
 }
 
 const EMOJI_CATEGORIES: &[(&str, &[(&str, &str)])] = &[
@@ -193,69 +284,275 @@ const EMOJI_CATEGORIES: &[(&str, &[(&str, &str)])] = &[
         "Cảm xúc",
         &[
             ("😀", "cuoi vui"),
+            ("😃", "cuoi lon"),
+            ("😄", "cuoi tuoi"),
             ("😁", "cuoi nhe rang"),
-            ("😂", "haha cuoi"),
-            ("😆", "cuoi lon"),
+            ("😆", "cuoi ha ha"),
+            ("😅", "ngai mo hoi"),
+            ("🤣", "cuoi lan lon"),
+            ("😂", "haha cuoi ra nuoc mat"),
+            ("🙂", "mim cuoi"),
+            ("🙃", "nguoc"),
             ("😉", "nhay mat"),
-            ("😊", "mim cuoi"),
-            ("😋", "ngon vui"),
-            ("😍", "yeu thich"),
-            ("😘", "hon"),
-            ("😎", "ngau"),
-            ("😜", "le luoi"),
-            ("😅", "ngai"),
-            ("😔", "buon nhe"),
-            ("😢", "buon khoc"),
-            ("😭", "khoc to"),
-            ("😤", "buc"),
-            ("😡", "gian"),
-            ("😮", "ngac nhien"),
-            ("😱", "bat ngo"),
-            ("😴", "ngu"),
+            ("😊", "vui ve hanh phuc"),
             ("😇", "thien than"),
+            ("🥰", "yeu thuong"),
+            ("😍", "yeu thich"),
+            ("🤩", "sao lung linh"),
+            ("😘", "hon gio"),
+            ("😗", "hon"),
+            ("😚", "hon e then"),
+            ("😋", "ngon vui"),
+            ("😛", "le luoi"),
+            ("😜", "nhay mat le luoi"),
+            ("🤪", "tinh nghich"),
+            ("😝", "le luoi cuoi"),
+            ("🤑", "tien"),
+            ("🤗", "om"),
+            ("🤭", "che mieng"),
+            ("🤫", "suyt im lang"),
+            ("🤔", "suy nghi"),
+            ("🤐", "im lang"),
+            ("🤨", "nghi ngo"),
+            ("😐", "binh thuong"),
+            ("😑", "chan"),
+            ("😶", "khong noi"),
+            ("😏", "cuoi nua mieng"),
+            ("😒", "chan nan"),
+            ("🙄", "dao mat"),
+            ("😬", "nhan mat"),
+            ("😌", "nhe nhom"),
+            ("😔", "buon nhe"),
+            ("😪", "buon ngu"),
+            ("😴", "ngu ngon"),
+            ("😷", "khau trang"),
+            ("🤒", "sot om"),
+            ("🤕", "dau"),
+            ("🤢", "buon non"),
+            ("🤮", "non"),
+            ("🤧", "hat xi"),
+            ("🥵", "nong"),
+            ("🥶", "lanh"),
+            ("😵", "chong mat"),
+            ("🤯", "no nao"),
+            ("🤠", "cao boi"),
+            ("🥳", "tiec tung"),
+            ("😎", "ngau kinh"),
+            ("🤓", "mot sach"),
+            ("🧐", "soi"),
+            ("😕", "boi roi"),
+            ("😟", "lo lang"),
+            ("🙁", "buon"),
+            ("😮", "ngac nhien"),
+            ("😯", "ngo ngang"),
+            ("😲", "kinh ngac"),
+            ("😳", "do mat"),
+            ("🥺", "nan ni"),
+            ("😦", "cau may"),
+            ("😨", "so hai"),
+            ("😰", "lo so"),
+            ("😥", "buon lo"),
+            ("😢", "khoc"),
+            ("😭", "khoc to"),
+            ("😱", "het hoan"),
+            ("😖", "kho chiu"),
+            ("😣", "co gang"),
+            ("😞", "that vong"),
+            ("😓", "vat va"),
+            ("😩", "met moi"),
+            ("😤", "buc tuc"),
+            ("😡", "tuc gian"),
+            ("😠", "gian du"),
+            ("🤬", "noi dien"),
         ],
     ),
     (
-        "Cử chỉ & Tim",
+        "Cử chỉ",
         &[
+            ("👋", "vay tay chao"),
+            ("🤚", "gio tay"),
+            ("✋", "dung"),
+            ("👌", "ok tuyet"),
+            ("✌️", "hi chien thang"),
+            ("🤞", "cau may"),
+            ("🤟", "yeu"),
+            ("🤘", "rock"),
+            ("🤙", "alo goi"),
+            ("👈", "trai"),
+            ("👉", "phai"),
+            ("👆", "len"),
+            ("👇", "xuong"),
             ("👍", "like thich ok"),
-            ("👎", "dislike"),
-            ("👌", "ok"),
-            ("🙌", "hoan ho"),
-            ("🙏", "cam on xin"),
+            ("👎", "dislike che"),
+            ("✊", "quyet tam"),
+            ("👊", "nhat tri dam"),
+            ("🤛", "cuong"),
+            ("🤜", "cuong"),
             ("👏", "vo tay"),
-            ("💪", "co len manh"),
-            ("✌️", "hi"),
-            ("👊", "nhat tri"),
-            ("❤️", "tim yeu"),
-            ("💜", "tim tim"),
-            ("💛", "tim vang"),
-            ("💚", "tim xanh"),
-            ("💙", "tim xanh duong"),
-            ("💔", "tan vo"),
-            ("💖", "tim lap lanh"),
-            ("💕", "hai tim"),
+            ("🙌", "hoan ho"),
+            ("👐", "mo tay"),
+            ("🤲", "xin"),
+            ("🤝", "bat tay hop tac"),
+            ("🙏", "cam on xin chao"),
+            ("💪", "co len manh me"),
+            ("✍️", "viet ky"),
+            ("🫶", "trai tim tay"),
         ],
     ),
     (
-        "Biểu tượng",
+        "Tim & Tình cảm",
+        &[
+            ("❤️", "tim do yeu"),
+            ("🧡", "tim cam"),
+            ("💛", "tim vang"),
+            ("💚", "tim xanh la"),
+            ("💙", "tim xanh duong"),
+            ("💜", "tim tim"),
+            ("🖤", "tim den"),
+            ("🤍", "tim trang"),
+            ("🤎", "tim nau"),
+            ("💔", "tan vo"),
+            ("❤️‍🔥", "tim chay"),
+            ("💕", "hai tim"),
+            ("💞", "tim xoay"),
+            ("💓", "tim dap"),
+            ("💗", "tim lon"),
+            ("💖", "tim lap lanh"),
+            ("💘", "mui ten tinh yeu"),
+            ("💝", "qua tim"),
+            ("💋", "nu hon"),
+            ("💌", "thu tinh"),
+            ("💐", "bo hoa"),
+            ("🌹", "hoa hong"),
+        ],
+    ),
+    (
+        "Thiên nhiên",
+        &[
+            ("🐶", "cho cun"),
+            ("🐱", "meo"),
+            ("🐭", "chuot"),
+            ("🐰", "tho"),
+            ("🦊", "cao"),
+            ("🐻", "gau"),
+            ("🐼", "gau truc"),
+            ("🐯", "ho"),
+            ("🦁", "su tu"),
+            ("🐮", "bo"),
+            ("🐷", "heo lon"),
+            ("🐸", "ech"),
+            ("🐵", "khi"),
+            ("🐔", "ga"),
+            ("🐧", "chim canh cut"),
+            ("🦋", "buom"),
+            ("🌸", "hoa anh dao"),
+            ("🌺", "hoa"),
+            ("🌻", "huong duong"),
+            ("🍀", "co bon la may man"),
+            ("🌿", "la cay"),
+            ("☀️", "mat troi nang"),
+            ("🌤️", "nang nhe"),
+            ("🌧️", "mua"),
+            ("⛈️", "bao sam"),
+            ("🌈", "cau vong"),
+            ("🌙", "mat trang"),
+            ("⭐", "ngoi sao"),
+        ],
+    ),
+    (
+        "Đồ ăn",
+        &[
+            ("☕", "ca phe sang"),
+            ("🍵", "tra"),
+            ("🧋", "tra sua"),
+            ("🍺", "bia chuc mung"),
+            ("🍻", "nang ly bia"),
+            ("🥂", "sam banh"),
+            ("🍷", "ruou vang"),
+            ("🍚", "com"),
+            ("🍜", "pho mi bun"),
+            ("🍲", "lau"),
+            ("🍱", "com hop"),
+            ("🍣", "sushi"),
+            ("🍕", "pizza"),
+            ("🍔", "burger"),
+            ("🍟", "khoai tay chien"),
+            ("🍗", "dui ga"),
+            ("🥐", "banh mi"),
+            ("🎂", "banh sinh nhat"),
+            ("🍰", "banh ngot"),
+            ("🍦", "kem"),
+            ("🍉", "dua hau"),
+            ("🍓", "dau tay"),
+            ("🥭", "xoai"),
+            ("🥑", "bo"),
+        ],
+    ),
+    (
+        "Hoạt động",
+        &[
+            ("🎉", "phao hoa chuc mung"),
+            ("🎊", "tiec chuc mung"),
+            ("🎈", "bong bay"),
+            ("🎁", "qua tang"),
+            ("🏆", "cup chien thang"),
+            ("🥇", "huy chuong vang"),
+            ("⚽", "bong da"),
+            ("🏀", "bong ro"),
+            ("🏸", "cau long"),
+            ("🎮", "choi game"),
+            ("🎵", "am nhac"),
+            ("🎤", "hat karaoke"),
+            ("🎬", "phim quay"),
+            ("✈️", "may bay du lich"),
+            ("🚗", "o to xe"),
+            ("🏍️", "xe may"),
+            ("🚀", "ten lua phong"),
+            ("🏖️", "bien nghi mat"),
+        ],
+    ),
+    (
+        "Công việc",
+        &[
+            ("💻", "laptop may tinh"),
+            ("📱", "dien thoai"),
+            ("📞", "goi dien"),
+            ("📧", "email thu"),
+            ("📝", "ghi chu viet"),
+            ("📅", "lich hen"),
+            ("📌", "ghim"),
+            ("📎", "kep giay"),
+            ("📊", "bieu do bao cao"),
+            ("📈", "tang truong"),
+            ("📁", "thu muc"),
+            ("🔍", "tim kiem"),
+            ("🔒", "khoa bao mat"),
+            ("🔑", "chia khoa"),
+            ("💰", "tien luong"),
+            ("💳", "the thanh toan"),
+            ("🧾", "hoa don"),
+            ("📦", "giao hang kien"),
+        ],
+    ),
+    (
+        "Zalo & Ký hiệu",
         &[
             ("🔥", "chay hot lua"),
-            ("🎉", "phao hoa chuc mung"),
             ("✨", "lap lanh"),
             ("💯", "100 diem"),
-            ("⭐", "sao"),
             ("⚡", "set nhanh"),
-            ("☀️", "mat troi"),
-            ("🍀", "co may man"),
-            ("☕", "ca phe"),
-            ("🍻", "bia chuc"),
-            ("🎂", "sinh nhat banh"),
-            ("🎁", "qua tang"),
-            ("📌", "ghim"),
             ("✅", "xong ok check"),
             ("❌", "huy sai"),
             ("⚠️", "canh bao"),
+            ("❗", "chu y quan trong"),
+            ("❓", "hoi"),
+            ("💬", "tin nhan"),
+            ("🔔", "chuong thong bao"),
+            ("📍", "vi tri"),
+            ("⏳", "dang cho"),
+            ("🆕", "moi"),
+            ("🇻🇳", "viet nam"),
+            ("🏳️", "co"),
         ],
     ),
 ];
@@ -296,8 +593,8 @@ pub fn render_composer_popover(
     };
     let est_h = match state.active {
         ComposerPopup::Sticker | ComposerPopup::Gif => 304.0_f32,
-        ComposerPopup::More => if is_group { 128.0_f32 } else { 54.0_f32 },
-        _ => 274.0_f32,
+        ComposerPopup::More => if is_group { 196.0_f32 } else { 126.0_f32 },
+        _ => 294.0_f32,
     };
     let anchor_x = match state.active {
         ComposerPopup::More => (toolbar_left_x + 150.0).min(screen.right() - pop_w - 8.0),
@@ -347,6 +644,14 @@ pub fn render_composer_popover(
                         }
                         if is_group && item_btn(ui, "📝  Tạo ghi chú") {
                             actions.push(ComposerPopupAction::OpenCreateNote);
+                            close_now = true;
+                        }
+                        if item_btn(ui, "✅  Giao việc (To-Do)") {
+                            actions.push(ComposerPopupAction::OpenCreateTodo);
+                            close_now = true;
+                        }
+                        if item_btn(ui, "📍  Gửi vị trí") {
+                            actions.push(ComposerPopupAction::OpenSendLocation);
                             close_now = true;
                         }
                         return;
@@ -448,7 +753,8 @@ pub fn render_composer_popover(
                                     });
                                     ui.add_space(4.0);
                                 }
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                     for (idx, (title, _)) in EMOJI_CATEGORIES.iter().enumerate() {
                                         if theme::pill_tab(
                                             ui,
@@ -469,8 +775,8 @@ pub fn render_composer_popover(
                                     .unwrap_or(EMOJI_CATEGORIES[0]);
                                 egui::ScrollArea::vertical()
                                     .id_salt("emoji_grid_scroll")
-                                    .min_scrolled_height(128.0)
-                                    .max_height(168.0)
+                                    .min_scrolled_height(110.0)
+                                    .max_height(138.0)
                                     .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
@@ -911,6 +1217,14 @@ pub fn search_emoji_matches(query_folded: &str, limit: usize) -> Vec<(&'static s
                 if out.len() >= limit {
                     return out;
                 }
+            }
+        }
+    }
+    for &(tok, glyph, tags) in ZALO_EMOTICONS {
+        if query_folded.is_empty() || tags.contains(query_folded) || tok.contains(query_folded) {
+            out.push((glyph, tags));
+            if out.len() >= limit {
+                return out;
             }
         }
     }

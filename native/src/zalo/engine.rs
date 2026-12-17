@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 use crate::models::{
     AccountInfo, BackendState, BlockedUserItem, BoardItem, ChatMessage, Conversation, FoundUser,
     FriendRecommItem, GroupInviteItem, GroupLinkInfo, GroupMember, GroupSettingUpdate, LabelItem,
-    LinkPreviewMeta, MentionSpan, OnlineFriend, OwnProfile, PendingMemberItem, PrivacySettings,
-    QuickMessageItem, QuoteInfo, ReminderItem, RichCardMeta, SearchResult, SentFriendRequest,
-    SharedMediaItem, SharedNotifyState, StickerCategory, StickerItem, ThreadDraftRecord, UiEvent,
-    VoiceCardInfo,
+    LinkPreviewMeta, MentionSpan, OnlineFriend, OwnProfile, OwnProfileUpdate, PendingMemberItem,
+    PrivacySettings, QuickMessageItem, QuoteInfo, ReminderItem, RichCardMeta, SavedAccountSummary,
+    SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState, StickerCategory,
+    StickerItem, ThreadDraftRecord, TodoItem, UiEvent, UserProfileDetail, VoiceCardInfo,
 };
-use crate::zalo::api::{self, account, board, friends, groups, messaging};
+use crate::zalo::accounts_store;
+use crate::zalo::api::{self, account, board, friends, groups, messaging, todo};
 use crate::zalo::auth::{build_http_agent, login_qr, login_with_cookie, QrLoginEvent, ZaloSession};
 use crate::zalo::dpapi::{
     data_dir, delete_encrypted_session, load_encrypted_session, save_encrypted_session,
@@ -211,6 +212,13 @@ impl ZaloEngine {
                     if let Ok(mut g) = self.session.write() {
                         *g = Some(sess.clone());
                     }
+                    let _ = accounts_store::save_account_slot(
+                        &data_dir(),
+                        &uid,
+                        &name,
+                        &avatar,
+                        &saved,
+                    );
                     if let Ok(mut a) = self.account.write() {
                         *a = Some(AccountInfo {
                             user_id: uid.clone(),
@@ -356,6 +364,13 @@ impl ZaloEngine {
                 Ok((saved, sess, account_info)) => {
                     let _ = save_encrypted_session(&eng.session_path, &saved);
                     let uid = sess.uid.clone();
+                    let _ = accounts_store::save_account_slot(
+                        &data_dir(),
+                        &uid,
+                        &account_info.name,
+                        &account_info.avatar,
+                        &saved,
+                    );
                     if let Ok(mut g) = eng.session.write() {
                         *g = Some(sess.clone());
                     }
@@ -2541,6 +2556,350 @@ impl ZaloEngine {
             }
         }
         Ok((tid, count))
+    }
+
+    /// Returns saved multi-account DPAPI/Keychain profile summaries.
+    pub fn list_saved_accounts(&self) -> Vec<SavedAccountSummary> {
+        let active_uid = self
+            .account
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.user_id.clone()));
+        accounts_store::list_saved_accounts(&data_dir(), active_uid.as_deref())
+    }
+
+    /// Switches the active session cleanly to another saved DPAPI/Keychain account slot.
+    pub fn switch_account(self: &Arc<Self>, target_uid: &str) -> Result<String, String> {
+        let clean_uid = accounts_store::sanitize_account_id(target_uid)?;
+        self.sync_cancel.store(true, Ordering::Release);
+        self.qr_cancel.store(true, Ordering::Relaxed);
+        self.stop_ws_and_wait();
+        let _saved = accounts_store::switch_account_slot(&data_dir(), &clean_uid)?;
+        if let Ok(mut g) = self.runtime_started_uid.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.group_history_exhausted.write() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.renewed_media_attempted.write() {
+            g.clear();
+        }
+        let eng = Arc::clone(self);
+        thread::spawn(move || eng.try_restore_session());
+        Ok(clean_uid)
+    }
+
+    /// Removes a saved account slot from multi-account storage (logging out first if active).
+    pub fn remove_saved_account(&self, target_uid: &str) -> Result<Vec<SavedAccountSummary>, String> {
+        let clean_uid = accounts_store::sanitize_account_id(target_uid)?;
+        let active_uid = self
+            .account
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.user_id.clone()));
+        let is_active = active_uid.as_deref() == Some(clean_uid.as_str());
+        if is_active {
+            self.logout()?;
+        }
+        accounts_store::remove_account_slot(&data_dir(), &clean_uid, is_active)?;
+        Ok(self.list_saved_accounts())
+    }
+
+    /// Fetches a full user profile detail (remote profile + local alias/block/mutual groups).
+    pub fn get_peer_profile_detail(&self, user_id: &str) -> Result<UserProfileDetail, String> {
+        let sess = self.require_session()?;
+        let uid = user_id.trim();
+        let mut detail = match friends::fetch_peer_profile_detail(&self.http, &sess, uid) {
+            Ok(d) => d,
+            Err(remote_err) => {
+                let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+                if let Some(conv) = db.get_conversation_meta(&sess.uid, 0, uid)? {
+                    UserProfileDetail {
+                        user_id: uid.to_string(),
+                        display_name: conv.display_name(&sess.uid).into_owned(),
+                        zalo_name: conv.name,
+                        avatar: conv.avatar_url,
+                        is_friend: conv.is_friend,
+                        is_oa: conv.is_oa,
+                        ..Default::default()
+                    }
+                } else {
+                    return Err(remote_err);
+                }
+            }
+        };
+        if let Ok(blocked) = friends::get_blocked_users(&self.http, &sess) {
+            detail.is_blocked = blocked.iter().any(|b| b.user_id == uid);
+        }
+        if let Ok(onlines) = friends::get_online_friends(&self.http, &sess) {
+            if let Some(o) = onlines.into_iter().find(|x| x.user_id == uid) {
+                detail.online_status = if o.status.trim().is_empty() {
+                    "online".to_string()
+                } else {
+                    o.status
+                };
+            }
+        }
+        if let Ok(db) = self.store.lock() {
+            if let Ok(Some(conv)) = db.get_conversation_meta(&sess.uid, 0, uid) {
+                detail.is_friend = conv.is_friend;
+                detail.is_oa = detail.is_oa || conv.is_oa;
+                if conv.has_resolved_name() {
+                    detail.alias = conv.name;
+                }
+                if detail.avatar.is_empty() {
+                    detail.avatar = conv.avatar_url;
+                }
+            }
+            if let Ok(mutual) = db.get_mutual_groups(&sess.uid, uid) {
+                detail.mutual_groups = mutual;
+            }
+        }
+        Ok(detail)
+    }
+
+    /// Updates the signed-in user's own profile (display name, gender, DOB, bio) and refreshes `OwnProfile`.
+    pub fn update_own_profile(&self, update: &OwnProfileUpdate) -> Result<OwnProfile, String> {
+        let sess = self.require_session()?;
+        account::update_own_profile(&self.http, &sess, update)?;
+        let fresh = account::fetch_own_profile(&self.http, &sess)?;
+        if let Ok(mut a) = self.account.write() {
+            if let Some(ref mut acc) = *a {
+                acc.name = fresh.name.clone();
+                if !fresh.avatar.is_empty() {
+                    acc.avatar = fresh.avatar.clone();
+                }
+            }
+        }
+        Ok(fresh)
+    }
+
+    /// Uploads a new avatar image from disk for the signed-in user and refreshes `OwnProfile`.
+    pub fn update_own_avatar_path(&self, path: &Path) -> Result<OwnProfile, String> {
+        let sess = self.require_session()?;
+        let bytes = std::fs::read(path).map_err(|e| format!("Không đọc được ảnh: {e}"))?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("avatar.jpg");
+        account::update_own_avatar(&self.http, &sess, fname, &bytes)?;
+        let fresh = account::fetch_own_profile(&self.http, &sess)?;
+        if let Ok(mut a) = self.account.write() {
+            if let Some(ref mut acc) = *a {
+                acc.avatar = fresh.avatar.clone();
+            }
+        }
+        Ok(fresh)
+    }
+
+    /// Transfers group ownership to `new_owner_id` and refreshes group member roles.
+    pub fn transfer_group_owner(&self, group_id: &str, new_owner_id: &str) -> Result<String, String> {
+        let sess = self.require_session()?;
+        groups::transfer_group_owner(&self.http, &sess, group_id, new_owner_id)?;
+        Ok(group_id.trim().to_string())
+    }
+
+    /// Uploads a new group avatar from disk and refreshes group conversations.
+    pub fn update_group_avatar_path(&self, group_id: &str, path: &Path) -> Result<String, String> {
+        let sess = self.require_session()?;
+        let bytes = std::fs::read(path).map_err(|e| format!("Không đọc được ảnh nhóm: {e}"))?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("group_avatar.jpg");
+        groups::update_group_avatar(&self.http, &sess, group_id, fname, &bytes)?;
+        Ok(group_id.trim().to_string())
+    }
+
+    /// Sends a geographic location message (`chat.location.new` or rich Maps fallback) and saves locally.
+    pub fn send_location_message(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        lat: f64,
+        lon: f64,
+        label: &str,
+    ) -> Result<ChatMessage, String> {
+        let sess = self.require_session()?;
+        let (msg_id, cli_id) =
+            messaging::send_location(&self.http, &sess, thread_type, thread_id, lat, lon, label)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let display_label = if label.trim().is_empty() {
+            format!("Vị trí ({lat:.5}, {lon:.5})")
+        } else {
+            label.trim().to_string()
+        };
+        let raw_json = serde_json::json!({
+            "lat": lat,
+            "lon": lon,
+            "locationName": display_label,
+        })
+        .to_string();
+        let inc = IncomingMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id: msg_id.clone(),
+            cli_msg_id: cli_id,
+            sender_id: sess.uid.clone(),
+            sender_name: "Bạn".to_string(),
+            ts: now_ms,
+            is_self: true,
+            kind: "location".to_string(),
+            text: display_label.clone(),
+            url: format!("https://maps.google.com/?q={lat:.6},{lon:.6}"),
+            thumb: String::new(),
+            file_name: display_label.clone(),
+            deleted: false,
+            quote: None,
+            attachments: Vec::new(),
+            msg_type: "chat.location.new".to_string(),
+            ttl: 0,
+            raw_json: raw_json.clone(),
+        };
+        if let Ok(mut db) = self.store.lock() {
+            let _ = db.save_message(&sess.uid, &inc);
+        }
+        let (_, rich) = crate::zalo::ws::parse_rich_card_meta(
+            "location",
+            "chat.location.new",
+            &display_label,
+            &display_label,
+            &inc.url,
+            "",
+            &raw_json,
+        );
+        Ok(ChatMessage {
+            thread_type,
+            thread_id: thread_id.to_string(),
+            msg_id,
+            sender_id: sess.uid,
+            sender_name: "Bạn".to_string(),
+            ts: now_ms,
+            is_self: true,
+            kind: "location".to_string(),
+            text: display_label.clone(),
+            url: inc.url,
+            file_name: display_label,
+            rich,
+            ..Default::default()
+        })
+    }
+
+    /// Lists To-Do items from local SQLite, refreshing from Zalo To-Do API best-effort if online.
+    pub fn list_todos(&self) -> Result<Vec<TodoItem>, String> {
+        let sess = self.require_session()?;
+        if let Ok(Some(remote_items)) = todo::fetch_remote_todos(&self.http, &sess) {
+            if let Ok(db) = self.store.lock() {
+                for item in &remote_items {
+                    let _ = db.upsert_todo(&sess.uid, item);
+                }
+            }
+        }
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.list_todos(&sess.uid)
+    }
+
+    /// Creates or updates a To-Do item locally and syncs to Zalo To-Do API when supported.
+    pub fn save_todo(&self, mut item: TodoItem) -> Result<TodoItem, String> {
+        let sess = self.require_session()?;
+        if item.title.trim().is_empty() {
+            return Err("Tiêu đề công việc không được để trống.".to_string());
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if item.id.trim().is_empty() {
+            item.id = format!("todo_{now_ms}_{}", rand::random::<u16>());
+            item.created_at_ms = now_ms;
+        }
+        item.updated_at_ms = now_ms;
+        if item.creator_id.is_empty() {
+            item.creator_id = sess.uid.clone();
+            item.creator_name = self
+                .account
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|a| a.name.clone()))
+                .unwrap_or_else(|| "Bạn".to_string());
+        }
+        if item.remote_id.is_empty() {
+            if let Ok(Some(rid)) = todo::create_remote_todo(&self.http, &sess, &item) {
+                item.remote_id = rid;
+            }
+        }
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.upsert_todo(&sess.uid, &item)?;
+        Ok(item)
+    }
+
+    /// Toggles completion state of a To-Do item locally and syncs remotely if `remote_id` exists.
+    pub fn toggle_todo_done(&self, id: &str, done: bool) -> Result<Vec<TodoItem>, String> {
+        let sess = self.require_session()?;
+        let remote_id = {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let items = db.list_todos(&sess.uid)?;
+            let rid = items
+                .iter()
+                .find(|t| t.id == id.trim())
+                .map(|t| t.remote_id.clone())
+                .unwrap_or_default();
+            db.set_todo_status(&sess.uid, id, done)?;
+            rid
+        };
+        let _ = todo::update_remote_todo_status(&self.http, &sess, &remote_id, done);
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.list_todos(&sess.uid)
+    }
+
+    /// Deletes a To-Do item from SQLite and remotely if `remote_id` exists.
+    pub fn delete_todo(&self, id: &str) -> Result<String, String> {
+        let sess = self.require_session()?;
+        let remote_id = {
+            let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let items = db.list_todos(&sess.uid)?;
+            let rid = items
+                .iter()
+                .find(|t| t.id == id.trim())
+                .map(|t| t.remote_id.clone())
+                .unwrap_or_default();
+            db.delete_todo(&sess.uid, id)?;
+            rid
+        };
+        let _ = todo::delete_remote_todo(&self.http, &sess, &remote_id);
+        Ok(id.trim().to_string())
+    }
+
+    /// Creates a consistent SQLite hot backup snapshot at `dest_path`.
+    pub fn backup_database_to(&self, dest_path: &Path) -> Result<String, String> {
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.backup_database_to(dest_path)?;
+        Ok(format!("Đã sao lưu dữ liệu tới {}", dest_path.display()))
+    }
+
+    /// Restores/merges conversations and messages from a validated SQLite backup file.
+    pub fn restore_database_from(&self, src_path: &Path) -> Result<String, String> {
+        let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let (convs, msgs) = db.restore_database_from(src_path)?;
+        Ok(format!("Đã khôi phục {convs} hội thoại và {msgs} tin nhắn mới."))
+    }
+
+    /// Exports one conversation's full history into a standalone UTF-8 HTML file.
+    pub fn export_conversation_html(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        conv_name: &str,
+        dest_path: &Path,
+    ) -> Result<String, String> {
+        let sess = self.require_session()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let count = db.export_conversation_html(&sess.uid, thread_type, thread_id, conv_name, dest_path)?;
+        Ok(format!("Đã xuất {count} tin nhắn ra {}", dest_path.display()))
+    }
+
+    /// Downloads a Zalo CDN video into `<data_dir>/video_cache` for in-app playback.
+    pub fn download_video_to_cache(&self, remote_url: &str) -> Result<PathBuf, String> {
+        let sess = self.session.read().ok().and_then(|g| g.clone());
+        let cache_dir = data_dir().join("video_cache");
+        api::fetch_zalo_cdn_video_to_file(&self.http, sess.as_ref(), remote_url, &cache_dir)
     }
 
     /// Returns `true` while an explicit or background message sync (`cmd 590`) is running.

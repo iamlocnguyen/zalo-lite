@@ -57,6 +57,9 @@ pub enum Icon {
     Gif,
     Important,
     Undo,
+    Todo,
+    VolumeOn,
+    VolumeOff,
 }
 
 /// Paints a crisp vector icon centered at `center` within a square of side `size`.
@@ -440,6 +443,36 @@ pub fn paint_icon(
             painter.line_segment([p(2.4, -1.2), p(4.6, 1.0)], stroke);
             painter.line_segment([p(4.6, 1.0), p(4.6, 3.6)], stroke);
             painter.line_segment([p(4.6, 3.6), p(1.4, 3.6)], stroke);
+        }
+        Icon::Todo => {
+            let box_r = egui::Rect::from_center_size(p(0.0, 0.5), egui::vec2(11.0 * s, 11.5 * s));
+            painter.rect_stroke(box_r, 2.2 * s, stroke, egui::StrokeKind::Middle);
+            let clip_r = egui::Rect::from_center_size(p(0.0, -5.2), egui::vec2(5.2 * s, 2.2 * s));
+            painter.rect_stroke(clip_r, 1.0 * s, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([p(-2.8, 0.6), p(-0.8, 2.6)], stroke);
+            painter.line_segment([p(-0.8, 2.6), p(3.0, -1.6)], stroke);
+        }
+        Icon::VolumeOn => {
+            painter.line_segment([p(-5.4, -2.0), p(-2.6, -2.0)], stroke);
+            painter.line_segment([p(-2.6, -2.0), p(0.6, -4.8)], stroke);
+            painter.line_segment([p(0.6, -4.8), p(0.6, 4.8)], stroke);
+            painter.line_segment([p(0.6, 4.8), p(-2.6, 2.0)], stroke);
+            painter.line_segment([p(-2.6, 2.0), p(-5.4, 2.0)], stroke);
+            painter.line_segment([p(-5.4, 2.0), p(-5.4, -2.0)], stroke);
+            painter.line_segment([p(3.0, -2.5), p(3.8, 0.0)], stroke);
+            painter.line_segment([p(3.8, 0.0), p(3.0, 2.5)], stroke);
+            painter.line_segment([p(5.0, -4.2), p(6.2, 0.0)], stroke);
+            painter.line_segment([p(6.2, 0.0), p(5.0, 4.2)], stroke);
+        }
+        Icon::VolumeOff => {
+            painter.line_segment([p(-5.4, -2.0), p(-2.6, -2.0)], stroke);
+            painter.line_segment([p(-2.6, -2.0), p(0.6, -4.8)], stroke);
+            painter.line_segment([p(0.6, -4.8), p(0.6, 4.8)], stroke);
+            painter.line_segment([p(0.6, 4.8), p(-2.6, 2.0)], stroke);
+            painter.line_segment([p(-2.6, 2.0), p(-5.4, 2.0)], stroke);
+            painter.line_segment([p(-5.4, 2.0), p(-5.4, -2.0)], stroke);
+            painter.line_segment([p(2.5, -2.5), p(6.0, 2.5)], stroke);
+            painter.line_segment([p(6.0, -2.5), p(2.5, 2.5)], stroke);
         }
     }
 }

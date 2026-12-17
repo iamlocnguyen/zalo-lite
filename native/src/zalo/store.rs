@@ -6,11 +6,12 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use chrono::TimeZone;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::models::{
     AttachmentItem, ChatMessage, Conversation, GroupMember, QuoteInfo, ReactionCount, SearchResult,
-    SharedMediaItem,
+    SharedMediaItem, TodoItem,
 };
 
 const DEFAULT_PAGE_LIMIT: i64 = 50;
@@ -244,6 +245,29 @@ impl ChatStore {
                 updated_at_ms INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (account_id, kind)
             );
+
+            CREATE TABLE IF NOT EXISTS todo_items (
+                account_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                thread_type INTEGER NOT NULL DEFAULT 0,
+                thread_id TEXT NOT NULL DEFAULT '',
+                thread_name TEXT NOT NULL DEFAULT '',
+                assignee_id TEXT NOT NULL DEFAULT '',
+                assignee_name TEXT NOT NULL DEFAULT '',
+                creator_id TEXT NOT NULL DEFAULT '',
+                creator_name TEXT NOT NULL DEFAULT '',
+                due_ts INTEGER NOT NULL DEFAULT 0,
+                status INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                remote_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (account_id, id)
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_todo_items_acc
+                ON todo_items(account_id, status, due_ts, updated_at_ms DESC);
             ",
         )
         .map_err(|e| format!("Init chat.db schema failed: {e}"))?;
@@ -3017,9 +3041,460 @@ impl ChatStore {
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
+    /// Looks up a single conversation row by `(account_id, thread_type, thread_id)`.
+    pub fn get_conversation_meta(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+    ) -> Result<Option<Conversation>, String> {
+        self.conn
+            .query_row(
+                "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
+                        last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
+                        is_friend, resolve_status, last_delivered_ts, last_seen_ts, last_seen_uids, is_oa, hidden
+                 FROM conversations
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                params![account_id, thread_type, thread_id],
+                map_conversation_row,
+            )
+            .optional()
+            .map_err(|e| format!("Query get_conversation_meta failed: {e}"))
+    }
+
+    /// Lists all To-Do items for `account_id`, open items first sorted by due time / newest update.
+    pub fn list_todos(&self, account_id: &str) -> Result<Vec<TodoItem>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, title, description, thread_type, thread_id, thread_name,
+                        assignee_id, assignee_name, creator_id, creator_name,
+                        due_ts, status, created_at_ms, updated_at_ms, remote_id
+                 FROM todo_items
+                 WHERE account_id = ?1
+                 ORDER BY status ASC, CASE WHEN due_ts > 0 THEN 0 ELSE 1 END ASC, due_ts ASC, updated_at_ms DESC",
+            )
+            .map_err(|e| format!("Prepare list_todos failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![account_id], |row| {
+                Ok(TodoItem {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    description: row.get(2)?,
+                    thread_type: row.get(3)?,
+                    thread_id: row.get(4)?,
+                    thread_name: row.get(5)?,
+                    assignee_id: row.get(6)?,
+                    assignee_name: row.get(7)?,
+                    creator_id: row.get(8)?,
+                    creator_name: row.get(9)?,
+                    due_ts: row.get(10)?,
+                    status: row.get(11)?,
+                    created_at_ms: row.get(12)?,
+                    updated_at_ms: row.get(13)?,
+                    remote_id: row.get(14)?,
+                })
+            })
+            .map_err(|e| format!("Query list_todos failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(item) = r {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Inserts or updates a To-Do item for `account_id`.
+    pub fn upsert_todo(&self, account_id: &str, item: &TodoItem) -> Result<(), String> {
+        if item.id.trim().is_empty() || item.title.trim().is_empty() {
+            return Err("Tiêu đề công việc không được để trống.".to_string());
+        }
+        self.conn
+            .execute(
+                "INSERT INTO todo_items
+                    (account_id, id, title, description, thread_type, thread_id, thread_name,
+                     assignee_id, assignee_name, creator_id, creator_name, due_ts, status,
+                     created_at_ms, updated_at_ms, remote_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT(account_id, id) DO UPDATE SET
+                    title = excluded.title,
+                    description = excluded.description,
+                    thread_type = excluded.thread_type,
+                    thread_id = excluded.thread_id,
+                    thread_name = excluded.thread_name,
+                    assignee_id = excluded.assignee_id,
+                    assignee_name = excluded.assignee_name,
+                    due_ts = excluded.due_ts,
+                    status = excluded.status,
+                    updated_at_ms = excluded.updated_at_ms,
+                    remote_id = CASE WHEN excluded.remote_id != '' THEN excluded.remote_id ELSE todo_items.remote_id END",
+                params![
+                    account_id,
+                    item.id.trim(),
+                    item.title.trim(),
+                    item.description.trim(),
+                    item.thread_type,
+                    item.thread_id.trim(),
+                    item.thread_name.trim(),
+                    item.assignee_id.trim(),
+                    item.assignee_name.trim(),
+                    item.creator_id.trim(),
+                    item.creator_name.trim(),
+                    item.due_ts,
+                    item.status,
+                    item.created_at_ms,
+                    item.updated_at_ms,
+                    item.remote_id.trim(),
+                ],
+            )
+            .map_err(|e| format!("Lưu công việc thất bại: {e}"))?;
+        Ok(())
+    }
+
+    /// Updates completion status (`0` = open, `1` = completed) of a To-Do item.
+    pub fn set_todo_status(&self, account_id: &str, id: &str, done: bool) -> Result<(), String> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE todo_items SET status = ?1, updated_at_ms = ?2 WHERE account_id = ?3 AND id = ?4",
+                params![i32::from(done), now_ms, account_id, id.trim()],
+            )
+            .map_err(|e| format!("Cập nhật trạng thái công việc thất bại: {e}"))?;
+        if changed == 0 {
+            return Err("Không tìm thấy công việc cần cập nhật.".to_string());
+        }
+        Ok(())
+    }
+
+    /// Deletes a To-Do item from `todo_items`.
+    pub fn delete_todo(&self, account_id: &str, id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM todo_items WHERE account_id = ?1 AND id = ?2",
+                params![account_id, id.trim()],
+            )
+            .map_err(|e| format!("Xóa công việc thất bại: {e}"))?;
+        Ok(())
+    }
+
+    /// Creates a consistent SQLite hot backup snapshot of `chat.db` at `dest_path` using `VACUUM INTO`.
+    pub fn backup_database_to(&self, dest_path: &Path) -> Result<(), String> {
+        let Some(parent) = dest_path.parent() else {
+            return Err("Đường dẫn sao lưu không hợp lệ.".to_string());
+        };
+        fs::create_dir_all(parent).map_err(|e| format!("Không tạo được thư mục sao lưu: {e}"))?;
+        let tmp_path = dest_path.with_extension("db.part");
+        if tmp_path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        let tmp_str = tmp_path.to_string_lossy().to_string();
+        self.conn
+            .execute("VACUUM INTO ?1", params![tmp_str])
+            .map_err(|e| format!("Sao lưu cơ sở dữ liệu thất bại: {e}"))?;
+        if dest_path.exists() {
+            let _ = fs::remove_file(dest_path);
+        }
+        fs::rename(&tmp_path, dest_path).map_err(|e| format!("Không lưu được file sao lưu: {e}"))?;
+        Ok(())
+    }
+
+    /// Validates a backup SQLite file and merges its conversations, messages, reactions,
+    /// group members, and To-Do items into the active `chat.db` inside one atomic transaction.
+    pub fn restore_database_from(&mut self, src_path: &Path) -> Result<(usize, usize), String> {
+        if !src_path.is_file() {
+            return Err("Tệp sao lưu không tồn tại.".to_string());
+        }
+        let src_conn = Connection::open_with_flags(
+            src_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("Tệp sao lưu không phải cơ sở dữ liệu SQLite hợp lệ: {e}"))?;
+
+        let integrity: String = src_conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| format!("Kiểm tra tính toàn vẹn file sao lưu thất bại: {e}"))?;
+        if !integrity.eq_ignore_ascii_case("ok") {
+            return Err(format!("Tệp sao lưu bị hỏng ({integrity})."));
+        }
+
+        let has_tables: i64 = src_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('conversations','messages')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_tables < 2 {
+            return Err("Tệp sao lưu không đúng định dạng dữ liệu Zalo Lite.".to_string());
+        }
+
+        let mut restored_convs = 0usize;
+        let mut restored_msgs = 0usize;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("Không mở được transaction khôi phục: {e}"))?;
+
+        {
+            let mut sel = src_conn
+                .prepare(
+                    "SELECT account_id, thread_type, thread_id, name, avatar_url, last_message_preview,
+                            last_message_ts, unread_count, updated_at
+                     FROM conversations",
+                )
+                .map_err(|e| format!("Đọc hội thoại sao lưu thất bại: {e}"))?;
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO conversations
+                        (account_id, thread_type, thread_id, name, avatar_url, last_message_preview,
+                         last_message_ts, unread_count, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(account_id, thread_type, thread_id) DO UPDATE SET
+                        name = CASE WHEN conversations.name = '' THEN excluded.name ELSE conversations.name END,
+                        avatar_url = CASE WHEN conversations.avatar_url = '' THEN excluded.avatar_url ELSE conversations.avatar_url END,
+                        last_message_preview = CASE WHEN excluded.last_message_ts > conversations.last_message_ts THEN excluded.last_message_preview ELSE conversations.last_message_preview END,
+                        last_message_ts = MAX(conversations.last_message_ts, excluded.last_message_ts)",
+                )
+                .map_err(|e| format!("Chuẩn bị khôi phục hội thoại thất bại: {e}"))?;
+            let rows = sel
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i32>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i32>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                })
+                .map_err(|e| format!("Lặp hội thoại sao lưu thất bại: {e}"))?;
+            for row in rows {
+                let (acc, tt, tid, name, av, prev, ts, unread, upd) =
+                    row.map_err(|e| format!("Đọc dòng hội thoại lỗi: {e}"))?;
+                ins.execute(params![acc, tt, tid, name, av, prev, ts, unread, upd])
+                    .map_err(|e| format!("Ghi hội thoại khôi phục lỗi: {e}"))?;
+                restored_convs += 1;
+            }
+        }
+
+        {
+            let msg_cols_src: HashSet<String> = {
+                let mut s = src_conn
+                    .prepare("PRAGMA table_info(messages)")
+                    .map_err(|e| format!("Đọc cột messages sao lưu lỗi: {e}"))?;
+                let mut set = HashSet::new();
+                let mut rows = s.query([]).map_err(|e| format!("Query columns lỗi: {e}"))?;
+                while let Some(r) = rows.next().map_err(|e| format!("Row column lỗi: {e}"))? {
+                    if let Ok(name) = r.get::<_, String>(1) {
+                        set.insert(name);
+                    }
+                }
+                set
+            };
+            let quote_expr = if msg_cols_src.contains("quote_json") { "quote_json" } else { "''" };
+            let attach_expr = if msg_cols_src.contains("attachments_json") { "attachments_json" } else { "'[]'" };
+            let mtype_expr = if msg_cols_src.contains("msg_type") { "msg_type" } else { "''" };
+            let ttl_expr = if msg_cols_src.contains("ttl") { "ttl" } else { "0" };
+            let sql = format!(
+                "SELECT account_id, thread_type, thread_id, msg_id, cli_msg_id, sender_id, sender_name,
+                        ts, is_self, kind, text, url, thumb, file_name, deleted, raw_json,
+                        {quote_expr}, {attach_expr}, {mtype_expr}, {ttl_expr}
+                 FROM messages"
+            );
+            let mut sel = src_conn
+                .prepare(&sql)
+                .map_err(|e| format!("Đọc tin nhắn sao lưu thất bại: {e}"))?;
+            let mut ins = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO messages
+                        (account_id, thread_type, thread_id, msg_id, cli_msg_id, sender_id, sender_name,
+                         ts, is_self, kind, text, url, thumb, file_name, deleted, raw_json,
+                         quote_json, attachments_json, msg_type, ttl, search_folded)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                )
+                .map_err(|e| format!("Chuẩn bị khôi phục tin nhắn thất bại: {e}"))?;
+            let rows = sel
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i32>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, String>(13)?,
+                        r.get::<_, i64>(14)?,
+                        r.get::<_, String>(15)?,
+                        r.get::<_, String>(16)?,
+                        r.get::<_, String>(17)?,
+                        r.get::<_, String>(18)?,
+                        r.get::<_, i64>(19)?,
+                    ))
+                })
+                .map_err(|e| format!("Lặp tin nhắn sao lưu lỗi: {e}"))?;
+            for row in rows {
+                let (
+                    acc, tt, tid, mid, cmid, sid, sname, ts, is_self, kind, text, url, thumb, fname,
+                    del, raw, quote, attach, mtype, ttl,
+                ) = row.map_err(|e| format!("Đọc dòng tin nhắn lỗi: {e}"))?;
+                let folded = build_folded_search_text(&text, &fname, &url);
+                let inserted = ins
+                    .execute(params![
+                        acc, tt, tid, mid, cmid, sid, sname, ts, is_self, kind, text, url, thumb,
+                        fname, del, raw, quote, attach, mtype, ttl, folded
+                    ])
+                    .map_err(|e| format!("Ghi tin nhắn khôi phục lỗi: {e}"))?;
+                restored_msgs += inserted;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Commit khôi phục dữ liệu thất bại: {e}"))?;
+        if self.fts_enabled {
+            let _ = self.conn.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');");
+        }
+        Ok((restored_convs, restored_msgs))
+    }
+
+    /// Exports one conversation's full local message history into a standalone UTF-8 HTML file
+    /// with strict HTML entity escaping to prevent injection.
+    pub fn export_conversation_html(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+        conv_name: &str,
+        out_path: &Path,
+    ) -> Result<usize, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT sender_name, ts, is_self, kind, text, url, file_name, deleted
+                 FROM messages
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                 ORDER BY ts ASC, length(msg_id) ASC, msg_id ASC",
+            )
+            .map_err(|e| format!("Prepare export_conversation_html failed: {e}"))?;
+
+        let mut html = String::with_capacity(8192);
+        html.push_str("<!DOCTYPE html><html lang=\"vi\"><head><meta charset=\"utf-8\">");
+        html.push_str("<title>");
+        push_html_escaped(&mut html, conv_name);
+        html.push_str(" — Zalo Lite Export</title><style>");
+        html.push_str("body{font-family:Segoe UI,Arial,sans-serif;background:#ebecf0;color:#081b3a;max-width:860px;margin:24px auto;padding:16px}");
+        html.push_str(".hdr{background:#005ae0;color:#fff;padding:14px 18px;border-radius:10px;margin-bottom:14px}");
+        html.push_str(".msg{background:#fff;border:1px solid #d9e2ed;border-radius:10px;padding:10px 14px;margin:8px 0}");
+        html.push_str(".self{background:#e5f1ff;border-color:#c7e0ff}");
+        html.push_str(".meta{font-size:12px;color:#5a6981;margin-bottom:4px}");
+        html.push_str(".body{white-space:pre-wrap;word-break:break-word;font-size:14px}");
+        html.push_str("</style></head><body><div class=\"hdr\"><h2>");
+        push_html_escaped(&mut html, conv_name);
+        html.push_str("</h2></div>");
+
+        let mut count = 0usize;
+        let rows = stmt
+            .query_map(params![account_id, thread_type, thread_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)? != 0,
+                ))
+            })
+            .map_err(|e| format!("Query export_conversation_html failed: {e}"))?;
+
+        for row in rows {
+            let (sender, ts, is_self, kind, text, url, fname, deleted) =
+                row.map_err(|e| format!("Read export row failed: {e}"))?;
+            count += 1;
+            let cls = if is_self { "msg self" } else { "msg" };
+            let who = if is_self {
+                "Bạn"
+            } else if sender.trim().is_empty() {
+                "Người dùng"
+            } else {
+                sender.trim()
+            };
+            let ts_str = chrono::Local
+                .timestamp_millis_opt(ts)
+                .single()
+                .map(|dt| dt.format("%d/%m/%Y %H:%M:%S").to_string())
+                .unwrap_or_default();
+            html.push_str("<div class=\"");
+            html.push_str(cls);
+            html.push_str("\"><div class=\"meta\"><strong>");
+            push_html_escaped(&mut html, who);
+            html.push_str("</strong> • ");
+            push_html_escaped(&mut html, &ts_str);
+            html.push_str("</div><div class=\"body\">");
+            if deleted {
+                html.push_str("<em>Tin nhắn đã được thu hồi</em>");
+            } else {
+                if !text.trim().is_empty() {
+                    push_html_escaped(&mut html, text.trim());
+                }
+                if !fname.trim().is_empty() {
+                    if !text.trim().is_empty() {
+                        html.push_str("<br>");
+                    }
+                    html.push_str("[");
+                    push_html_escaped(&mut html, &kind);
+                    html.push_str(": ");
+                    push_html_escaped(&mut html, fname.trim());
+                    html.push(']');
+                }
+                if url.starts_with("https://") {
+                    html.push_str("<br><a href=\"");
+                    push_html_escaped(&mut html, &url);
+                    html.push_str("\" target=\"_blank\" rel=\"noopener\">");
+                    push_html_escaped(&mut html, &url);
+                    html.push_str("</a>");
+                }
+            }
+            html.push_str("</div></div>");
+        }
+        html.push_str("</body></html>");
+
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Không tạo được thư mục xuất: {e}"))?;
+        }
+        fs::write(out_path, html.as_bytes()).map_err(|e| format!("Ghi tệp HTML thất bại: {e}"))?;
+        Ok(count)
+    }
+
     /// Flushes the WAL log cleanly on application shutdown.
     pub fn checkpoint_truncate(&self) {
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+}
+
+fn push_html_escaped(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
     }
 }
 

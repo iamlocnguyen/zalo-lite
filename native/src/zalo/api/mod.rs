@@ -5,6 +5,7 @@ pub mod board;
 pub mod friends;
 pub mod groups;
 pub mod messaging;
+pub mod todo;
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -522,6 +523,44 @@ pub fn fetch_zalo_cdn_file(
     remote_url: &str,
 ) -> Result<Vec<u8>, String> {
     fetch_zalo_cdn_bytes(agent, session, remote_url, MAX_FILE_DOWNLOAD_BYTES, false)
+}
+
+/// Streams a Zalo CDN video (<= 80 MB) into `<video_cache_dir>/<sha256>.mp4` with strict anti-SSRF
+/// redirect checks, reusing an already-cached non-empty file when present.
+pub fn fetch_zalo_cdn_video_to_file(
+    agent: &ureq::Agent,
+    session: Option<&ZaloSession>,
+    remote_url: &str,
+    cache_dir: &Path,
+) -> Result<std::path::PathBuf, String> {
+    const MAX_VIDEO_BYTES: usize = 80 * 1024 * 1024;
+    let clean_url = jxl_to_jpg_url(remote_url);
+    let mut hasher = Sha256::new();
+    hasher.update(clean_url.as_bytes());
+    let hex_key: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("Không tạo được thư mục đệm video: {e}"))?;
+    let target_path = cache_dir.join(format!("{hex_key}.mp4"));
+    if target_path
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_VIDEO_BYTES as u64)
+    {
+        return Ok(target_path);
+    }
+
+    let bytes = fetch_zalo_cdn_bytes(agent, session, &clean_url, MAX_VIDEO_BYTES, false)?;
+    if bytes.is_empty() {
+        return Err("Tệp video trả về rỗng.".to_string());
+    }
+    let tmp_path = cache_dir.join(format!("{hex_key}.mp4.part"));
+    std::fs::write(&tmp_path, &bytes)
+        .map_err(|e| format!("Không lưu được tệp đệm video: {e}"))?;
+    if target_path.exists() {
+        let _ = std::fs::remove_file(&target_path);
+    }
+    std::fs::rename(&tmp_path, &target_path)
+        .map_err(|e| format!("Không hoàn tất tệp đệm video: {e}"))?;
+    Ok(target_path)
 }
 
 /// Shared anti-SSRF Zalo CDN downloader parameterized by byte limit and optional image-header check.

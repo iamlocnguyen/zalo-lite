@@ -64,6 +64,7 @@ pub enum ContactsAction {
     JoinGroupByLink(String),
     RemoveFriend(String),
     SetBlockUser(String, bool),
+    ViewUserProfile(String),
     FetchAvatar(String),
 }
 
@@ -425,7 +426,21 @@ fn render_friends_tab(
                         queued_avatars,
                         actions,
                     );
-                    theme::draw_avatar_ex(ui, p, &disp, 44.0, false, false, av_tex, Some(is_on));
+                    if theme::draw_clickable_avatar_ex(
+                        ui,
+                        p,
+                        &disp,
+                        44.0,
+                        false,
+                        false,
+                        av_tex,
+                        Some(is_on),
+                        "Xem hồ sơ bạn bè",
+                    )
+                    .clicked()
+                    {
+                        actions.push(ContactsAction::ViewUserProfile(f.thread_id.clone()));
+                    }
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.add(
@@ -447,6 +462,10 @@ fn render_friends_tab(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let disp_menu = disp.clone().into_owned();
                         ui.menu_button("•••", |ui| {
+                            if ui.button("Xem hồ sơ").clicked() {
+                                actions.push(ContactsAction::ViewUserProfile(f.thread_id.clone()));
+                                ui.close();
+                            }
                             if ui.button("Nhắn tin").clicked() {
                                 actions.push(ContactsAction::OpenConversation(
                                     0,

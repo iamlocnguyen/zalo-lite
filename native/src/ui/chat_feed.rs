@@ -174,6 +174,13 @@ pub enum ChatFeedAction {
     AddFriendFromCard {
         user_id: String,
     },
+    ViewUserProfile(String),
+    OpenVideoPlayer {
+        msg_id: String,
+        url: String,
+        file_name: String,
+    },
+    CreateTodoFromMessage(String),
     SyncThreadFromPhone,
     SyncAllMessages,
 }
@@ -694,6 +701,8 @@ pub fn render_message_text_with_links(
     mention_tokens: &[String],
     actions: &mut Vec<ChatFeedAction>,
 ) {
+    let display_text = crate::ui::composer_popups::replace_zalo_emoticons(text);
+    let text = display_text.as_ref();
     if !text.contains("```") {
         render_plain_or_linked_block(ui, p, text, search_folded, mention_tokens);
         return;
@@ -1415,17 +1424,14 @@ pub fn render_chat_feed(
                                 );
                             })
                             .response;
-                        if feed.thread_type == 1 && !m.sender_id.is_empty() {
+                        if !m.sender_id.is_empty() && !feed.is_personal_cloud {
                             if av_resp
                                 .interact(egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!("Nhắc tên @{who}"))
+                                .on_hover_text(format!("Xem hồ sơ {who}"))
                                 .clicked()
                             {
-                                actions.push(ChatFeedAction::QuickMention {
-                                    user_id: m.sender_id.clone(),
-                                    name: who.to_string(),
-                                });
+                                actions.push(ChatFeedAction::ViewUserProfile(m.sender_id.clone()));
                             }
                         }
                     } else {
@@ -2732,6 +2738,18 @@ pub fn render_chat_feed(
                                                 close_menu_requested = true;
                                             }
                                             if !m.msg_id.is_empty()
+                                                && menu_row_button(ui, p, Some(Icon::Todo), "Giao việc (To-Do)", p.text)
+                                            {
+                                                actions.push(ChatFeedAction::CreateTodoFromMessage(
+                                                    if m.text.trim().is_empty() {
+                                                        m.file_name.clone()
+                                                    } else {
+                                                        m.text.clone()
+                                                    },
+                                                ));
+                                                close_menu_requested = true;
+                                            }
+                                            if !m.msg_id.is_empty()
                                                 && menu_row_button(ui, p, Some(Icon::Info), "Xem chi tiết", p.text)
                                             {
                                                 actions.push(ChatFeedAction::ShowMessageDetail(
@@ -3844,11 +3862,15 @@ fn render_video_card_bubble(
 
     if resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Mở / Lưu video")
+        .on_hover_text("Phát video trong ứng dụng")
         .clicked()
         && m.url.starts_with("https://")
     {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(&m.url));
+        actions.push(ChatFeedAction::OpenVideoPlayer {
+            msg_id: m.msg_id.clone(),
+            url: m.url.clone(),
+            file_name: m.file_name.clone(),
+        });
     }
     if m.url.starts_with("https://") {
         ui.add_space(3.0);

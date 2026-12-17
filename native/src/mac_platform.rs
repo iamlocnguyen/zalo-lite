@@ -72,6 +72,16 @@ pub fn stop_voice_recording(_out_wav: &Path) -> Result<u32, String> {
 
 pub fn cancel_voice_recording() {}
 
+pub fn open_video_audio(path: &Path, _muted: bool) -> Result<(), String> {
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    Ok(())
+}
+
+pub fn play_video_audio_from(_pos_ms: u64, _muted: bool) {}
+pub fn pause_video_audio() {}
+pub fn set_video_audio_muted(_muted: bool) {}
+pub fn stop_video_audio() {}
+
 /// Raw RGBA pixel buffer captured from the desktop screen.
 #[derive(Debug)]
 pub struct CapturedScreen {

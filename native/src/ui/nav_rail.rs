@@ -3,6 +3,7 @@
 //! My Cloud, Quick Messages, and Settings, plus 48px user avatar with online status dot.
 use egui;
 
+use crate::models::SavedAccountSummary;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
 
@@ -10,6 +11,7 @@ use crate::ui::theme::{self, ThemePalette};
 pub enum ActiveNav {
     Messages,
     Contacts,
+    Todo,
 }
 
 pub enum NavRailAction {
@@ -19,10 +21,13 @@ pub enum NavRailAction {
     OpenQuickMessages,
     OpenShortcuts,
     OpenSettings,
+    SwitchAccount(String),
+    AddAccountQr,
     Logout,
 }
 
 /// Renders the fixed 70px Zalo Blue left Navigation Rail matching official Zalo PC 26.12.10 geometry.
+#[allow(clippy::too_many_arguments)]
 pub fn render_nav_rail(
     ctx: &egui::Context,
     p: &ThemePalette,
@@ -30,10 +35,12 @@ pub fn render_nav_rail(
     is_cloud_active: bool,
     total_unread: i32,
     pending_contacts: usize,
+    open_todos: usize,
     settings_open: bool,
     account_name: &str,
     own_avatar: Option<&egui::TextureHandle>,
     is_online: bool,
+    saved_accounts: &[SavedAccountSummary],
 ) -> Option<NavRailAction> {
     let mut action: Option<NavRailAction> = None;
     let menu_id = egui::Id::new("zalo_nav_avatar_menu_open");
@@ -169,6 +176,27 @@ pub fn render_nav_rail(
                 {
                     action = Some(NavRailAction::SwitchNav(ActiveNav::Contacts));
                 }
+
+                let todo_badge = if open_todos > 99 {
+                    Some("99+".to_string())
+                } else if open_todos > 0 {
+                    Some(open_todos.to_string())
+                } else {
+                    None
+                };
+                ui.add_space(6.0);
+                if rail_icon_button(
+                    ui,
+                    p,
+                    Icon::Todo,
+                    "Việc cần làm (To-Do)",
+                    active == ActiveNav::Todo && !settings_open,
+                    todo_badge.as_deref(),
+                )
+                .clicked()
+                {
+                    action = Some(NavRailAction::SwitchNav(ActiveNav::Todo));
+                }
             });
 
             // Bottom utility rail icons matching Zalo PC (Cloud, Quick Messages, Settings)
@@ -273,6 +301,26 @@ pub fn render_nav_rail(
                             }
                             if item(ui, "Danh sách phím tắt (Ctrl+/)", p.text) {
                                 action = Some(NavRailAction::OpenShortcuts);
+                                avatar_menu_open = false;
+                            }
+                            if saved_accounts.len() > 1 {
+                                ui.separator();
+                                ui.colored_label(
+                                    p.muted,
+                                    egui::RichText::new("Chuyển tài khoản").small(),
+                                );
+                                for acc in saved_accounts.iter().filter(|a| !a.is_active) {
+                                    let lbl = format!("⇄  {}", acc.name);
+                                    if item(ui, &lbl, p.primary) {
+                                        action = Some(NavRailAction::SwitchAccount(
+                                            acc.user_id.clone(),
+                                        ));
+                                        avatar_menu_open = false;
+                                    }
+                                }
+                            }
+                            if item(ui, "+ Thêm / Đăng nhập tài khoản khác", p.primary) {
+                                action = Some(NavRailAction::AddAccountQr);
                                 avatar_menu_open = false;
                             }
                             ui.separator();

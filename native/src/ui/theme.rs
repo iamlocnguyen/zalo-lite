@@ -383,6 +383,10 @@ pub fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
     style.spacing.interact_size.y = 28.0;
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating_width = 6.0;
+    style.spacing.scroll.bar_inner_margin = 2.0;
+    style.spacing.scroll.bar_outer_margin = 2.0;
+    style.spacing.scroll.floating_allocated_width = 0.0;
+    style.spacing.scroll.foreground_color = false;
 
     style.text_styles.insert(
         egui::TextStyle::Heading,
@@ -547,6 +551,29 @@ pub fn draw_avatar_ex(
             .circle_filled(dot_pos, dot_r, if is_on { p.online } else { p.muted });
     }
     resp
+}
+
+/// Interactive wrapper around [`draw_avatar_ex`] that shows a pointing-hand cursor and fires on click.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_clickable_avatar_ex(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    name: &str,
+    size: f32,
+    is_group: bool,
+    is_cloud: bool,
+    tex: Option<&egui::TextureHandle>,
+    online: Option<bool>,
+    tooltip: &str,
+) -> egui::Response {
+    let resp = draw_avatar_ex(ui, p, name, size, is_group, is_cloud, tex, online)
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
 }
 
 /// Draws a Zalo PC style group avatar: uses `tex` if present, otherwise a 2x2 mini-avatar

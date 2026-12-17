@@ -4,8 +4,9 @@
 use serde_json::{json, Value};
 
 use crate::models::{GroupInviteItem, GroupLinkInfo, GroupMember, GroupSettingUpdate, PendingMemberItem};
-use crate::zalo::api::call_zalo_api;
+use crate::zalo::api::{call_zalo_api, resolve_zalo_envelope, sanitize_file_name};
 use crate::zalo::auth::{value_to_string, ZaloSession};
+use crate::zalo::crypto::encode_api_aes;
 use crate::zalo::store::ConversationSeed;
 
 /// Fetches all joined groups (`getAllGroups` + batched `getGroupInfo`).
@@ -469,5 +470,81 @@ pub fn join_group_by_link(agent: &ureq::Agent, session: &ZaloSession, link: &str
     let url = format!("{}/api/group/link/join", session.service_url("group")?);
     let payload = json!({ "link": trimmed, "clientLang": session.language });
     let _ = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Transfers group ownership (`changeGroupOwner`) to another group member.
+pub fn transfer_group_owner(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_id: &str,
+    new_owner_id: &str,
+) -> Result<(), String> {
+    let gid = group_id.trim();
+    let uid = new_owner_id.trim();
+    if gid.is_empty() || uid.is_empty() {
+        return Err("Thiếu mã nhóm hoặc thành viên nhận quyền trưởng nhóm.".to_string());
+    }
+    let url = format!("{}/api/group/change-owner", session.service_url("group")?);
+    let payload = json!({
+        "grid": gid,
+        "newAdminId": uid,
+        "imei": session.imei,
+        "language": session.language,
+    });
+    let _ = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Uploads and sets a new group avatar (`<= 10 MB`).
+pub fn update_group_avatar(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_id: &str,
+    raw_file_name: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err("Thiếu mã nhóm.".to_string());
+    }
+    if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
+        return Err("Ảnh nhóm phải từ 1 byte đến 10 MB.".to_string());
+    }
+    if image::guess_format(bytes).is_err() {
+        return Err("Tệp đã chọn không phải định dạng ảnh hợp lệ.".to_string());
+    }
+    let file_name = sanitize_file_name(raw_file_name);
+    let params = json!({
+        "grid": gid,
+        "avatarSize": 120,
+        "clientId": format!("gavt_{}", chrono::Utc::now().timestamp_millis()),
+        "imei": session.imei,
+    });
+    let enc = encode_api_aes(&session.secret_key, &params.to_string())?;
+    let ep = format!("{}/api/group/avatar", session.service_url("group")?);
+    let full_url = session.make_url(&ep, &[("params", &enc)], true)?;
+    let boundary = format!("----ZaloLiteGrpAvt{}", chrono::Utc::now().timestamp_millis());
+    let mut multipart = Vec::with_capacity(bytes.len() + 256);
+    multipart.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"fileContent\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart.extend_from_slice(bytes);
+    multipart.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let cookie_hdr = session.cookies.cookie_header_for(&full_url);
+    let resp = agent
+        .post(&full_url)
+        .set("Origin", "https://chat.zalo.me")
+        .set("Referer", "https://chat.zalo.me/")
+        .set("User-Agent", &session.user_agent)
+        .set("Cookie", &cookie_hdr)
+        .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .send_bytes(&multipart)
+        .map_err(|e| format!("Cập nhật ảnh nhóm thất bại: {e}"))?;
+    let body = resp.into_string().map_err(|e| format!("Đọc phản hồi ảnh nhóm lỗi: {e}"))?;
+    let _ = resolve_zalo_envelope(session, &body)?;
     Ok(())
 }

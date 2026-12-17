@@ -554,6 +554,77 @@ pub struct OwnProfile {
     pub phone: String,
     #[serde(default)]
     pub avatar: String,
+    #[serde(default)]
+    pub gender: i32,
+    #[serde(default)]
+    pub dob: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub cover: String,
+}
+
+/// Editable fields for updating the signed-in user's own profile.
+#[derive(Debug, Clone, Default)]
+pub struct OwnProfileUpdate {
+    pub name: String,
+    pub gender: i32,
+    pub dob: String,
+    pub bio: String,
+}
+
+/// Detailed peer/user profile card shown when clicking an avatar or "Xem hồ sơ".
+#[derive(Debug, Clone, Default)]
+pub struct UserProfileDetail {
+    pub user_id: String,
+    pub display_name: String,
+    pub zalo_name: String,
+    pub alias: String,
+    pub avatar: String,
+    #[allow(dead_code)]
+    pub cover: String,
+    pub bio: String,
+    pub phone: String,
+    pub gender: i32,
+    pub dob: String,
+    pub is_friend: Option<bool>,
+    pub is_blocked: bool,
+    pub is_oa: bool,
+    pub online_status: String,
+    pub mutual_groups: Vec<Conversation>,
+}
+
+/// Saved DPAPI/Keychain multi-account metadata entry (`accounts/index.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAccountSummary {
+    pub user_id: String,
+    pub name: String,
+    pub avatar: String,
+    pub last_used_ms: i64,
+    #[serde(default)]
+    pub is_active: bool,
+}
+
+/// Zalo To-Do (`Giao việc` / `Việc cần làm`) task item stored locally and synced best-effort.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoItem {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub thread_type: i32,
+    pub thread_id: String,
+    pub thread_name: String,
+    pub assignee_id: String,
+    pub assignee_name: String,
+    pub creator_id: String,
+    pub creator_name: String,
+    pub due_ts: i64,
+    /// `0` = open, `1` = completed.
+    pub status: i32,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub remote_id: String,
 }
 
 /// Zalo privacy settings DTO returned by `GET /api/account/settings`.
@@ -890,6 +961,33 @@ pub enum UiEvent {
         peer_id: String,
         groups: Vec<Conversation>,
     },
+    /// Detailed peer user profile loaded for the Profile Inspector modal.
+    PeerProfileLoaded(Result<UserProfileDetail, String>),
+    /// Own profile update result (name/gender/dob/bio/avatar).
+    OwnProfileUpdated(Result<OwnProfile, String>),
+    /// To-Do items loaded from local store / server sync.
+    TodosLoaded(Vec<TodoItem>),
+    /// Result of creating or updating a To-Do item.
+    TodoSaved(Result<TodoItem, String>),
+    /// Result of deleting a To-Do item by ID.
+    TodoDeleted(Result<String, String>),
+    /// Saved multi-account DPAPI/Keychain slots.
+    SavedAccountsLoaded(Vec<SavedAccountSummary>),
+    /// Result of switching active account slot (`Ok(uid)`).
+    AccountSwitched(Result<String, String>),
+    /// Result of exporting or backing up chat database/history.
+    BackupCompleted(Result<String, String>),
+    /// Result of restoring chat backup into SQLite.
+    RestoreCompleted(Result<String, String>),
+    /// Downloaded video MP4 ready for the in-app Video Player modal.
+    VideoDownloadReady {
+        msg_id: String,
+        result: Result<std::path::PathBuf, String>,
+    },
+    /// Result of updating a group's avatar image.
+    GroupAvatarUpdated(Result<String, String>),
+    /// Result of transferring group ownership to another member.
+    GroupOwnerTransferred(Result<String, String>),
     Toast(String),
 }
 

@@ -3,9 +3,10 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
-use crate::models::{LabelItem, OwnProfile, PrivacySettings, QuickMessageItem};
-use crate::zalo::api::call_zalo_api;
+use crate::models::{LabelItem, OwnProfile, OwnProfileUpdate, PrivacySettings, QuickMessageItem};
+use crate::zalo::api::{call_zalo_api, resolve_zalo_envelope, sanitize_file_name};
 use crate::zalo::auth::{value_to_string, ZaloSession};
+use crate::zalo::crypto::encode_api_aes;
 use crate::zalo::store::IncomingMessage;
 use crate::zalo::ws::normalize_ws_message_with_aliases;
 
@@ -14,6 +15,25 @@ pub fn fetch_own_profile(agent: &ureq::Agent, session: &ZaloSession) -> Result<O
     let url = format!("{}/api/social/profile/me-v2", session.service_url("profile")?);
     let data = call_zalo_api(agent, session, "GET", &url, &[], None)?;
     let prof = data.get("profile").unwrap_or(&data);
+    let gender = prof
+        .get("gender")
+        .and_then(|v| v.as_i64())
+        .map(|g| match g {
+            1 | 2 => g as i32,
+            _ => 0,
+        })
+        .unwrap_or(0);
+    let dob = prof
+        .get("sdob")
+        .or_else(|| prof.get("dob"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cover = prof
+        .get("cover")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     Ok(OwnProfile {
         user_id: value_to_string(prof.get("userId")).unwrap_or_else(|| session.uid.clone()),
         name: prof
@@ -38,7 +58,111 @@ pub fn fetch_own_profile(agent: &ureq::Agent, session: &ZaloSession) -> Result<O
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        gender,
+        dob,
+        cover,
     })
+}
+
+/// Updates the signed-in user's profile fields (name, gender, dob, bio).
+///
+/// # Errors
+/// Returns an error if `name` is empty or exceeds 40 chars, `gender` is out of `0..=2`,
+/// or `dob` is non-empty and not in `YYYY-MM-DD` format.
+pub fn update_own_profile(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    update: &OwnProfileUpdate,
+) -> Result<(), String> {
+    let clean_name = update.name.trim();
+    if clean_name.is_empty() {
+        return Err("Tên hiển thị không được để trống.".to_string());
+    }
+    if clean_name.chars().count() > 40 {
+        return Err("Tên hiển thị tối đa 40 ký tự.".to_string());
+    }
+    if !matches!(update.gender, 0 | 1 | 2) {
+        return Err("Giới tính không hợp lệ.".to_string());
+    }
+    let clean_dob = update.dob.trim();
+    if !clean_dob.is_empty() && chrono::NaiveDate::parse_from_str(clean_dob, "%Y-%m-%d").is_err() {
+        return Err("Ngày sinh phải theo định dạng YYYY-MM-DD.".to_string());
+    }
+
+    let profile_base = session.service_url("profile")?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("profile".to_string(), json!({
+        "name": clean_name,
+        "gender": update.gender,
+        "dob": clean_dob,
+    }));
+    payload.insert("biz".to_string(), json!({}));
+    payload.insert("language".to_string(), json!(session.language));
+    payload.insert("imei".to_string(), json!(session.imei));
+    let upd_url = format!("{profile_base}/api/social/profile/update");
+    call_zalo_api(
+        agent,
+        session,
+        "POST",
+        &upd_url,
+        &[],
+        Some(&Value::Object(payload)),
+    )?;
+
+    update_profile_bio(agent, session, &update.bio)?;
+    Ok(())
+}
+
+/// Uploads a new profile avatar image (<= 10 MB) for the signed-in account.
+pub fn update_own_avatar(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    raw_file_name: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("Tệp ảnh đại diện rỗng.".to_string());
+    }
+    if bytes.len() > 10 * 1024 * 1024 {
+        return Err("Ảnh đại diện vượt quá giới hạn 10 MB.".to_string());
+    }
+    if image::guess_format(bytes).is_err() {
+        return Err("Tệp đã chọn không phải ảnh hợp lệ (PNG/JPG/WebP).".to_string());
+    }
+    let file_name = sanitize_file_name(raw_file_name);
+    let profile_base = session.service_url("profile")?;
+    let payload = json!({
+        "avatarSize": 120,
+        "clientId": chrono::Utc::now().timestamp_millis(),
+        "language": session.language,
+        "imei": session.imei,
+    });
+    let enc = encode_api_aes(&session.secret_key, &payload.to_string())?;
+    let ep = format!("{profile_base}/api/social/profile/avatar");
+    let full_url = session.make_url(&ep, &[("params", &enc)], true)?;
+    let boundary = format!("----ZaloLiteAvt{}", chrono::Utc::now().timestamp_millis());
+    let mut multipart = Vec::with_capacity(bytes.len() + 256);
+    multipart.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"fileContent\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart.extend_from_slice(bytes);
+    multipart.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let cookie_hdr = session.cookies.cookie_header_for(&full_url);
+    let resp = agent
+        .post(&full_url)
+        .set("Origin", "https://chat.zalo.me")
+        .set("Referer", "https://chat.zalo.me/")
+        .set("User-Agent", &session.user_agent)
+        .set("Cookie", &cookie_hdr)
+        .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .send_bytes(&multipart)
+        .map_err(|e| format!("Tải ảnh đại diện thất bại: {e}"))?;
+    let body = resp.into_string().map_err(|e| format!("Đọc phản hồi avatar lỗi: {e}"))?;
+    let _ = resolve_zalo_envelope(session, &body)?;
+    Ok(())
 }
 
 /// Updates the account bio/status (`updateProfileBio`).

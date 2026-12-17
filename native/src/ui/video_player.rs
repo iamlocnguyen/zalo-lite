@@ -1,0 +1,487 @@
+//! In-app Video Player modal using pure OS-native Windows Media Foundation COM decoding
+//! + MCI audio (`win_mem`), immediately releasing decoder threads and textures on close.
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use egui;
+
+use crate::ui::icons::{self, Icon};
+use crate::ui::theme::{self, ThemePalette};
+
+enum DecoderCmd {
+    Seek(u64),
+    Stop,
+}
+
+enum DecoderEvent {
+    Meta {
+        duration_ms: u64,
+    },
+    Frame {
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+        pos_ms: u64,
+    },
+    Ended,
+    Error(String),
+}
+
+struct VideoDecoderHandle {
+    cmd_tx: Sender<DecoderCmd>,
+    ev_rx: Receiver<DecoderEvent>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl VideoDecoderHandle {
+    fn stop(&mut self) {
+        let _ = self.cmd_tx.send(DecoderCmd::Stop);
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for VideoDecoderHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Narrow UI state for the in-app MP4 Video Player modal.
+#[derive(Default)]
+pub struct VideoPlayerState {
+    pub open: bool,
+    pub msg_id: String,
+    pub url: String,
+    pub file_name: String,
+    pub local_path: Option<PathBuf>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub playing: bool,
+    pub muted: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub seek_slider_ms: f64,
+    pub frame_tex: Option<egui::TextureHandle>,
+    pub last_tick: Option<Instant>,
+    pub ended: bool,
+    decoder: Option<VideoDecoderHandle>,
+}
+
+impl VideoPlayerState {
+    /// Opens the modal in loading state for a video message URL.
+    pub fn open_video(&mut self, msg_id: String, url: String, file_name: String) {
+        self.close();
+        self.open = true;
+        self.msg_id = msg_id;
+        self.url = url;
+        self.file_name = file_name;
+        self.loading = true;
+    }
+
+    /// Attaches a downloaded local MP4 file and starts OS-native decoding + audio.
+    pub fn attach_local_file(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.loading = false;
+        self.error = None;
+        self.local_path = Some(path.clone());
+        self.position_ms = 0;
+        self.seek_slider_ms = 0.0;
+        self.ended = false;
+        self.playing = true;
+        self.last_tick = Some(Instant::now());
+
+        #[cfg(windows)]
+        {
+            if let Err(e) = crate::win_mem::open_video_audio(&path, self.muted) {
+                let _ = e;
+            } else {
+                crate::win_mem::play_video_audio_from(0, self.muted);
+            }
+            self.start_decoder_thread(ctx, path);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = ctx;
+            let _ = crate::win_mem::open_video_audio(&path, self.muted);
+            self.playing = false;
+        }
+    }
+
+    #[cfg(windows)]
+    fn start_decoder_thread(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.decoder = None;
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DecoderCmd>();
+        let (ev_tx, ev_rx) = mpsc::channel::<DecoderEvent>();
+        let ctx_bg = ctx.clone();
+
+        let handle = thread::spawn(move || {
+            let mut dec = match crate::win_video::VideoFrameDecoder::open(&path) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = ev_tx.send(DecoderEvent::Error(e));
+                    ctx_bg.request_repaint();
+                    return;
+                }
+            };
+            let _ = ev_tx.send(DecoderEvent::Meta {
+                duration_ms: dec.duration_ms(),
+            });
+            ctx_bg.request_repaint();
+
+            let mut play_anchor = Instant::now();
+            let mut anchor_pos_ms = 0u64;
+
+            loop {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        DecoderCmd::Stop => return,
+                        DecoderCmd::Seek(target_ms) => {
+                            let _ = dec.seek_ms(target_ms);
+                            anchor_pos_ms = target_ms;
+                            play_anchor = Instant::now();
+                        }
+                    }
+                }
+
+                match dec.next_frame() {
+                    Ok(Some(frame)) => {
+                        let target_elapsed = frame.pos_ms.saturating_sub(anchor_pos_ms);
+                        loop {
+                            while let Ok(cmd) = cmd_rx.try_recv() {
+                                match cmd {
+                                    DecoderCmd::Stop => return,
+                                    DecoderCmd::Seek(target_ms) => {
+                                        let _ = dec.seek_ms(target_ms);
+                                        anchor_pos_ms = target_ms;
+                                        play_anchor = Instant::now();
+                                    }
+                                }
+                            }
+                            let wall_elapsed = play_anchor.elapsed().as_millis() as u64;
+                            if wall_elapsed + 4 >= target_elapsed {
+                                break;
+                            }
+                            let wait = (target_elapsed - wall_elapsed).min(20);
+                            thread::sleep(Duration::from_millis(wait));
+                        }
+                        if ev_tx
+                            .send(DecoderEvent::Frame {
+                                width: frame.width,
+                                height: frame.height,
+                                rgba: frame.rgba,
+                                pos_ms: frame.pos_ms,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        ctx_bg.request_repaint();
+                    }
+                    Ok(None) => {
+                        let _ = ev_tx.send(DecoderEvent::Ended);
+                        ctx_bg.request_repaint();
+                        match cmd_rx.recv() {
+                            Ok(DecoderCmd::Seek(target_ms)) => {
+                                let _ = dec.seek_ms(target_ms);
+                                anchor_pos_ms = target_ms;
+                                play_anchor = Instant::now();
+                            }
+                            _ => return,
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ev_tx.send(DecoderEvent::Error(e));
+                        ctx_bg.request_repaint();
+                        return;
+                    }
+                }
+            }
+        });
+
+        self.decoder = Some(VideoDecoderHandle {
+            cmd_tx,
+            ev_rx,
+            join: Some(handle),
+        });
+    }
+
+    /// Releases the background decoder thread, MCI audio alias, and texture immediately.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.playing = false;
+        self.loading = false;
+        self.error = None;
+        self.decoder = None;
+        self.frame_tex = None;
+        self.local_path = None;
+        self.position_ms = 0;
+        self.duration_ms = 0;
+        self.seek_slider_ms = 0.0;
+        self.last_tick = None;
+        self.ended = false;
+        crate::win_mem::stop_video_audio();
+    }
+
+    fn update_frame(&mut self, ctx: &egui::Context, w: usize, h: usize, rgba: &[u8]) {
+        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba);
+        match &mut self.frame_tex {
+            Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+            None => {
+                self.frame_tex =
+                    Some(ctx.load_texture("video_player_frame", img, egui::TextureOptions::LINEAR));
+            }
+        }
+    }
+}
+
+/// Actions emitted by [`render_video_player_modal`] back to `ZaloLiteApp`.
+pub enum VideoPlayerAction {
+    SaveVideo { url: String, file_name: String },
+    OpenExternal(String),
+}
+
+fn format_mm_ss(ms: u64) -> String {
+    let total_sec = ms / 1000;
+    format!("{:02}:{:02}", total_sec / 60, total_sec % 60)
+}
+
+/// Renders the in-app Video Player modal with play/pause, seek bar, mute, and save controls.
+pub fn render_video_player_modal(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    state: &mut VideoPlayerState,
+) -> Vec<VideoPlayerAction> {
+    let mut actions = Vec::new();
+    if !state.open {
+        return actions;
+    }
+
+    // Drain any latest decoded frames from the background decoder thread without blocking UI.
+    let mut pending_frame: Option<(usize, usize, Vec<u8>, u64)> = None;
+    let mut meta_dur: Option<u64> = None;
+    let mut ended = false;
+    let mut dec_err: Option<String> = None;
+
+    if let Some(ref dec) = state.decoder {
+        while let Ok(ev) = dec.ev_rx.try_recv() {
+            match ev {
+                DecoderEvent::Meta { duration_ms } => meta_dur = Some(duration_ms),
+                DecoderEvent::Frame {
+                    width,
+                    height,
+                    rgba,
+                    pos_ms,
+                } => {
+                    pending_frame = Some((width, height, rgba, pos_ms));
+                }
+                DecoderEvent::Ended => ended = true,
+                DecoderEvent::Error(e) => dec_err = Some(e),
+            }
+        }
+    }
+
+    if let Some(d) = meta_dur {
+        state.duration_ms = d;
+    }
+    if let Some((w, h, rgba, pos_ms)) = pending_frame {
+        if state.playing {
+            state.position_ms = pos_ms;
+            state.seek_slider_ms = pos_ms as f64;
+        }
+        state.update_frame(ctx, w, h, &rgba);
+    }
+    if ended {
+        state.playing = false;
+        state.ended = true;
+        crate::win_mem::pause_video_audio();
+    }
+    if let Some(err) = dec_err {
+        state.error = Some(err);
+        state.playing = false;
+        crate::win_mem::pause_video_audio();
+    }
+
+    let mut open = state.open;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        open = false;
+    }
+
+    let title = if state.file_name.trim().is_empty() {
+        "Trình phát Video".to_string()
+    } else {
+        format!("Video — {}", state.file_name.trim())
+    };
+
+    egui::Window::new(title)
+        .id(egui::Id::new("zalo_video_player_modal"))
+        .open(&mut open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_size([720.0, 520.0])
+        .show(ctx, |ui| {
+            let canvas_h = (ui.available_height() - 62.0).max(200.0);
+            let canvas_w = ui.available_width().max(320.0);
+            let (canvas_rect, _) =
+                ui.allocate_exact_size(egui::vec2(canvas_w, canvas_h), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(canvas_rect, 8.0, egui::Color32::from_rgb(12, 16, 22));
+
+            if state.loading {
+                ui.put(
+                    canvas_rect,
+                    egui::Label::new(
+                        egui::RichText::new("Đang tải video từ máy chủ Zalo...")
+                            .color(egui::Color32::WHITE),
+                    ),
+                );
+            } else if let Some(ref err) = state.error {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.colored_label(p.danger, err);
+                            ui.add_space(8.0);
+                            if state.url.starts_with("https://")
+                                && theme::secondary_button(ui, p, "Mở bằng trình duyệt").clicked()
+                            {
+                                actions.push(VideoPlayerAction::OpenExternal(state.url.clone()));
+                            }
+                        });
+                    });
+                });
+            } else if let Some(ref tex) = state.frame_tex {
+                let sz = tex.size_vec2();
+                let scale = (canvas_w / sz.x.max(1.0)).min(canvas_h / sz.y.max(1.0));
+                let draw_sz = sz * scale;
+                let draw_rect = egui::Rect::from_center_size(canvas_rect.center(), draw_sz);
+                ui.put(
+                    draw_rect,
+                    egui::Image::new((tex.id(), draw_sz)).corner_radius(6.0),
+                );
+            } else {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(180, 190, 205),
+                            if cfg!(windows) {
+                                "Đang giải mã khung hình video..."
+                            } else {
+                                "Đang mở video bằng trình phát hệ thống..."
+                            },
+                        );
+                    });
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if icons::icon_button(
+                    ui,
+                    p,
+                    if state.playing { Icon::Pause } else { Icon::Play },
+                    16.0,
+                    egui::vec2(32.0, 32.0),
+                    p.text,
+                    false,
+                    if state.playing { "Tạm dừng" } else { "Phát" },
+                )
+                .clicked()
+                    && state.local_path.is_some()
+                {
+                    if state.ended {
+                        state.ended = false;
+                        state.position_ms = 0;
+                        state.seek_slider_ms = 0.0;
+                        if let Some(ref dec) = state.decoder {
+                            let _ = dec.cmd_tx.send(DecoderCmd::Seek(0));
+                        }
+                        state.playing = true;
+                        crate::win_mem::play_video_audio_from(0, state.muted);
+                    } else if state.playing {
+                        state.playing = false;
+                        crate::win_mem::pause_video_audio();
+                    } else {
+                        state.playing = true;
+                        crate::win_mem::play_video_audio_from(state.position_ms, state.muted);
+                    }
+                }
+
+                if icons::icon_button(
+                    ui,
+                    p,
+                    if state.muted {
+                        Icon::VolumeOff
+                    } else {
+                        Icon::VolumeOn
+                    },
+                    16.0,
+                    egui::vec2(32.0, 32.0),
+                    p.subtext,
+                    state.muted,
+                    if state.muted { "Bật tiếng" } else { "Tắt tiếng" },
+                )
+                .clicked()
+                {
+                    state.muted = !state.muted;
+                    crate::win_mem::set_video_audio_muted(state.muted);
+                }
+
+                let max_ms = state.duration_ms.max(1) as f64;
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} / {}",
+                        format_mm_ss(state.position_ms),
+                        format_mm_ss(state.duration_ms)
+                    ))
+                    .small()
+                    .color(p.subtext),
+                );
+
+                let slider_w = (ui.available_width() - 140.0).max(80.0);
+                let slider_resp = ui.add_sized(
+                    [slider_w, 22.0],
+                    egui::Slider::new(&mut state.seek_slider_ms, 0.0..=max_ms)
+                        .show_value(false),
+                );
+                if slider_resp.changed() {
+                    let target = state.seek_slider_ms.max(0.0) as u64;
+                    state.position_ms = target;
+                    state.ended = false;
+                    if let Some(ref dec) = state.decoder {
+                        let _ = dec.cmd_tx.send(DecoderCmd::Seek(target));
+                    }
+                    if state.playing {
+                        crate::win_mem::play_video_audio_from(target, state.muted);
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.url.starts_with("https://")
+                        && theme::secondary_button(ui, p, "Lưu video").clicked()
+                    {
+                        let fname = if state.file_name.trim().is_empty() {
+                            format!("video_{}.mp4", state.msg_id)
+                        } else {
+                            state.file_name.clone()
+                        };
+                        actions.push(VideoPlayerAction::SaveVideo {
+                            url: state.url.clone(),
+                            file_name: fname,
+                        });
+                    }
+                });
+            });
+        });
+
+    if !open {
+        state.close();
+    } else if state.playing {
+        ctx.request_repaint_after(Duration::from_millis(33));
+    }
+
+    actions
+}

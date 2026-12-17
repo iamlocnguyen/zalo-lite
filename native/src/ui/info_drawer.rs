@@ -194,6 +194,10 @@ pub enum DrawerAction {
     OpenMutualGroup(String, String),
     ToggleHidden(bool),
     UpdateGroupSetting(GroupSettingUpdate),
+    ViewUserProfile(String),
+    UpdateGroupAvatar,
+    TransferGroupOwner(String),
+    ExportChatHtml,
 }
 
 /// Renders the collapsible right-side Conversation Info Drawer and returns any user actions.
@@ -795,6 +799,10 @@ fn render_info_tab(
                 actions.push(DrawerAction::ToggleHidden(hidden_val));
             }
         }
+        ui.add_space(6.0);
+        if theme::secondary_button(ui, p, "Xuất lịch sử trò chuyện (HTML)").clicked() {
+            actions.push(DrawerAction::ExportChatHtml);
+        }
     }
 
     theme::drawer_band_divider(ui, p);
@@ -930,6 +938,10 @@ fn render_info_tab(
                 actions.push(DrawerAction::RenameGroup(trimmed_rename));
             }
         });
+        ui.add_space(6.0);
+        if theme::secondary_button(ui, p, "Đổi ảnh đại diện nhóm...").clicked() {
+            actions.push(DrawerAction::UpdateGroupAvatar);
+        }
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -1103,7 +1115,21 @@ fn render_info_tab(
                     queued_avatars,
                     actions,
                 );
-                theme::draw_avatar_ex(ui, p, &m.display_name, 22.0, false, false, m_av_tex, None);
+                if theme::draw_clickable_avatar_ex(
+                    ui,
+                    p,
+                    &m.display_name,
+                    22.0,
+                    false,
+                    false,
+                    m_av_tex,
+                    None,
+                    "Xem hồ sơ thành viên",
+                )
+                .clicked()
+                {
+                    actions.push(DrawerAction::ViewUserProfile(m.user_id.clone()));
+                }
                 ui.add(
                     egui::Label::new(egui::RichText::new(&m.display_name).small()).truncate(),
                 );
@@ -1115,6 +1141,10 @@ fn render_info_tab(
                         ui.menu_button(
                             egui::RichText::new("•••").small().color(p.subtext),
                             |ui| {
+                                if ui.button("Xem hồ sơ").clicked() {
+                                    actions.push(DrawerAction::ViewUserProfile(m.user_id.clone()));
+                                    ui.close();
+                                }
                                 if ui.button("Bổ nhiệm phó nhóm").clicked() {
                                     actions.push(DrawerAction::ToggleGroupDeputy(
                                         m.user_id.clone(),
@@ -1126,6 +1156,12 @@ fn render_info_tab(
                                     actions.push(DrawerAction::ToggleGroupDeputy(
                                         m.user_id.clone(),
                                         false,
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button("Chuyển quyền trưởng nhóm").clicked() {
+                                    actions.push(DrawerAction::TransferGroupOwner(
+                                        m.user_id.clone(),
                                     ));
                                     ui.close();
                                 }
