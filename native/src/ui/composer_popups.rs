@@ -136,6 +136,9 @@ pub struct ComposerPopupState {
     pub categories_loading: bool,
     pub selected_category_id: Option<i64>,
     pub category_cache: HashMap<i64, Vec<StickerItem>>,
+    pub sticker_store_open: bool,
+    pub sticker_store_loading: bool,
+    pub sticker_store_packs: Vec<StickerCategory>,
     pub gif_query: String,
     pub gif_loading: bool,
     pub gifs: Vec<StickerItem>,
@@ -177,6 +180,8 @@ impl ComposerPopupState {
 pub enum ComposerPopupAction {
     InsertEmoji(String),
     LoadStickerCategories,
+    LoadStickerStore,
+    ToggleStickerPack { cate_id: i64, add: bool },
     SelectStickerCategory(i64),
     SearchStickers(String),
     SendSticker(StickerItem),
@@ -767,12 +772,18 @@ pub fn render_composer_popover(
                                             state.emoji_category = idx;
                                         }
                                     }
+                                    if theme::pill_tab(
+                                        ui,
+                                        p,
+                                        state.emoji_category == EMOJI_CATEGORIES.len(),
+                                        "Zalo",
+                                    )
+                                    .clicked()
+                                    {
+                                        state.emoji_category = EMOJI_CATEGORIES.len();
+                                    }
                                 });
                                 ui.add_space(4.0);
-                                let (_, items) = EMOJI_CATEGORIES
-                                    .get(state.emoji_category)
-                                    .copied()
-                                    .unwrap_or(EMOJI_CATEGORIES[0]);
                                 egui::ScrollArea::vertical()
                                     .id_salt("emoji_grid_scroll")
                                     .min_scrolled_height(110.0)
@@ -780,12 +791,41 @@ pub fn render_composer_popover(
                                     .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                        for (em, _) in items {
-                                            if emoji_cell_button(ui, em) {
-                                                state.push_recent(em);
-                                                actions.push(ComposerPopupAction::InsertEmoji(
-                                                    (*em).to_string(),
-                                                ));
+                                        if state.emoji_category == EMOJI_CATEGORIES.len() {
+                                            for &(tok, glyph, _) in ZALO_EMOTICONS {
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    egui::vec2(30.0, 28.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                if resp.hovered() {
+                                                    ui.painter().rect_filled(rect, 6.0, p.row_hover);
+                                                }
+                                                crate::ui::color_emoji::paint_emoji_at(
+                                                    ui, rect, glyph, 20.0, p.text,
+                                                );
+                                                if resp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(tok)
+                                                    .clicked()
+                                                {
+                                                    state.push_recent(glyph);
+                                                    actions.push(ComposerPopupAction::InsertEmoji(
+                                                        tok.to_string(),
+                                                    ));
+                                                }
+                                            }
+                                        } else {
+                                            let (_, items) = EMOJI_CATEGORIES
+                                                .get(state.emoji_category)
+                                                .copied()
+                                                .unwrap_or(EMOJI_CATEGORIES[0]);
+                                            for (em, _) in items {
+                                                if emoji_cell_button(ui, em) {
+                                                    state.push_recent(em);
+                                                    actions.push(ComposerPopupAction::InsertEmoji(
+                                                        (*em).to_string(),
+                                                    ));
+                                                }
                                             }
                                         }
                                     });
@@ -831,7 +871,7 @@ pub fn render_composer_popover(
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut state.sticker_query)
                                         .hint_text("Tìm sticker (hello, love, haha)...")
-                                        .desired_width((ui.available_width() - 56.0).max(120.0)),
+                                        .desired_width((ui.available_width() - 142.0).max(96.0)),
                                 );
                                 if (r.has_focus() || r.lost_focus())
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -841,7 +881,152 @@ pub fn render_composer_popover(
                                 if theme::primary_button(ui, p, "Tìm").clicked() {
                                     trigger_search = true;
                                 }
+                                let store_lbl = if state.sticker_store_open {
+                                    "← Bộ của tôi"
+                                } else {
+                                    "+ Kho"
+                                };
+                                if theme::secondary_button(ui, p, store_lbl)
+                                    .on_hover_text("Kho Sticker Zalo — Thêm / gỡ bộ sticker")
+                                    .clicked()
+                                {
+                                    state.sticker_store_open = !state.sticker_store_open;
+                                    if state.sticker_store_open
+                                        && state.sticker_store_packs.is_empty()
+                                        && !state.sticker_store_loading
+                                    {
+                                        state.sticker_store_loading = true;
+                                        actions.push(ComposerPopupAction::LoadStickerStore);
+                                    }
+                                }
                             });
+                            if state.sticker_store_open {
+                                ui.add_space(6.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("sticker_store_scroll")
+                                    .max_height(215.0)
+                                    .show(ui, |ui| {
+                                        if state.sticker_store_loading
+                                            && state.sticker_store_packs.is_empty()
+                                        {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.colored_label(
+                                                    p.subtext,
+                                                    "Đang tải Kho Sticker Zalo...",
+                                                );
+                                            });
+                                        } else if state.sticker_store_packs.is_empty() {
+                                            ui.colored_label(
+                                                p.muted,
+                                                "Chưa có dữ liệu Kho Sticker.",
+                                            );
+                                        } else {
+                                            let packs = state.sticker_store_packs.clone();
+                                            for pk in packs {
+                                                if pk.icon_url.starts_with("https://") {
+                                                    visible_image_urls.insert(pk.icon_url.clone());
+                                                }
+                                                theme::card_frame(p).show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        if let Some(tex) =
+                                                            image_cache.get(&pk.icon_url)
+                                                        {
+                                                            ui.add(
+                                                                egui::Image::new((
+                                                                    tex.id(),
+                                                                    egui::vec2(36.0, 36.0),
+                                                                ))
+                                                                .corner_radius(6.0),
+                                                            );
+                                                        } else if pk.icon_url.starts_with("https://")
+                                                            && !failed_image_urls
+                                                                .get(&pk.icon_url)
+                                                                .is_some_and(|(u, _)| {
+                                                                    Instant::now() < *u
+                                                                })
+                                                        {
+                                                            actions.push(
+                                                                ComposerPopupAction::FetchStickerImage(
+                                                                    pk.icon_url.clone(),
+                                                                ),
+                                                            );
+                                                        }
+                                                        ui.vertical(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(&pk.name)
+                                                                    .strong()
+                                                                    .size(13.0)
+                                                                    .color(p.text),
+                                                            );
+                                                            if !pk.description.is_empty() {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            &pk.description,
+                                                                        )
+                                                                        .small()
+                                                                        .color(p.subtext),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            }
+                                                        });
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if pk.owned {
+                                                                    if theme::ghost_button(
+                                                                        ui, p, "Gỡ",
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        actions.push(
+                                                                            ComposerPopupAction::ToggleStickerPack {
+                                                                                cate_id: pk.id,
+                                                                                add: false,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                } else if theme::primary_button(
+                                                                    ui, p, "+ Thêm",
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    actions.push(
+                                                                        ComposerPopupAction::ToggleStickerPack {
+                                                                            cate_id: pk.id,
+                                                                            add: true,
+                                                                        },
+                                                                    );
+                                                                }
+                                                                if theme::secondary_button(
+                                                                    ui, p, "Xem",
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    state.sticker_store_open = false;
+                                                                    state.selected_category_id =
+                                                                        Some(pk.id);
+                                                                    state.sticker_loading = true;
+                                                                    actions.push(
+                                                                        ComposerPopupAction::SelectStickerCategory(
+                                                                            pk.id,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                                ui.add_space(4.0);
+                                            }
+                                        }
+                                    });
+                                return;
+                            }
                             if !state.sticker_categories.is_empty() {
                                 ui.add_space(4.0);
                                 egui::ScrollArea::horizontal()
@@ -1196,15 +1381,20 @@ pub fn render_drag_drop_overlay(ctx: &egui::Context, p: &ThemePalette, can_send:
 }
 
 fn emoji_cell_button(ui: &mut egui::Ui, em: &str) -> bool {
-    ui.add_sized(
-        [30.0, 28.0],
-        egui::Button::new(egui::RichText::new(em).size(16.0))
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(6.0),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
-    .clicked()
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            6.0,
+            if ui.visuals().dark_mode {
+                egui::Color32::from_rgb(0x2C, 0x32, 0x3A)
+            } else {
+                egui::Color32::from_rgb(0xEB, 0xEC, 0xF0)
+            },
+        );
+    }
+    crate::ui::color_emoji::paint_emoji_at(ui, rect, em, 20.0, ui.visuals().text_color());
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// Searches `EMOJI_CATEGORIES` by folded ASCII keyword or glyph, returning up to `limit` matches.
@@ -1462,7 +1652,17 @@ pub fn render_inline_autocomplete_popup(
                                     );
                                 }
                                 InlineCandidate::Emoji { emoji, tags } => {
-                                    ui.label(egui::RichText::new(*emoji).size(16.0));
+                                    let (er, _) = ui.allocate_exact_size(
+                                        egui::vec2(22.0, 22.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    crate::ui::color_emoji::paint_emoji_at(
+                                        ui,
+                                        er,
+                                        emoji,
+                                        18.0,
+                                        p.text,
+                                    );
                                     let mut tag_parts = tags.split_whitespace();
                                     let shortcode = match (tag_parts.next(), tag_parts.next()) {
                                         (Some(a), Some(b)) => format!(":{a}_{b}:"),

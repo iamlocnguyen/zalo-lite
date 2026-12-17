@@ -1107,8 +1107,8 @@ fn parse_sticker_item_value(item: &Value, fallback_id: i64, fallback_cate: i64) 
         .unwrap_or(fallback_cate);
     let st_type = item.get("type").and_then(|v| v.as_i64()).unwrap_or(1);
     let raw_url = item
-        .get("stickerUrl")
-        .or_else(|| item.get("stickerWebpUrl"))
+        .get("stickerWebpUrl")
+        .or_else(|| item.get("stickerUrl"))
         .or_else(|| item.get("sticker_url"))
         .or_else(|| item.get("url"))
         .or_else(|| item.get("stickerSpriteUrl"))
@@ -1130,6 +1130,8 @@ fn collect_sticker_categories(
     val: &Value,
     out: &mut Vec<crate::models::StickerCategory>,
     seen: &mut std::collections::HashSet<i64>,
+    owned: bool,
+    cap: usize,
 ) {
     let lists = [
         val.as_array(),
@@ -1165,19 +1167,28 @@ fn collect_sticker_categories(
                 .and_then(|v| v.as_str())
                 .map(normalize_sticker_url)
                 .unwrap_or_default();
+            let desc = item
+                .get("desc")
+                .or_else(|| item.get("description"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
             out.push(crate::models::StickerCategory {
                 id,
                 name,
                 icon_url: icon,
+                description: desc,
+                owned,
             });
-            if out.len() >= 16 {
+            if out.len() >= cap {
                 return;
             }
         }
     }
 }
 
-/// Fetches available sticker packs (`category/list/v2` + personalized packs) for the composer picker.
+/// Fetches available sticker packs (`personalized/list` + `category/list/v2`) for the composer picker.
 pub fn fetch_sticker_categories(
     agent: &ureq::Agent,
     session: &ZaloSession,
@@ -1187,12 +1198,14 @@ pub fn fetch_sticker_categories(
         id: 0,
         name: "Đề xuất".to_string(),
         icon_url: String::new(),
+        description: String::new(),
+        owned: true,
     }];
     let mut seen = std::collections::HashSet::from([0_i64]);
 
     let pers_url = format!("{base}/api/message/sticker/personalized/list");
     if let Ok(d) = call_zalo_api(agent, session, "GET", &pers_url, &[], Some(&json!({ "imei": session.imei }))) {
-        collect_sticker_categories(&d, &mut out, &mut seen);
+        collect_sticker_categories(&d, &mut out, &mut seen, true, 24);
     }
     if out.len() < 16 {
         let v2_url = format!("{base}/api/message/sticker/category/list/v2");
@@ -1201,10 +1214,68 @@ pub fn fetch_sticker_categories(
             call_zalo_api(agent, session, "GET", &v1_url, &[], None)
         });
         if let Ok(d) = list_res {
-            collect_sticker_categories(&d, &mut out, &mut seen);
+            collect_sticker_categories(&d, &mut out, &mut seen, false, 24);
         }
     }
     Ok(out)
+}
+
+/// Fetches the full Zalo Sticker Store catalog (marking packs already added by the user as `owned`).
+pub fn fetch_sticker_store_packs(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+) -> Result<Vec<crate::models::StickerCategory>, String> {
+    let base = session.service_url("sticker")?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let pers_url = format!("{base}/api/message/sticker/personalized/list");
+    if let Ok(d) = call_zalo_api(agent, session, "GET", &pers_url, &[], Some(&json!({ "imei": session.imei }))) {
+        collect_sticker_categories(&d, &mut out, &mut seen, true, 48);
+    }
+    let v2_url = format!("{base}/api/message/sticker/category/list/v2");
+    let list_res = call_zalo_api(agent, session, "GET", &v2_url, &[], None).or_else(|_| {
+        let v1_url = format!("{base}/api/message/sticker/category/list");
+        call_zalo_api(agent, session, "GET", &v1_url, &[], None)
+    });
+    if let Ok(d) = list_res {
+        collect_sticker_categories(&d, &mut out, &mut seen, false, 48);
+    }
+    Ok(out)
+}
+
+/// Adds or removes a sticker pack from the user's personalized Sticker drawer.
+///
+/// # Errors
+/// Returns an error if `cate_id <= 0` or the Zalo sticker API rejects the update.
+pub fn toggle_sticker_pack(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    cate_id: i64,
+    add: bool,
+) -> Result<(), String> {
+    if cate_id <= 0 {
+        return Err("Mã bộ sticker không hợp lệ".to_string());
+    }
+    let base = session.service_url("sticker")?;
+    let path = if add {
+        "/api/message/sticker/personalized/add"
+    } else {
+        "/api/message/sticker/personalized/remove"
+    };
+    let url = format!("{base}{path}");
+    let _ = call_zalo_api(
+        agent,
+        session,
+        "POST",
+        &url,
+        &[],
+        Some(&json!({
+            "cateId": cate_id,
+            "imei": session.imei,
+        })),
+    )?;
+    Ok(())
 }
 
 /// Fetches stickers belonging to `cate_id` (`0` = recommended/trending stickers).
@@ -1379,8 +1450,8 @@ fn search_sticker_or_gif(
                     .or_else(|| item.get("sticker_url"))
                     .or_else(|| item.get("stickerSpriteUrl"))
             } else {
-                item.get("stickerUrl")
-                    .or_else(|| item.get("stickerWebpUrl"))
+                item.get("stickerWebpUrl")
+                    .or_else(|| item.get("stickerUrl"))
                     .or_else(|| item.get("sticker_url"))
                     .or_else(|| item.get("url"))
                     .or_else(|| item.get("stickerSpriteUrl"))

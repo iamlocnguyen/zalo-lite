@@ -1,6 +1,8 @@
-//! Pure Rust bounded GIF87a/GIF89a frame decoder for animated GIFs and stickers.
+//! Pure Rust bounded GIF87a/GIF89a and Animated WebP frame decoder for animated GIFs and stickers.
 //! Uses zero external crates and enforces strict frame/dimension caps to keep RAM < 200 MB.
-use image::{imageops::FilterType, ImageBuffer, Rgba};
+use std::io::Cursor;
+
+use image::{imageops::FilterType, AnimationDecoder, ImageBuffer, Rgba};
 
 const MAX_GIF_DIM: u32 = 2048;
 const MAX_GIF_FRAMES: usize = 24;
@@ -451,4 +453,76 @@ pub fn self_check_gif_decoder() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Decodes a multi-frame animated WebP (such as Zalo animated stickers) into bounded RGBA
+/// thumbnails (`<= max_dim`, `<= 24` frames). Returns `Ok(None)` when the WebP is static.
+///
+/// # Errors
+/// Returns an error if the buffer exceeds size/dimension caps or has invalid WebP framing.
+pub fn decode_animated_webp(bytes: &[u8], max_dim: u32) -> Result<Option<DecodedGif>, String> {
+    if bytes.len() > MAX_GIF_BYTES {
+        return Err("WebP vượt quá giới hạn 10 MB.".to_string());
+    }
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return Ok(None);
+    }
+    let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+        .map_err(|e| format!("Không giải mã được WebP: {e}"))?;
+    if !decoder.has_animation() {
+        return Ok(None);
+    }
+    let mut frames_out: Vec<(Vec<u8>, u32)> = Vec::new();
+    let mut out_size: Option<[usize; 2]> = None;
+    let mut iter = decoder.into_frames();
+    while frames_out.len() < MAX_GIF_FRAMES {
+        let Some(frame_res) = iter.next() else {
+            break;
+        };
+        let frame = frame_res.map_err(|e| format!("Lỗi khung hình WebP: {e}"))?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        let delay_ms = num.checked_div(den).map(|d| d.clamp(25, 2000)).unwrap_or(90);
+        let buf = frame.into_buffer();
+        let (w, h) = (buf.width(), buf.height());
+        if w == 0 || h == 0 || w > MAX_GIF_DIM || h > MAX_GIF_DIM {
+            return Err("Kích thước WebP vượt quá giới hạn an toàn.".to_string());
+        }
+        let thumb = if w > max_dim || h > max_dim {
+            let scale = (max_dim as f32 / w as f32).min(max_dim as f32 / h as f32);
+            let nw = ((w as f32 * scale).round() as u32).max(1);
+            let nh = ((h as f32 * scale).round() as u32).max(1);
+            image::imageops::resize(&buf, nw, nh, FilterType::Triangle)
+        } else {
+            buf
+        };
+        let tw = thumb.width() as usize;
+        let th = thumb.height() as usize;
+        if out_size.is_none() {
+            out_size = Some([tw, th]);
+        }
+        if out_size == Some([tw, th]) {
+            frames_out.push((thumb.into_raw(), delay_ms));
+        }
+    }
+    if frames_out.len() <= 1 {
+        return Ok(None);
+    }
+    Ok(out_size.map(|size| DecodedGif {
+        size,
+        frames: frames_out,
+    }))
+}
+
+/// Decodes either an animated GIF or an animated WebP into bounded RGBA frames.
+pub fn decode_animated_media(bytes: &[u8], max_dim: u32) -> Option<DecodedGif> {
+    if bytes.starts_with(b"GIF8") {
+        if let Ok(Some(gif)) = decode_animated_gif(bytes, max_dim) {
+            return Some(gif);
+        }
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if let Ok(Some(webp)) = decode_animated_webp(bytes, max_dim) {
+            return Some(webp);
+        }
+    }
+    None
 }

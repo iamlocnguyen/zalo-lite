@@ -19,7 +19,7 @@ use url::Url;
 use crate::models::{
     AccountInfo, AttachmentItem, BackendState, CallLogInfo, ChatMessage, ContactCardInfo,
     LocationCardInfo, QuoteInfo, RichCardMeta, SharedNotifyState, UiEvent, VideoCardInfo,
-    VoiceCardInfo,
+    VoiceCardInfo, ZinstantActionBtn, ZinstantCardInfo,
 };
 use crate::zalo::auth::{value_to_string, ZaloSession};
 use crate::zalo::crypto::decode_ws_event_data;
@@ -1702,7 +1702,10 @@ fn extract_content_full(
                 .unwrap_or_else(|| "{}".to_string());
             let params_obj = serde_json::from_str::<Value>(&params_str).ok();
             let action_str = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            let is_zinstant = params_str.contains("zinstantdata_id") || obj.contains_key("zinstantdata_id");
+            let is_zinstant = params_str.contains("zinstantdata_id")
+                || obj.contains_key("zinstantdata_id")
+                || mt_lower == "38";
+            let is_e2ee_msg = mt_lower.contains("e2ee");
             let is_group_poll = !is_zinstant
                 && (mt_lower == "group.poll" || (mt_lower == "24" && thread_type == 1));
             let is_contact_card = action_str.contains("recomm.userinfo")
@@ -1731,6 +1734,10 @@ fn extract_content_full(
 
             let kind = if is_group_poll {
                 "poll"
+            } else if is_zinstant {
+                "zinstant"
+            } else if is_e2ee_msg {
+                "text"
             } else if is_call_log {
                 "call"
             } else if is_contact_card {
@@ -1764,6 +1771,21 @@ fn extract_content_full(
                     .or_else(|| if !desc.is_empty() { Some(desc.as_str()) } else { None })
                     .unwrap_or("Cuộc bình chọn trong nhóm")
                     .to_string()
+            } else if kind == "zinstant" {
+                if !title.is_empty() {
+                    title.clone()
+                } else if !desc.is_empty() {
+                    desc.clone()
+                } else {
+                    extract_localized_custom_text(&params_str)
+                        .unwrap_or_else(|| "Thông báo từ Official Account".to_string())
+                }
+            } else if is_e2ee_msg {
+                obj.get("msg")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "Tin nhắn được mã hóa đầu cuối (E2EE)".to_string())
             } else if kind == "card" {
                 if !title.is_empty() {
                     title.clone()
@@ -2159,6 +2181,27 @@ pub(crate) fn parse_rich_card_meta(
             _ => 0,
         })
         .unwrap_or(0);
+    meta.is_e2ee = mt_lower.contains("e2ee")
+        || params.as_ref().is_some_and(|p| {
+            p.get("isE2EE").and_then(|v| v.as_i64()) == Some(1)
+                || p.get("isE2EE").and_then(|v| v.as_bool()) == Some(true)
+        });
+
+    let is_zinstant_card = kind == "zinstant"
+        || mt_lower == "38"
+        || raw_json.contains("zinstantdata_id")
+        || params.as_ref().is_some_and(|p| p.get("zinstantdata_id").is_some());
+    if is_zinstant_card {
+        kind = "zinstant".to_string();
+        meta.zinstant = Some(extract_zinstant_card_info(
+            title,
+            text,
+            url,
+            thumb,
+            params.as_ref(),
+        ));
+        return (kind, meta);
+    }
 
     let has_card_params = params.as_ref().is_some_and(|p| {
         p.get("contactUid").is_some()
@@ -2345,6 +2388,156 @@ pub(crate) fn parse_rich_card_meta(
     }
 
     (kind, meta)
+}
+
+/// Extracts structured OA `zinstant` card title, subtitle, banner, key-value rows, and action buttons.
+fn extract_zinstant_card_info(
+    title: &str,
+    text: &str,
+    url: &str,
+    thumb: &str,
+    params: Option<&Value>,
+) -> ZinstantCardInfo {
+    let p_title = params
+        .and_then(|p| {
+            p.get("title")
+                .or_else(|| p.pointer("/header/title"))
+                .or_else(|| p.pointer("/data/title"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("")
+        .trim();
+    let final_title = if !title.trim().is_empty() {
+        title.trim().to_string()
+    } else if !p_title.is_empty() {
+        p_title.to_string()
+    } else if !text.trim().is_empty() && !text.trim().starts_with('[') {
+        text.trim().to_string()
+    } else {
+        "Thông báo từ Official Account".to_string()
+    };
+
+    let p_sub = params
+        .and_then(|p| {
+            p.get("description")
+                .or_else(|| p.get("subtitle"))
+                .or_else(|| p.pointer("/data/description"))
+                .or_else(|| p.pointer("/customMsg/msg/vi"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("")
+        .trim();
+    let subtitle = if !text.trim().is_empty()
+        && text.trim() != final_title
+        && !text.trim().starts_with('[')
+    {
+        text.trim().to_string()
+    } else {
+        p_sub.to_string()
+    };
+
+    let banner_url = if thumb.trim().starts_with("https://") {
+        thumb.trim().to_string()
+    } else {
+        params
+            .and_then(|p| {
+                p.get("banner")
+                    .or_else(|| p.get("thumb"))
+                    .or_else(|| p.pointer("/header/banner"))
+                    .or_else(|| p.pointer("/data/banner"))
+                    .and_then(|v| v.as_str())
+            })
+            .filter(|s| s.starts_with("https://"))
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut buttons: Vec<ZinstantActionBtn> = Vec::new();
+    if let Some(p) = params {
+        for arr_opt in [
+            p.get("rows").and_then(|v| v.as_array()),
+            p.get("items").and_then(|v| v.as_array()),
+            p.get("fields").and_then(|v| v.as_array()),
+            p.pointer("/data/rows").and_then(|v| v.as_array()),
+            p.pointer("/data/items").and_then(|v| v.as_array()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for r in arr_opt {
+                if rows.len() >= 6 {
+                    break;
+                }
+                let k = r
+                    .get("key")
+                    .or_else(|| r.get("label"))
+                    .or_else(|| r.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let v = r
+                    .get("value")
+                    .or_else(|| r.get("text"))
+                    .or_else(|| r.get("content"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !k.is_empty() || !v.is_empty() {
+                    rows.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+        for arr_opt in [
+            p.get("buttons").and_then(|v| v.as_array()),
+            p.get("actions").and_then(|v| v.as_array()),
+            p.pointer("/data/buttons").and_then(|v| v.as_array()),
+            p.pointer("/data/actions").and_then(|v| v.as_array()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for b in arr_opt {
+                if buttons.len() >= 4 {
+                    break;
+                }
+                let lbl = b
+                    .get("title")
+                    .or_else(|| b.get("label"))
+                    .or_else(|| b.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let href = b
+                    .get("url")
+                    .or_else(|| b.get("href"))
+                    .or_else(|| b.get("payload"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !lbl.is_empty() && (href.starts_with("https://") || href.starts_with("http://")) {
+                    buttons.push(ZinstantActionBtn {
+                        label: lbl.to_string(),
+                        url: href.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    if buttons.is_empty() && (url.starts_with("https://") || url.starts_with("http://")) {
+        buttons.push(ZinstantActionBtn {
+            label: "Xem chi tiết".to_string(),
+            url: url.to_string(),
+        });
+    }
+
+    ZinstantCardInfo {
+        title: final_title,
+        subtitle,
+        banner_url,
+        rows,
+        buttons,
+    }
 }
 
 /// Constructs a Zalo WebP sticker URL when `text` contains a `[^cat,id^]` token or

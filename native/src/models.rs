@@ -184,6 +184,23 @@ pub struct CallLogInfo {
     pub duration_sec: i64,
 }
 
+/// Clickable action button inside an Official Account `zinstant` rich card.
+#[derive(Debug, Clone, Default)]
+pub struct ZinstantActionBtn {
+    pub label: String,
+    pub url: String,
+}
+
+/// Official Account `zinstant` rich interactive card payload (`zinstantdata_id` / `msgType = 38`).
+#[derive(Debug, Clone, Default)]
+pub struct ZinstantCardInfo {
+    pub title: String,
+    pub subtitle: String,
+    pub banner_url: String,
+    pub rows: Vec<(String, String)>,
+    pub buttons: Vec<ZinstantActionBtn>,
+}
+
 /// Optional rich-card metadata hydrated from `raw_json` / `msg_type` for Zalo PC parity rendering.
 #[derive(Debug, Clone, Default)]
 pub struct RichCardMeta {
@@ -192,6 +209,9 @@ pub struct RichCardMeta {
     pub video: Option<VideoCardInfo>,
     pub location: Option<LocationCardInfo>,
     pub call_log: Option<CallLogInfo>,
+    pub zinstant: Option<ZinstantCardInfo>,
+    /// `true` when the message originated from an E2EE 1-on-1 channel (`chat.e2ee` / `isE2EE = 1`).
+    pub is_e2ee: bool,
     /// Message importance flag (`0` = normal, `1` = Important, `2` = Urgent).
     pub urgency: i32,
 }
@@ -394,6 +414,10 @@ pub struct StickerCategory {
     pub name: String,
     #[serde(default)]
     pub icon_url: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub owned: bool,
 }
 
 /// Shared media/file/link row returned by `GET /api/conversations/media` (from SQLite).
@@ -769,6 +793,11 @@ pub enum UiEvent {
     SearchResults(Vec<SearchResult>),
     Stickers(Vec<StickerItem>),
     StickerCategories(Vec<StickerCategory>),
+    StickerStoreLoaded(Vec<StickerCategory>),
+    StickerPackToggled {
+        cate_id: i64,
+        added: bool,
+    },
     StickerCategoryItems {
         cate_id: i64,
         items: Vec<StickerItem>,

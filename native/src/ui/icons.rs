@@ -60,6 +60,7 @@ pub enum Icon {
     Todo,
     VolumeOn,
     VolumeOff,
+    Lock,
 }
 
 /// Paints a crisp vector icon centered at `center` within a square of side `size`.
@@ -473,6 +474,18 @@ pub fn paint_icon(
             painter.line_segment([p(-5.4, 2.0), p(-5.4, -2.0)], stroke);
             painter.line_segment([p(2.5, -2.5), p(6.0, 2.5)], stroke);
             painter.line_segment([p(6.0, -2.5), p(2.5, 2.5)], stroke);
+        }
+        Icon::Lock => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(-4.5, -0.5), p(4.5, 5.5)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-2.6, -0.5), p(-2.6, -3.2)], stroke);
+            painter.line_segment([p(-2.6, -3.2), p(0.0, -4.8)], stroke);
+            painter.line_segment([p(0.0, -4.8), p(2.6, -3.2)], stroke);
+            painter.line_segment([p(2.6, -3.2), p(2.6, -0.5)], stroke);
         }
     }
 }

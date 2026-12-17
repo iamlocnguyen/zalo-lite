@@ -1711,6 +1711,16 @@ impl ZaloEngine {
         messaging::fetch_sticker_categories(&self.http, &sess)
     }
 
+    pub fn fetch_sticker_store_packs(&self) -> Result<Vec<StickerCategory>, String> {
+        let sess = self.require_session()?;
+        messaging::fetch_sticker_store_packs(&self.http, &sess)
+    }
+
+    pub fn toggle_sticker_pack(&self, cate_id: i64, add: bool) -> Result<(), String> {
+        let sess = self.require_session()?;
+        messaging::toggle_sticker_pack(&self.http, &sess, cate_id, add)
+    }
+
     pub fn fetch_sticker_category_items(&self, cate_id: i64) -> Result<Vec<StickerItem>, String> {
         let sess = self.require_session()?;
         messaging::fetch_sticker_category_items(&self.http, &sess, cate_id)

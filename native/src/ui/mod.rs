@@ -3,6 +3,7 @@
 //! back to `ZaloLiteApp`, avoiding borrow-checker friction and blocking I/O in frames.
 pub mod anim_gif;
 pub mod chat_feed;
+pub mod color_emoji;
 pub mod composer_popups;
 pub mod contacts_view;
 pub mod group_modals;

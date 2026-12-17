@@ -373,6 +373,14 @@ impl ApiClient {
         self.engine.fetch_sticker_categories()
     }
 
+    pub fn fetch_sticker_store_packs(&self) -> Result<Vec<StickerCategory>, String> {
+        self.engine.fetch_sticker_store_packs()
+    }
+
+    pub fn toggle_sticker_pack(&self, cate_id: i64, add: bool) -> Result<(), String> {
+        self.engine.toggle_sticker_pack(cate_id, add)
+    }
+
     pub fn fetch_sticker_category_items(&self, cate_id: i64) -> Result<Vec<StickerItem>, String> {
         self.engine.fetch_sticker_category_items(cate_id)
     }

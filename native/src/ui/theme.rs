@@ -884,3 +884,18 @@ pub fn toggle_switch(
     }
     resp
 }
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex color string into `egui::Color32`, falling back to `fallback`.
+pub fn parse_hex_color(raw: &str, fallback: egui::Color32) -> egui::Color32 {
+    let clean = raw.trim().trim_start_matches('#');
+    if clean.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&clean[0..2], 16),
+            u8::from_str_radix(&clean[2..4], 16),
+            u8::from_str_radix(&clean[4..6], 16),
+        ) {
+            return egui::Color32::from_rgb(r, g, b);
+        }
+    }
+    fallback
+}
