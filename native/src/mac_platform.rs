@@ -30,6 +30,26 @@ pub fn play_voice_file(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Không phát được tin nhắn thoại trên macOS: {e}"))
 }
 
+pub fn play_voice_file_with_speed(path: &Path, speed_x10: u8) -> Result<(), String> {
+    let rate = match speed_x10 {
+        15 => "1.5",
+        20 => "2.0",
+        _ => "1.0",
+    };
+    std::process::Command::new("afplay")
+        .args(["-r", rate])
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Không phát được tin nhắn thoại trên macOS: {e}"))
+}
+
+pub fn set_voice_playback_speed(_speed_x10: u8) {}
+
+pub fn set_windows_autostart(_enabled: bool, _exe_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 pub fn is_voice_playing() -> bool {
     false
 }

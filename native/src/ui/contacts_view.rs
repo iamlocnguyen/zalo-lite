@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 pub enum ContactsTab {
     Friends,
     Groups,
+    OfficialAccounts,
     FriendRequests,
     GroupInvites,
 }
@@ -150,6 +151,7 @@ pub fn render_contacts_workspace(
             for (tab, icon, title, badge_cnt) in [
                 (ContactsTab::Friends, Icon::Contacts, "Danh sách bạn bè", 0usize),
                 (ContactsTab::Groups, Icon::UsersPlus, "Danh sách nhóm", 0usize),
+                (ContactsTab::OfficialAccounts, Icon::Important, "Tài khoản OA", 0usize),
                 (ContactsTab::FriendRequests, Icon::UserPlus, "Lời mời kết bạn", req_badge),
                 (ContactsTab::GroupInvites, Icon::Pin, "Lời mời vào nhóm", inv_badge),
             ] {
@@ -197,7 +199,7 @@ pub fn render_contacts_workspace(
                             actions.push(ContactsAction::RefreshSentRequests);
                         }
                         ContactsTab::GroupInvites => actions.push(ContactsAction::RefreshGroupInvites),
-                        ContactsTab::Groups => {}
+                        ContactsTab::Groups | ContactsTab::OfficialAccounts => {}
                     }
                 }
                 ui.add_space(2.0);
@@ -211,6 +213,7 @@ pub fn render_contacts_workspace(
             let (hdr_icon, hdr_title) = match state.tab {
                 ContactsTab::Friends => (Icon::Contacts, "Danh sách bạn bè"),
                 ContactsTab::Groups => (Icon::UsersPlus, "Danh sách nhóm và cộng đồng"),
+                ContactsTab::OfficialAccounts => (Icon::Important, "Tài khoản chính thức (OA)"),
                 ContactsTab::FriendRequests => (Icon::UserPlus, "Lời mời kết bạn"),
                 ContactsTab::GroupInvites => (Icon::Pin, "Lời mời vào nhóm và cộng đồng"),
             };
@@ -261,6 +264,16 @@ pub fn render_contacts_workspace(
                         &mut actions,
                     ),
                     ContactsTab::Groups => render_groups_tab(
+                        ui,
+                        p,
+                        state,
+                        conversations,
+                        own_id,
+                        avatar_cache,
+                        &mut queued_avatars,
+                        &mut actions,
+                    ),
+                    ContactsTab::OfficialAccounts => render_oa_tab(
                         ui,
                         p,
                         state,
@@ -608,6 +621,109 @@ fn render_groups_tab(
             ui.add_space(5.0);
         }
     });
+}
+
+fn render_oa_tab(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    state: &mut ContactsState,
+    conversations: &[Conversation],
+    own_id: &str,
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
+    queued_avatars: &mut HashSet<String>,
+    actions: &mut Vec<ContactsAction>,
+) {
+    let mut oas: Vec<&Conversation> = conversations
+        .iter()
+        .filter(|c| c.is_official_account())
+        .collect();
+    oas.sort_by(|a, b| {
+        theme::fold_vietnamese_ascii(&a.display_name(own_id))
+            .cmp(&theme::fold_vietnamese_ascii(&b.display_name(own_id)))
+    });
+    let q = theme::fold_vietnamese_ascii(state.search.trim());
+    if !q.is_empty() {
+        oas.retain(|o| {
+            theme::fold_vietnamese_ascii(o.display_name(own_id).as_ref()).contains(&q)
+                || o.thread_id.contains(&q)
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(format!("Tài khoản Official Account ({})", oas.len()))
+                .strong()
+                .size(16.5)
+                .color(p.text),
+        );
+        ui.add_space(8.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut state.search)
+                .hint_text("Tìm Official Account...")
+                .desired_width(220.0),
+        );
+        if !state.search.is_empty() && theme::ghost_button(ui, p, "×").clicked() {
+            state.search.clear();
+        }
+    });
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("contacts_oa_scroll")
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            if oas.is_empty() {
+                ui.colored_label(p.muted, "Chưa có tài khoản Official Account (OA) nào.");
+                return;
+            }
+            for oa in oas {
+                let disp = oa.display_name(own_id);
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let av_tex = queue_avatar_if_missing(
+                            &oa.avatar_url,
+                            avatar_cache,
+                            queued_avatars,
+                            actions,
+                        );
+                        theme::draw_avatar_ex(ui, p, &disp, 44.0, false, false, av_tex, None);
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                theme::badge_pill(ui, "OA", p.primary);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(disp.as_ref()).strong().color(p.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            if !oa.last_message_preview.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&oa.last_message_preview)
+                                            .small()
+                                            .color(p.subtext),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::primary_button(ui, p, "Nhắn tin").clicked() {
+                                actions.push(ContactsAction::OpenConversation(
+                                    0,
+                                    oa.thread_id.clone(),
+                                    disp.into_owned(),
+                                ));
+                            }
+                        });
+                    });
+                });
+                ui.add_space(5.0);
+            }
+        });
 }
 
 fn lookup_conv_avatar<'a>(conversations: &'a [Conversation], tt: i32, tid: &str) -> &'a str {

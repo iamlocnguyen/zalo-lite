@@ -17,7 +17,9 @@ pub enum NavRailAction {
     OpenMyCloud,
     OpenProfile,
     OpenQuickMessages,
+    OpenShortcuts,
     OpenSettings,
+    Logout,
 }
 
 /// Renders the fixed 70px Zalo Blue left Navigation Rail matching official Zalo PC 26.12.10 geometry.
@@ -34,6 +36,10 @@ pub fn render_nav_rail(
     is_online: bool,
 ) -> Option<NavRailAction> {
     let mut action: Option<NavRailAction> = None;
+    let menu_id = egui::Id::new("zalo_nav_avatar_menu_open");
+    let mut avatar_menu_open = ctx.data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
+    let mut avatar_menu_anchor = egui::pos2(theme::NAV_RAIL_W + 6.0, 42.0);
+    let mut avatar_rect_hit = egui::Rect::NOTHING;
 
     egui::SidePanel::left("zalo_nav_rail")
         .exact_width(theme::NAV_RAIL_W)
@@ -111,11 +117,13 @@ pub fn render_nav_rail(
                 } else {
                     "Đang ngoại tuyến / Nối lại"
                 };
+                avatar_rect_hit = rect;
+                avatar_menu_anchor = egui::pos2(rect.right() + 12.0, rect.top());
                 if resp
-                    .on_hover_text(format!("{account_name} ({status_label}) — Hồ sơ & Mã QR"))
+                    .on_hover_text(format!("{account_name} ({status_label}) — Tài khoản"))
                     .clicked()
                 {
-                    action = Some(NavRailAction::OpenProfile);
+                    avatar_menu_open = !avatar_menu_open;
                 }
 
                 ui.add_space(16.0);
@@ -205,6 +213,86 @@ pub fn render_nav_rail(
                 }
             });
         });
+
+    if avatar_menu_open {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            avatar_menu_open = false;
+        } else {
+            let pop_resp = egui::Area::new(egui::Id::new("zalo_nav_avatar_popover"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(avatar_menu_anchor)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8.0)
+                        .shadow(egui::Shadow {
+                            offset: [0, 6],
+                            blur: 18,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(if p.is_dark { 110 } else { 36 }),
+                        })
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(210.0);
+                            ui.label(
+                                egui::RichText::new(account_name)
+                                    .strong()
+                                    .size(14.0)
+                                    .color(p.text),
+                            );
+                            ui.colored_label(
+                                if is_online { p.online } else { p.warn },
+                                egui::RichText::new(if is_online {
+                                    "● Đang hoạt động"
+                                } else {
+                                    "● Đang ngoại tuyến"
+                                })
+                                .small(),
+                            );
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(2.0);
+                            let item = |ui: &mut egui::Ui, label: &str, color: egui::Color32| -> bool {
+                                ui.add_sized(
+                                    [ui.available_width(), 30.0],
+                                    egui::Button::new(egui::RichText::new(label).color(color))
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::NONE),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            };
+                            if item(ui, "Hồ sơ của bạn", p.text) {
+                                action = Some(NavRailAction::OpenProfile);
+                                avatar_menu_open = false;
+                            }
+                            if item(ui, "Cài đặt", p.text) {
+                                action = Some(NavRailAction::OpenSettings);
+                                avatar_menu_open = false;
+                            }
+                            if item(ui, "Danh sách phím tắt (Ctrl+/)", p.text) {
+                                action = Some(NavRailAction::OpenShortcuts);
+                                avatar_menu_open = false;
+                            }
+                            ui.separator();
+                            if item(ui, "Đăng xuất", p.danger) {
+                                action = Some(NavRailAction::Logout);
+                                avatar_menu_open = false;
+                            }
+                        });
+                })
+                .response;
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                if let Some(pt) = ctx.input(|i| i.pointer.hover_pos()) {
+                    if !pop_resp.rect.contains(pt) && !avatar_rect_hit.contains(pt) {
+                        avatar_menu_open = false;
+                    }
+                }
+            }
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(menu_id, avatar_menu_open));
 
     action
 }

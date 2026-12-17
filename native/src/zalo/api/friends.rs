@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-use crate::models::{FriendRecommItem, OnlineFriend, SentFriendRequest};
+use crate::models::{BlockedUserItem, FriendRecommItem, OnlineFriend, SentFriendRequest};
 use crate::zalo::api::call_zalo_api;
 use crate::zalo::auth::{value_to_string, ZaloSession};
 use crate::zalo::store::ConversationSeed;
@@ -180,6 +180,56 @@ pub fn set_block_user(
     let payload = json!({ "fid": user_id.trim(), "imei": session.imei });
     let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
     Ok(())
+}
+
+/// Lists users blocked by the signed-in account (`/api/friend/blocklistv2`).
+///
+/// Paginates up to 10 pages (`count = 50`) and returns normalized [`BlockedUserItem`] rows.
+pub fn get_blocked_users(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+) -> Result<Vec<BlockedUserItem>, String> {
+    let url = format!("{}/api/friend/blocklistv2", session.service_url("friend")?);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for page in 1..=10 {
+        let payload = json!({ "page": page, "count": 50, "avatar": 75 });
+        let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+        if let Some(arr) = data.get("profiles").and_then(|v| v.as_array()) {
+            for item in arr {
+                let uid = value_to_string(item.get("userId").or_else(|| item.get("uid")))
+                    .unwrap_or_default();
+                if uid.is_empty() || !seen.insert(uid.clone()) {
+                    continue;
+                }
+                let display_name = item
+                    .get("displayName")
+                    .or_else(|| item.get("zaloName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&uid)
+                    .to_string();
+                let avatar_url = item
+                    .get("avatar")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                out.push(BlockedUserItem {
+                    user_id: uid,
+                    display_name,
+                    avatar_url,
+                });
+            }
+        }
+        let has_more = data
+            .get("has_more")
+            .or_else(|| data.get("hasMore"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !has_more {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Sets a custom alias for a friend (`changeFriendAlias`).

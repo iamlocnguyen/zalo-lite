@@ -3,7 +3,7 @@
 //! `groupLink`, `pendingMembers`, `groupInvitations`, `joinGroupByLink`).
 use serde_json::{json, Value};
 
-use crate::models::{GroupInviteItem, GroupLinkInfo, GroupMember, PendingMemberItem};
+use crate::models::{GroupInviteItem, GroupLinkInfo, GroupMember, GroupSettingUpdate, PendingMemberItem};
 use crate::zalo::api::call_zalo_api;
 use crate::zalo::auth::{value_to_string, ZaloSession};
 use crate::zalo::store::ConversationSeed;
@@ -177,6 +177,46 @@ pub fn create_group(
     value_to_string(data.get("groupId"))
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Zalo không trả về groupId".to_string())
+}
+
+/// Updates group permission settings via Zalo's `/api/group/setting/update` endpoint.
+///
+/// Only non-`None` fields in `settings` are serialized (`1`/`0`), matching Zalo PC 26.12.10.
+pub fn update_group_setting(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    group_id: &str,
+    settings: &GroupSettingUpdate,
+) -> Result<(), String> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err("Thiếu mã nhóm".to_string());
+    }
+    let url = format!("{}/api/group/setting/update", session.service_url("group")?);
+    let mut obj = serde_json::Map::new();
+    obj.insert("grid".to_string(), json!(gid));
+    obj.insert("imei".to_string(), json!(session.imei));
+    if let Some(v) = settings.block_name {
+        obj.insert("blockName".to_string(), json!(i32::from(v)));
+    }
+    if let Some(v) = settings.sign_admin_msg {
+        obj.insert("signAdminMsg".to_string(), json!(i32::from(v)));
+    }
+    if let Some(v) = settings.join_appr {
+        obj.insert("joinAppr".to_string(), json!(i32::from(v)));
+    }
+    if let Some(v) = settings.lock_send_msg {
+        obj.insert("lockSendMsg".to_string(), json!(i32::from(v)));
+    }
+    if let Some(v) = settings.lock_create_post {
+        obj.insert("lockCreatePost".to_string(), json!(i32::from(v)));
+    }
+    if let Some(v) = settings.lock_create_poll {
+        obj.insert("lockCreatePoll".to_string(), json!(i32::from(v)));
+    }
+    let payload = Value::Object(obj);
+    let _ = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
+    Ok(())
 }
 
 /// Renames a group (`changeGroupName`).

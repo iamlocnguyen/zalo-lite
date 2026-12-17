@@ -70,6 +70,8 @@ pub struct Conversation {
     pub member_avatars: Vec<String>,
     #[serde(default)]
     pub is_oa: bool,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl Conversation {
@@ -194,7 +196,7 @@ pub struct RichCardMeta {
     pub urgency: i32,
 }
 
-/// Aggregated reaction count pill.
+/// Aggregated reaction count pill with optional list of reacting user IDs.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReactionCount {
@@ -202,6 +204,8 @@ pub struct ReactionCount {
     pub icon: String,
     #[serde(default)]
     pub count: i32,
+    #[serde(default)]
+    pub user_ids: Vec<String>,
 }
 
 /// Single attachment item stored in `messages.attachments_json` for multi-photo/file messages.
@@ -588,6 +592,29 @@ pub struct LabelItem {
     pub conversations: Vec<String>,
 }
 
+/// Blocked user entry returned by `/api/friend/blocklistv2`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedUserItem {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: String,
+}
+
+/// Group setting flags supported by `/api/group/setting/update`.
+#[derive(Debug, Clone, Default)]
+pub struct GroupSettingUpdate {
+    pub block_name: Option<bool>,
+    pub sign_admin_msg: Option<bool>,
+    pub join_appr: Option<bool>,
+    pub lock_send_msg: Option<bool>,
+    pub lock_create_post: Option<bool>,
+    pub lock_create_poll: Option<bool>,
+}
+
 /// Quick Message (`/shortcut`) template returned by `GET /api/quick-messages`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -848,6 +875,20 @@ pub enum UiEvent {
         drafts: Vec<ThreadDraftRecord>,
         labels: Vec<LabelItem>,
         quick_messages: Vec<QuickMessageItem>,
+    },
+    /// Blocked users loaded from Zalo `/api/friend/blocklistv2`.
+    BlockedUsersLoaded(Vec<BlockedUserItem>),
+    /// Hidden-chat state updated for a conversation.
+    ConversationHidden(i32, String, bool),
+    /// 1-on-1 pinned messages loaded from `/api/board/oneone/list`.
+    OneOnOnePinsLoaded {
+        thread_id: String,
+        items: Vec<BoardItem>,
+    },
+    /// Mutual groups shared with a 1-on-1 peer computed from local SQLite cache.
+    MutualGroupsLoaded {
+        peer_id: String,
+        groups: Vec<Conversation>,
     },
     Toast(String),
 }

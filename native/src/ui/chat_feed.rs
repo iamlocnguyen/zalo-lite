@@ -77,6 +77,8 @@ pub struct ChatFeedContext<'a> {
     pub thread_id: &'a str,
     pub thread_name: &'a str,
     pub peer_avatar_url: &'a str,
+    pub own_uid: &'a str,
+    pub is_personal_cloud: bool,
     pub conversations: &'a [Conversation],
     pub messages: &'a [ChatMessage],
     pub group_members: Option<&'a Vec<GroupMember>>,
@@ -99,6 +101,7 @@ pub struct ChatFeedContext<'a> {
     pub playing_voice_msg_id: Option<&'a str>,
     pub loading_voice_msg_id: Option<&'a str>,
     pub voice_progress: Option<(u32, u32)>,
+    pub voice_speed_x10: u8,
     pub sync_in_flight: bool,
     pub loading_initial_messages: bool,
 }
@@ -146,6 +149,7 @@ pub enum ChatFeedAction {
     Undo(String),
     DeleteLocal(String),
     Forward(String),
+    SaveToCloud(String),
     CopyText(String),
     ToggleSelect(String),
     EnterMultiSelect(String),
@@ -162,6 +166,7 @@ pub enum ChatFeedAction {
         msg_id: String,
         url: String,
     },
+    CycleVoiceSpeed,
     OpenContactCard {
         user_id: String,
         display_name: String,
@@ -240,9 +245,9 @@ pub fn compute_group_meta(messages: &[ChatMessage]) -> Vec<MessageGroupMeta> {
     out
 }
 
-/// Computes asymmetric Zalo PC corner radii for grouped message bubbles.
+/// Computes asymmetric Zalo PC corner radii (`8px` / `4px`) for grouped message bubbles.
 pub fn bubble_rounding(pos: BubblePos, is_self: bool) -> egui::CornerRadius {
-    let (lg, sm) = (12u8, 4u8);
+    let (lg, sm) = (8u8, 4u8);
     match (pos, is_self) {
         (BubblePos::Single, _) => egui::CornerRadius::same(lg),
         (BubblePos::First, true) => egui::CornerRadius {
@@ -965,79 +970,123 @@ pub fn render_chat_feed(
         .find(|m| m.is_self && !m.deleted && m.kind != "system" && m.delivery == DeliveryStatus::Sent)
         .map(|m| m.msg_id.as_str());
 
-    // Pinned Message Banner fixed at the top of the feed (Zalo PC style).
-    if feed.thread_type == 1 {
-        let pinned_list: Vec<&BoardItem> = feed
-            .board_items
-            .iter()
-            .filter(|b| b.board_type == 2)
-            .collect();
-        if let Some(top_pin) = pinned_list.first() {
-            let banner_resp = egui::Frame::NONE
-                .fill(p.surface)
-                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                        icons::paint_icon(ui.painter(), ir.center(), 14.0, Icon::Pin, p.primary);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            let hdr = if pinned_list.len() > 1 {
-                                format!("Tin nhắn ghim ({})", pinned_list.len())
+    // Pinned Message Banner fixed at the top of the feed (both 1-on-1 and Group chats).
+    let pinned_list: Vec<&BoardItem> = feed
+        .board_items
+        .iter()
+        .filter(|b| b.board_type == 2)
+        .collect();
+    if let Some(top_pin) = pinned_list.first() {
+        let pin_expand_id = egui::Id::new(("pin_banner_expanded", feed.thread_type, feed.thread_id));
+        let mut pin_expanded = ctx.data(|d| d.get_temp::<bool>(pin_expand_id).unwrap_or(false));
+        let banner_resp = egui::Frame::NONE
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                    icons::paint_icon(ui.painter(), ir.center(), 14.0, Icon::Pin, p.primary);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        let hdr = if pinned_list.len() > 1 {
+                            format!("Tin nhắn ghim ({})", pinned_list.len())
+                        } else {
+                            "Tin nhắn".to_string()
+                        };
+                        ui.label(egui::RichText::new(hdr).size(11.5).strong().color(p.text));
+                        let body_txt = if top_pin.sender_name.is_empty() {
+                            top_pin.title.clone()
+                        } else {
+                            format!("{}: {}", top_pin.sender_name, top_pin.title)
+                        };
+                        let jump_lbl = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(&body_txt).size(12.0).color(p.subtext),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Nhấn để đi tới tin nhắn đã ghim");
+                        if jump_lbl.clicked() {
+                            if !top_pin.msg_id.is_empty() {
+                                actions.push(ChatFeedAction::JumpToQuote(top_pin.msg_id.clone()));
+                            } else if feed.thread_type == 1 {
+                                actions.push(ChatFeedAction::OpenGroupBoardPinned);
+                            }
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("•••", |ui| {
+                            if !top_pin.msg_id.is_empty() && ui.button("Xem tin nhắn gốc").clicked() {
+                                actions.push(ChatFeedAction::JumpToQuote(top_pin.msg_id.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Sao chép nội dung").clicked() {
+                                actions.push(ChatFeedAction::CopyText(top_pin.title.clone()));
+                                ui.close();
+                            }
+                            if feed.thread_type == 1 && ui.button("Xem tất cả tin ghim").clicked() {
+                                actions.push(ChatFeedAction::OpenGroupBoardPinned);
+                                ui.close();
+                            }
+                            if !top_pin.id.is_empty() && ui.button("Bỏ ghim").clicked() {
+                                actions.push(ChatFeedAction::UnpinBoardItem(top_pin.id.clone()));
+                                ui.close();
+                            }
+                        });
+                        if pinned_list.len() > 1 {
+                            let exp_lbl = if pin_expanded {
+                                "Thu gọn ▴".to_string()
                             } else {
-                                "Tin nhắn".to_string()
+                                format!("+{} ghim khác ▾", pinned_list.len() - 1)
                             };
-                            ui.label(egui::RichText::new(hdr).size(11.5).strong().color(p.text));
-                            let body_txt = if top_pin.sender_name.is_empty() {
-                                top_pin.title.clone()
-                            } else {
-                                format!("{}: {}", top_pin.sender_name, top_pin.title)
-                            };
-                            let jump_lbl = ui
+                            if theme::ghost_button(ui, p, &exp_lbl).clicked() {
+                                pin_expanded = !pin_expanded;
+                            }
+                        }
+                    });
+                });
+                if pin_expanded && pinned_list.len() > 1 {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+                    for extra in pinned_list.iter().skip(1) {
+                        let extra_txt = if extra.sender_name.is_empty() {
+                            extra.title.clone()
+                        } else {
+                            format!("{}: {}", extra.sender_name, extra.title)
+                        };
+                        ui.horizontal(|ui| {
+                            let jl = ui
                                 .add(
                                     egui::Label::new(
-                                        egui::RichText::new(&body_txt).size(12.0).color(p.subtext),
+                                        egui::RichText::new(&extra_txt).size(11.8).color(p.subtext),
                                     )
                                     .truncate()
                                     .sense(egui::Sense::click()),
                                 )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Nhấn để đi tới tin nhắn đã ghim");
-                            if jump_lbl.clicked() {
-                                if !top_pin.msg_id.is_empty() {
-                                    actions.push(ChatFeedAction::JumpToQuote(top_pin.msg_id.clone()));
-                                } else {
-                                    actions.push(ChatFeedAction::OpenGroupBoardPinned);
-                                }
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if jl.clicked() && !extra.msg_id.is_empty() {
+                                actions.push(ChatFeedAction::JumpToQuote(extra.msg_id.clone()));
+                            }
+                            if !extra.id.is_empty() {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if theme::ghost_button(ui, p, "Bỏ ghim").clicked() {
+                                        actions.push(ChatFeedAction::UnpinBoardItem(extra.id.clone()));
+                                    }
+                                });
                             }
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.menu_button("•••", |ui| {
-                                if !top_pin.msg_id.is_empty() && ui.button("Xem tin nhắn gốc").clicked() {
-                                    actions.push(ChatFeedAction::JumpToQuote(top_pin.msg_id.clone()));
-                                    ui.close();
-                                }
-                                if ui.button("Sao chép nội dung").clicked() {
-                                    actions.push(ChatFeedAction::CopyText(top_pin.title.clone()));
-                                    ui.close();
-                                }
-                                if ui.button("Xem tất cả tin ghim").clicked() {
-                                    actions.push(ChatFeedAction::OpenGroupBoardPinned);
-                                    ui.close();
-                                }
-                                if !top_pin.id.is_empty() && ui.button("Bỏ ghim").clicked() {
-                                    actions.push(ChatFeedAction::UnpinBoardItem(top_pin.id.clone()));
-                                    ui.close();
-                                }
-                            });
-                        });
-                    });
-                });
-            let _ = banner_resp;
-            ui.add_space(6.0);
-        }
+                    }
+                }
+            });
+        ctx.data_mut(|d| d.insert_temp(pin_expand_id, pin_expanded));
+        let _ = banner_resp;
+        ui.add_space(6.0);
     }
 
     let scroll_out = egui::ScrollArea::vertical()
@@ -1090,21 +1139,65 @@ pub fn render_chat_feed(
                         .corner_radius(12.0)
                         .inner_margin(egui::Margin::symmetric(20, 16))
                         .show(ui, |ui| {
-                            ui.set_max_width(420.0);
+                            ui.set_max_width(380.0);
                             ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Chưa có tin nhắn cũ trên máy này")
-                                        .strong()
-                                        .size(14.0)
-                                        .color(p.text),
-                                );
-                                ui.add_space(6.0);
-                                let hint = if feed.thread_type == 0 {
-                                    "Lịch sử chat 1-1 cũ nằm trên điện thoại. Bấm bên dưới để kéo riêng tin nhắn với người này hoặc đồng bộ toàn bộ A-Z."
+                                if feed.is_personal_cloud {
+                                    theme::draw_avatar_ex(
+                                        ui,
+                                        p,
+                                        "Cloud của tôi",
+                                        56.0,
+                                        false,
+                                        true,
+                                        None,
+                                        None,
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new("Cloud của tôi")
+                                            .strong()
+                                            .size(15.5)
+                                            .color(p.text),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Lưu trữ tin nhắn, ảnh và tài liệu cá nhân đồng bộ giữa điện thoại và máy tính.",
+                                        )
+                                        .small()
+                                        .color(p.subtext),
+                                    );
                                 } else {
-                                    "Không thấy tin nhắn trên server nhóm hoặc cần kéo thêm từ điện thoại."
-                                };
-                                ui.label(egui::RichText::new(hint).small().color(p.subtext));
+                                    let av_tex = if feed.peer_avatar_url.starts_with("https://") {
+                                        feed.avatar_cache.get(feed.peer_avatar_url)
+                                    } else {
+                                        None
+                                    };
+                                    theme::draw_avatar_ex(
+                                        ui,
+                                        p,
+                                        feed.thread_name,
+                                        56.0,
+                                        feed.thread_type == 1,
+                                        false,
+                                        av_tex,
+                                        None,
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new(feed.thread_name)
+                                            .strong()
+                                            .size(15.5)
+                                            .color(p.text),
+                                    );
+                                    ui.add_space(4.0);
+                                    let hint = if feed.thread_type == 0 {
+                                        "Hãy bắt đầu cùng nhau chia sẻ những câu chuyện thú vị hoặc kéo lịch sử chat cũ từ điện thoại."
+                                    } else {
+                                        "Chưa có tin nhắn cũ trong bộ nhớ cục bộ của nhóm này."
+                                    };
+                                    ui.label(egui::RichText::new(hint).small().color(p.subtext));
+                                }
                                 ui.add_space(12.0);
                                 ui.add_enabled_ui(!feed.sync_in_flight, |ui| {
                                     let btn_lbl = if feed.sync_in_flight {
@@ -1558,16 +1651,17 @@ pub fn render_chat_feed(
                                     } else if let Some(ref voice) = m.rich.voice {
                                         let is_this_playing =
                                             feed.playing_voice_msg_id == Some(m.msg_id.as_str());
-                                        render_voice_card_bubble(
-                                            ui,
-                                            p,
-                                            m,
-                                            voice,
-                                            is_this_playing,
-                                            feed.loading_voice_msg_id == Some(m.msg_id.as_str()),
-                                            if is_this_playing { feed.voice_progress } else { None },
-                                            &mut actions,
-                                        );
+                                            render_voice_card_bubble(
+                                                ui,
+                                                p,
+                                                m,
+                                                voice,
+                                                is_this_playing,
+                                                feed.loading_voice_msg_id == Some(m.msg_id.as_str()),
+                                                if is_this_playing { feed.voice_progress } else { None },
+                                                feed.voice_speed_x10,
+                                                &mut actions,
+                                            );
                                     } else if let Some(ref video) = m.rich.video {
                                         render_video_card_bubble(
                                             ui,
@@ -1942,6 +2036,20 @@ pub fn render_chat_feed(
                                             ui.spacing_mut().item_spacing.x = 4.0;
                                             for r in &m.reactions {
                                                 let (icon, name) = reaction_label(&r.icon);
+                                                let who_list = resolve_reaction_user_names(
+                                                    &r.user_ids,
+                                                    feed.own_uid,
+                                                    feed.group_members.map(Vec::as_slice),
+                                                    feed.conversations,
+                                                );
+                                                let tip = if who_list.is_empty() {
+                                                    format!("{name} • Nhấn để thả/gỡ cảm xúc")
+                                                } else {
+                                                    format!(
+                                                        "{name} ({}): {}\nNhấn để thả/gỡ cảm xúc",
+                                                        r.count, who_list
+                                                    )
+                                                };
                                                 let pill_resp = egui::Frame::NONE
                                                     .fill(p.reaction_bg)
                                                     .stroke(egui::Stroke::new(
@@ -1956,9 +2064,7 @@ pub fn render_chat_feed(
                                                     .response
                                                     .interact(egui::Sense::click())
                                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(format!(
-                                                        "{name} • Nhấn để thả/gỡ cảm xúc"
-                                                    ));
+                                                    .on_hover_text(tip);
                                                 if pill_resp.clicked() && !m.msg_id.is_empty() {
                                                     actions.push(ChatFeedAction::React {
                                                         msg_id: m.msg_id.clone(),
@@ -2508,11 +2614,11 @@ pub fn render_chat_feed(
                                 if copy_avail {
                                     row_cnt += 1;
                                 }
-                                if m.thread_type == 1 && !m.msg_id.is_empty() {
+                                if !m.msg_id.is_empty() && !feed.is_personal_cloud {
                                     row_cnt += 1;
                                 }
                                 if !m.msg_id.is_empty() {
-                                    row_cnt += 1;
+                                    row_cnt += 2; // Pin + Detail
                                 }
                                 if bubble_image_url.is_some() {
                                     row_cnt += 3;
@@ -2608,8 +2714,16 @@ pub fn render_chat_feed(
                                                 actions.push(ChatFeedAction::CopyText(copy_val));
                                                 close_menu_requested = true;
                                             }
-                                            if m.thread_type == 1
-                                                && !m.msg_id.is_empty()
+                                            if !m.msg_id.is_empty()
+                                                && !feed.is_personal_cloud
+                                                && menu_row_button(ui, p, Some(Icon::Cloud), "Lưu về Cloud của tôi", p.text)
+                                            {
+                                                actions.push(ChatFeedAction::SaveToCloud(
+                                                    m.msg_id.clone(),
+                                                ));
+                                                close_menu_requested = true;
+                                            }
+                                            if !m.msg_id.is_empty()
                                                 && menu_row_button(ui, p, Some(Icon::Pin), "Ghim tin nhắn", p.text)
                                             {
                                                 actions.push(ChatFeedAction::PinMessage(
@@ -2699,8 +2813,7 @@ pub fn render_chat_feed(
             });
 
             if feed.is_peer_typing {
-                render_typing_indicator_bubble(ctx, ui, p);
-                ui.add_space(6.0);
+                ui.add_space(18.0);
             }
 
             if feed.is_viewing_history_window {
@@ -2831,6 +2944,10 @@ pub fn render_chat_feed(
                     actions.push(ChatFeedAction::JumpToLatest);
                 }
             });
+    }
+
+    if feed.is_peer_typing && !feed.is_modal_open {
+        render_typing_indicator_pill(ctx, p, feed_clip, feed.thread_name);
     }
 
     if close_menu_requested {
@@ -3521,7 +3638,7 @@ fn render_contact_card_bubble(
         });
 }
 
-/// Renders an interactive Zalo PC Voice Message card with Play/Pause toggle, waveform, and duration.
+/// Renders an interactive Zalo PC Voice Message card with Play/Pause toggle, waveform, duration, and 1x/1.5x/2x speed.
 #[allow(clippy::too_many_arguments)]
 fn render_voice_card_bubble(
     ui: &mut egui::Ui,
@@ -3531,6 +3648,7 @@ fn render_voice_card_bubble(
     is_playing: bool,
     is_loading: bool,
     progress: Option<(u32, u32)>,
+    voice_speed_x10: u8,
     actions: &mut Vec<ChatFeedAction>,
 ) {
     ui.add_space(2.0);
@@ -3624,6 +3742,17 @@ fn render_voice_card_bubble(
                     "Thoại".to_string()
                 };
                 ui.colored_label(p.text, egui::RichText::new(dur_lbl).size(11.5).strong());
+                let speed_lbl = match voice_speed_x10 {
+                    15 => "1.5x",
+                    20 => "2x",
+                    _ => "1x",
+                };
+                if theme::pill_tab(ui, p, voice_speed_x10 != 10, speed_lbl)
+                    .on_hover_text("Đổi tốc độ phát (1x / 1.5x / 2x)")
+                    .clicked()
+                {
+                    actions.push(ChatFeedAction::CycleVoiceSpeed);
+                }
                 if m.url.starts_with("https://") {
                     if icons::icon_button(
                         ui,
@@ -3817,30 +3946,76 @@ fn render_call_log_bubble(ui: &mut egui::Ui, p: &ThemePalette, call: &CallLogInf
     });
 }
 
-/// Renders a lightweight animated 3-dot typing indicator bubble when the peer is actively typing.
-fn render_typing_indicator_bubble(ctx: &egui::Context, ui: &mut egui::Ui, p: &ThemePalette) {
-    let phase = ((ctx.input(|i| i.time) * 4.0) as usize) % 3;
-    ui.horizontal(|ui| {
-        ui.add_space(theme::AVATAR_M + 8.0);
-        egui::Frame::NONE
-            .fill(p.peer_bubble)
-            .stroke(egui::Stroke::new(1.0_f32, p.peer_border))
-            .corner_radius(12.0)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(34.0, 12.0), egui::Sense::hover());
-                for idx in 0..3 {
-                    let active = idx == phase;
-                    let cy = rect.center().y - if active { 2.0 } else { 0.0 };
-                    let cx = rect.left() + 6.0 + idx as f32 * 11.0;
-                    let color = if active { p.primary } else { p.muted };
-                    ui.painter()
-                        .circle_filled(egui::pos2(cx, cy), if active { 3.2 } else { 2.6 }, color);
-                }
-            });
-    });
-    ctx.request_repaint_after(Duration::from_millis(180));
+/// Renders Zalo PC's bottom-left floating `.message-view__typing` pill (`"... đang soạn tin"`).
+fn render_typing_indicator_pill(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    feed_clip: egui::Rect,
+    thread_name: &str,
+) {
+    let phase = ((ctx.input(|i| i.time) * 3.0) as usize) % 3;
+    let dots = match phase {
+        0 => ".",
+        1 => "..",
+        _ => "...",
+    };
+    let pos = egui::pos2(feed_clip.left() - 12.0, (feed_clip.bottom() - 14.0).max(feed_clip.top()));
+    egui::Area::new(egui::Id::new("zalo_bottom_typing_pill"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                .corner_radius(egui::CornerRadius {
+                    nw: 0,
+                    ne: 6,
+                    sw: 0,
+                    se: 0,
+                })
+                .inner_margin(egui::Margin::symmetric(12, 3))
+                .show(ui, |ui| {
+                    let who = if thread_name.trim().is_empty() {
+                        "Đối phương"
+                    } else {
+                        thread_name
+                    };
+                    ui.colored_label(
+                        p.subtext,
+                        egui::RichText::new(format!("{who} đang soạn tin{dots}")).size(11.5),
+                    );
+                });
+        });
+    ctx.request_repaint_after(Duration::from_millis(250));
+}
+
+/// Resolves reaction user IDs into a comma-separated display string (up to 6 names + `+N`).
+fn resolve_reaction_user_names(
+    user_ids: &[String],
+    own_uid: &str,
+    members: Option<&[GroupMember]>,
+    conversations: &[Conversation],
+) -> String {
+    if user_ids.is_empty() {
+        return String::new();
+    }
+    let mut names = Vec::new();
+    for uid in user_ids.iter().take(6) {
+        if !own_uid.is_empty() && uid == own_uid {
+            names.push("Bạn".to_string());
+        } else {
+            let n = resolve_group_sender_name(uid, "", members, conversations);
+            if !n.is_empty() {
+                names.push(n.to_string());
+            } else {
+                names.push(uid.clone());
+            }
+        }
+    }
+    if user_ids.len() > 6 {
+        names.push(format!("+{}", user_ids.len() - 6));
+    }
+    names.join(", ")
 }
 
 fn is_image_failed_cooling(failed: &HashMap<String, (Instant, u32)>, url: &str) -> bool {

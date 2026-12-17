@@ -58,6 +58,25 @@ pub struct UiPreferences {
     pub show_sticker_suggest: bool,
     #[serde(default = "default_true")]
     pub priority_other_split: bool,
+    /// Selected chat wallpaper preset (`""`, `"ocean"`, `"sky"`, `"mint"`, `"warm"`) or `"file:<path>"`.
+    #[serde(default)]
+    pub chat_wallpaper: String,
+    /// Default directory used when saving received images/files (`""` prompts via Save dialog).
+    #[serde(default)]
+    pub download_dir: String,
+    /// Whether Zalo Lite registers itself in Windows HKCU Run to launch at sign-in.
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    /// SHA-256 hash of the user's 4-digit Hidden Chat PIN (`""` when unset).
+    #[serde(default)]
+    pub hidden_chat_pin_hash: String,
+    /// Voice playback speed multiplier scaled by 10 (`10` = 1x, `15` = 1.5x, `20` = 2x).
+    #[serde(default = "default_voice_speed")]
+    pub voice_speed_x10: u8,
+}
+
+fn default_voice_speed() -> u8 {
+    10
 }
 
 impl Default for UiPreferences {
@@ -69,7 +88,74 @@ impl Default for UiPreferences {
             show_at_suggest: true,
             show_sticker_suggest: true,
             priority_other_split: true,
+            chat_wallpaper: String::new(),
+            download_dir: String::new(),
+            launch_at_startup: false,
+            hidden_chat_pin_hash: String::new(),
+            voice_speed_x10: 10,
         }
+    }
+}
+
+/// Validates a 4-digit numeric PIN and returns its salted SHA-256 hex digest.
+///
+/// # Errors
+/// Returns an error if `pin` is not exactly 4 ASCII digits (`0..=9`).
+pub fn hash_hidden_pin(pin: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let clean = pin.trim();
+    if clean.len() != 4 || !clean.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Mã PIN trò chuyện ẩn phải gồm đúng 4 chữ số.".to_string());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"zalo_lite_hidden_pin_v1:");
+    hasher.update(clean.as_bytes());
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Verifies a 4-digit numeric PIN candidate against a stored SHA-256 hex digest.
+pub fn verify_hidden_pin(pin: &str, stored_hash: &str) -> bool {
+    if stored_hash.trim().is_empty() {
+        return false;
+    }
+    hash_hidden_pin(pin)
+        .map(|h| h == stored_hash.trim())
+        .unwrap_or(false)
+}
+
+/// Returns the canvas fill color for preset Zalo PC chat wallpapers in the active palette.
+pub fn wallpaper_canvas_color(wallpaper: &str, p: &ThemePalette) -> egui::Color32 {
+    match wallpaper {
+        "ocean" => {
+            if p.is_dark {
+                egui::Color32::from_rgb(0x11, 0x1E, 0x2C)
+            } else {
+                egui::Color32::from_rgb(0xD9, 0xE6, 0xF5)
+            }
+        }
+        "sky" => {
+            if p.is_dark {
+                egui::Color32::from_rgb(0x0E, 0x22, 0x33)
+            } else {
+                egui::Color32::from_rgb(0xDC, 0xEE, 0xFC)
+            }
+        }
+        "mint" => {
+            if p.is_dark {
+                egui::Color32::from_rgb(0x10, 0x24, 0x1D)
+            } else {
+                egui::Color32::from_rgb(0xDC, 0xF0, 0xE6)
+            }
+        }
+        "warm" => {
+            if p.is_dark {
+                egui::Color32::from_rgb(0x23, 0x1F, 0x1A)
+            } else {
+                egui::Color32::from_rgb(0xF2, 0xEB, 0xE1)
+            }
+        }
+        _ => p.bg_canvas,
     }
 }
 
@@ -175,7 +261,7 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     nav_rail_active: egui::Color32::from_black_alpha(64),
     nav_rail_hover: egui::Color32::from_black_alpha(38),
     auth_bg: egui::Color32::from_rgb(0xE5, 0xF1, 0xFF),
-    bg_canvas: egui::Color32::from_rgb(0xF7, 0xF7, 0xF7),
+    bg_canvas: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0), // --layer-background-CSC
     sidebar: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
     surface: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
     elevated: egui::Color32::from_rgb(0xF1, 0xF2, 0xF4),
@@ -194,8 +280,8 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     self_border: egui::Color32::from_rgb(0xC7, 0xE0, 0xFF),
     peer_bubble: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
     peer_border: egui::Color32::from_rgb(0xD9, 0xE2, 0xED),
-    date_pill_bg: egui::Color32::from_rgb(0xC7, 0xD5, 0xE5),
-    date_pill_text: egui::Color32::from_rgb(0x44, 0x54, 0x6F),
+    date_pill_bg: egui::Color32::from_black_alpha(51), // rgba(0, 0, 0, 0.2)
+    date_pill_text: egui::Color32::WHITE,
     self_quote_bg: egui::Color32::from_rgb(0xC7, 0xE0, 0xFF),
     peer_quote_bg: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0),
     reaction_bg: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
@@ -263,7 +349,7 @@ pub const ZALO_DARK: ThemePalette = ThemePalette {
     search_hit_bg: egui::Color32::from_rgb(0x8A, 0x6A, 0x00),
     jump_highlight_bg: egui::Color32::from_rgb(0x00, 0x2E, 0x3D),
     status_pill_bg: egui::Color32::from_rgb(0x28, 0x2D, 0x33),
-    titlebar_bg: egui::Color32::from_rgb(0x16, 0x19, 0x1D),
+    titlebar_bg: egui::Color32::from_rgb(0x12, 0x14, 0x16), // --DN0 (--title-bar)
 };
 
 /// Returns the `ThemePalette` corresponding to `mode`.

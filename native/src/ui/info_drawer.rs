@@ -4,8 +4,8 @@
 //! - Group Board (interactive vote/lock polls, notes, reminders)
 //! - 1:1 Friend actions (alias, unfriend, block/unblock) & Conversation settings (archive, auto-delete, delete history)
 use crate::models::{
-    BoardItem, ChatMessage, Conversation, GroupLinkInfo, GroupMember, PendingMemberItem,
-    ReminderItem, SearchResult, SharedMediaItem,
+    BoardItem, ChatMessage, Conversation, GroupLinkInfo, GroupMember, GroupSettingUpdate,
+    PendingMemberItem, ReminderItem, SearchResult, SharedMediaItem,
 };
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
@@ -66,6 +66,13 @@ pub struct DrawerState {
     pub sec_files_open: bool,
     pub sec_links_open: bool,
     pub sec_security_open: bool,
+    pub sec_mutual_open: bool,
+    pub sec_group_settings_open: bool,
+    pub mutual_groups: Vec<Conversation>,
+    pub group_lock_send_msg: bool,
+    pub group_block_name: bool,
+    pub group_join_appr: bool,
+    pub group_sign_admin_msg: bool,
 }
 
 impl Default for DrawerState {
@@ -97,6 +104,13 @@ impl Default for DrawerState {
             sec_files_open: true,
             sec_links_open: false,
             sec_security_open: false,
+            sec_mutual_open: true,
+            sec_group_settings_open: false,
+            mutual_groups: Vec::new(),
+            group_lock_send_msg: false,
+            group_block_name: false,
+            group_join_appr: false,
+            group_sign_admin_msg: false,
         }
     }
 }
@@ -113,6 +127,12 @@ impl DrawerState {
         self.reminders.shrink_to_fit();
         self.pending_members.clear();
         self.pending_members.shrink_to_fit();
+        self.mutual_groups.clear();
+        self.mutual_groups.shrink_to_fit();
+        self.group_lock_send_msg = false;
+        self.group_block_name = false;
+        self.group_join_appr = false;
+        self.group_sign_admin_msg = false;
         self.search_query.clear();
         self.search_sender_id.clear();
         self.search_date_range = 0;
@@ -171,6 +191,9 @@ pub enum DrawerAction {
     RunThreadSearch,
     JumpToSearchResult { msg_id: String, ts: i64 },
     CloseSearch,
+    OpenMutualGroup(String, String),
+    ToggleHidden(bool),
+    UpdateGroupSetting(GroupSettingUpdate),
 }
 
 /// Renders the collapsible right-side Conversation Info Drawer and returns any user actions.
@@ -765,11 +788,123 @@ fn render_info_tab(
                 }
             }
         });
+        if !is_cloud {
+            ui.add_space(6.0);
+            let mut hidden_val = conv.hidden;
+            if theme::toggle_switch(ui, p, &mut hidden_val, "Ẩn trò chuyện (PIN)").changed() {
+                actions.push(DrawerAction::ToggleHidden(hidden_val));
+            }
+        }
     }
 
     theme::drawer_band_divider(ui, p);
 
+    if conv.thread_type == 0 && !is_cloud && !is_oa {
+        let mut_title = format!("{} nhóm chung", state.mutual_groups.len());
+        if drawer_section_header(ui, p, &mut_title, &mut state.sec_mutual_open) {
+            if state.mutual_groups.is_empty() {
+                ui.colored_label(p.muted, egui::RichText::new("Chưa có nhóm chung nào.").small());
+            } else {
+                for g in &state.mutual_groups {
+                    let g_disp = g.display_name(own_id);
+                    let g_av = queue_drawer_avatar(
+                        &g.avatar_url,
+                        avatar_cache,
+                        queued_avatars,
+                        actions,
+                    );
+                    let row = ui
+                        .horizontal(|ui| {
+                            theme::draw_avatar_ex(
+                                ui,
+                                p,
+                                &g_disp,
+                                28.0,
+                                true,
+                                false,
+                                g_av,
+                                None,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(g_disp.as_ref()).small().color(p.text),
+                                )
+                                .truncate(),
+                            );
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if row.clicked() {
+                        actions.push(DrawerAction::OpenMutualGroup(
+                            g.thread_id.clone(),
+                            g_disp.into_owned(),
+                        ));
+                    }
+                    ui.add_space(3.0);
+                }
+            }
+        }
+        theme::drawer_band_divider(ui, p);
+    }
+
     if conv.thread_type == 1 {
+        if drawer_section_header(ui, p, "Cài đặt & Quyền nhóm", &mut state.sec_group_settings_open) {
+            if theme::toggle_switch(
+                ui,
+                p,
+                &mut state.group_lock_send_msg,
+                "Chỉ trưởng/phó nhóm gửi tin nhắn",
+            )
+            .changed()
+            {
+                actions.push(DrawerAction::UpdateGroupSetting(GroupSettingUpdate {
+                    lock_send_msg: Some(state.group_lock_send_msg),
+                    ..Default::default()
+                }));
+            }
+            if theme::toggle_switch(
+                ui,
+                p,
+                &mut state.group_block_name,
+                "Chỉ trưởng/phó nhóm đổi tên & ảnh nhóm",
+            )
+            .changed()
+            {
+                actions.push(DrawerAction::UpdateGroupSetting(GroupSettingUpdate {
+                    block_name: Some(state.group_block_name),
+                    ..Default::default()
+                }));
+            }
+            if theme::toggle_switch(
+                ui,
+                p,
+                &mut state.group_join_appr,
+                "Phê duyệt thành viên mới",
+            )
+            .changed()
+            {
+                actions.push(DrawerAction::UpdateGroupSetting(GroupSettingUpdate {
+                    join_appr: Some(state.group_join_appr),
+                    ..Default::default()
+                }));
+            }
+            if theme::toggle_switch(
+                ui,
+                p,
+                &mut state.group_sign_admin_msg,
+                "Đánh dấu tin nhắn trưởng/phó nhóm",
+            )
+            .changed()
+            {
+                actions.push(DrawerAction::UpdateGroupSetting(GroupSettingUpdate {
+                    sign_admin_msg: Some(state.group_sign_admin_msg),
+                    ..Default::default()
+                }));
+            }
+        }
+        theme::drawer_band_divider(ui, p);
+
         // Group management section
         ui.label(
             egui::RichText::new("Quản lý nhóm")

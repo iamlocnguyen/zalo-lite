@@ -373,6 +373,14 @@ impl ChatStore {
                 )
                 .map_err(|e| format!("Migrate conversations.is_oa failed: {e}"))?;
         }
+        if !conv_cols.contains("hidden") {
+            self.conn
+                .execute(
+                    "ALTER TABLE conversations ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("Migrate conversations.hidden failed: {e}"))?;
+        }
         // Mark known Zalo Official Accounts & threads receiving `zinstantdata_id` OA cards so they
         // never render as "Người lạ" or appear inside personal Create-Group friend pickers.
         let _ = self.conn.execute(
@@ -1815,7 +1823,7 @@ impl ChatStore {
                 "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
                         last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
                         is_friend, resolve_status,
-                        last_delivered_ts, last_seen_ts, last_seen_uids, is_oa
+                        last_delivered_ts, last_seen_ts, last_seen_uids, is_oa, hidden
                  FROM conversations
                  WHERE account_id = ?1
                    AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
@@ -1844,7 +1852,7 @@ impl ChatStore {
                     "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
                             last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
                             is_friend, resolve_status,
-                            last_delivered_ts, last_seen_ts, last_seen_uids, is_oa
+                            last_delivered_ts, last_seen_ts, last_seen_uids, is_oa, hidden
                      FROM conversations
                      WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?1
                        AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
@@ -1892,6 +1900,71 @@ impl ChatStore {
             }
         }
         Ok(out)
+    }
+
+    /// Returns mutual group conversations shared between `account_id` and `peer_uid`
+    /// using locally cached `group_members` + `conversations` rows.
+    pub fn get_mutual_groups(
+        &self,
+        account_id: &str,
+        peer_uid: &str,
+    ) -> Result<Vec<Conversation>, String> {
+        let uid = peer_uid.trim();
+        if uid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.thread_type, c.thread_id, c.name, c.avatar_url, c.last_message_preview,
+                        c.last_message_ts, c.unread_count, c.pinned, c.muted, c.archived, c.auto_delete_ms,
+                        c.is_friend, c.resolve_status,
+                        c.last_delivered_ts, c.last_seen_ts, c.last_seen_uids, c.is_oa, c.hidden
+                 FROM conversations c
+                 INNER JOIN group_members gm
+                    ON gm.account_id = c.account_id AND gm.group_id = c.thread_id
+                 WHERE c.account_id = ?1 AND c.thread_type = 1 AND gm.user_id = ?2
+                 ORDER BY c.last_message_ts DESC, c.name ASC
+                 LIMIT 100",
+            )
+            .map_err(|e| format!("Prepare get_mutual_groups failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![account_id, uid], map_conversation_row)
+            .map_err(|e| format!("Query get_mutual_groups failed: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| format!("Read mutual group row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Marks or clears local Hidden Chat status (`conversations.hidden`) for a thread.
+    pub fn set_conversation_hidden(
+        &self,
+        account_id: &str,
+        thread_type: i32,
+        thread_id: &str,
+        hidden: bool,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET hidden = ?1
+                 WHERE account_id = ?2 AND thread_type = ?3 AND thread_id = ?4",
+                params![i32::from(hidden), account_id, thread_type, thread_id.trim()],
+            )
+            .map_err(|e| format!("Update conversations.hidden failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Unhides all locally hidden conversations for `account_id` (used when clearing Hidden Chat PIN).
+    pub fn unhide_all_conversations(&self, account_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET hidden = 0 WHERE account_id = ?1 AND hidden != 0",
+                params![account_id],
+            )
+            .map_err(|e| format!("Unhide all conversations failed: {e}"))?;
+        Ok(())
     }
 
     /// Returns all `(thread_type, thread_id)` pairs stored for `account_id` without a row cap
@@ -2171,7 +2244,7 @@ impl ChatStore {
         }
         let placeholders = vec!["?"; msg_ids.len()].join(",");
         let sql = format!(
-            "SELECT msg_id, icon, COUNT(*) AS cnt
+            "SELECT msg_id, icon, COUNT(*) AS cnt, group_concat(user_id, '|')
              FROM message_reactions
              WHERE account_id = ?1 AND msg_id IN ({placeholders})
              GROUP BY msg_id, icon"
@@ -2184,11 +2257,19 @@ impl ChatStore {
         }
         let rows = stmt
             .query_map(bind_vals.as_slice(), |row| {
+                let raw_uids: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+                let mut user_ids = Vec::new();
+                for u in raw_uids.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !user_ids.iter().any(|x| x == u) {
+                        user_ids.push(u.to_string());
+                    }
+                }
                 Ok((
                     row.get::<_, String>(0)?,
                     ReactionCount {
                         icon: row.get(1)?,
                         count: row.get(2)?,
+                        user_ids,
                     },
                 ))
             })
@@ -3123,6 +3204,7 @@ fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversatio
         member_count: 0,
         member_avatars: Vec::new(),
         is_oa: row.get::<_, i64>(16).unwrap_or(0) != 0,
+        hidden: row.get::<_, i64>(17).unwrap_or(0) != 0,
     })
 }
 

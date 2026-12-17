@@ -10,11 +10,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::models::{
-    AccountInfo, BackendState, BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem,
-    GroupInviteItem, GroupLinkInfo, GroupMember, LabelItem, LinkPreviewMeta, MentionSpan,
-    OnlineFriend, OwnProfile, PendingMemberItem, PrivacySettings, QuickMessageItem, QuoteInfo,
-    ReminderItem, RichCardMeta, SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState,
-    StickerCategory, StickerItem, ThreadDraftRecord, UiEvent, VoiceCardInfo,
+    AccountInfo, BackendState, BlockedUserItem, BoardItem, ChatMessage, Conversation, FoundUser,
+    FriendRecommItem, GroupInviteItem, GroupLinkInfo, GroupMember, GroupSettingUpdate, LabelItem,
+    LinkPreviewMeta, MentionSpan, OnlineFriend, OwnProfile, PendingMemberItem, PrivacySettings,
+    QuickMessageItem, QuoteInfo, ReminderItem, RichCardMeta, SearchResult, SentFriendRequest,
+    SharedMediaItem, SharedNotifyState, StickerCategory, StickerItem, ThreadDraftRecord, UiEvent,
+    VoiceCardInfo,
 };
 use crate::zalo::api::{self, account, board, friends, groups, messaging};
 use crate::zalo::auth::{build_http_agent, login_qr, login_with_cookie, QrLoginEvent, ZaloSession};
@@ -2052,6 +2053,29 @@ impl ZaloEngine {
         groups::toggle_group_deputy(&self.http, &sess, group_id, member_id, is_deputy)
     }
 
+    pub fn update_group_setting(&self, group_id: &str, settings: &GroupSettingUpdate) -> Result<(), String> {
+        let sess = self.require_session()?;
+        groups::update_group_setting(&self.http, &sess, group_id, settings)
+    }
+
+    pub fn get_mutual_groups(&self, peer_uid: &str) -> Result<Vec<Conversation>, String> {
+        let sess = self.require_session()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_mutual_groups(&sess.uid, peer_uid)
+    }
+
+    pub fn set_conversation_hidden(&self, thread_type: i32, thread_id: &str, hidden: bool) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.set_conversation_hidden(&sess.uid, thread_type, thread_id, hidden)
+    }
+
+    pub fn unhide_all_conversations(&self) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.unhide_all_conversations(&sess.uid)
+    }
+
     pub fn leave_group(&self, group_id: &str) -> Result<(), String> {
         let sess = self.require_session()?;
         groups::leave_group(&self.http, &sess, group_id)
@@ -2174,6 +2198,20 @@ impl ZaloEngine {
         board::unpin_board_item(&self.http, &sess, group_id, topic_id)
     }
 
+    pub fn get_one_on_one_pins(&self, peer_id: &str) -> Result<Vec<BoardItem>, String> {
+        let sess = self.require_session()?;
+        board::get_one_on_one_pins(&self.http, &sess, peer_id)
+    }
+
+    pub fn unpin_board_item_any(&self, thread_type: i32, thread_id: &str, topic_id: &str) -> Result<(), String> {
+        let sess = self.require_session()?;
+        if thread_type == 1 {
+            board::unpin_board_item(&self.http, &sess, thread_id, topic_id)
+        } else {
+            board::unpin_one_on_one_item(&self.http, &sess, thread_id, topic_id)
+        }
+    }
+
     pub fn vote_poll(&self, poll_id: i64, option_ids: &[i64]) -> Result<(), String> {
         let sess = self.require_session()?;
         board::vote_poll(&self.http, &sess, poll_id, option_ids)
@@ -2283,6 +2321,11 @@ impl ZaloEngine {
     pub fn get_friend_recommendations(&self) -> Result<(Vec<FriendRecommItem>, Vec<FriendRecommItem>), String> {
         let sess = self.require_session()?;
         friends::get_friend_recommendations(&self.http, &sess)
+    }
+
+    pub fn get_blocked_users(&self) -> Result<Vec<BlockedUserItem>, String> {
+        let sess = self.require_session()?;
+        friends::get_blocked_users(&self.http, &sess)
     }
 
     // --- Account / Privacy / Labels / Quick Messages / Cloud ---

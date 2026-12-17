@@ -678,16 +678,75 @@ pub fn stop_voice_playback(temp_path: Option<&Path>) {
     }
 }
 
-/// Starts playing a local audio file via Windows MCI (`mpegvideo`).
+/// Starts playing a local audio file via Windows MCI (`mpegvideo`) at the specified speed (`10` = 1x, `15` = 1.5x, `20` = 2x).
 /// Must be called from the UI thread so subsequent [`is_voice_playing`] checks match the alias.
-pub fn play_voice_file(path: &Path) -> Result<(), String> {
+pub fn play_voice_file_with_speed(path: &Path, speed_x10: u8) -> Result<(), String> {
     let _ = run_mci("close zl_voice");
     let escaped = path.to_string_lossy().replace('"', "");
     let open_cmd = format!("open \"{escaped}\" type mpegvideo alias zl_voice");
     run_mci(&open_cmd).or_else(|_| run_mci(&format!("open \"{escaped}\" alias zl_voice")))?;
+    let mci_speed = match speed_x10 {
+        15 => 1500,
+        20 => 2000,
+        _ => 1000,
+    };
+    if mci_speed != 1000 {
+        let _ = run_mci(&format!("set zl_voice speed {mci_speed}"));
+    }
     if let Err(e) = run_mci("play zl_voice") {
         let _ = run_mci("close zl_voice");
         return Err(e);
+    }
+    Ok(())
+}
+
+/// Starts playing a local audio file via Windows MCI (`mpegvideo`) at 1x speed.
+#[allow(dead_code)]
+pub fn play_voice_file(path: &Path) -> Result<(), String> {
+    play_voice_file_with_speed(path, 10)
+}
+
+/// Adjusts playback speed of an actively playing `zl_voice` MCI clip (`10` = 1x, `15` = 1.5x, `20` = 2x).
+pub fn set_voice_playback_speed(speed_x10: u8) {
+    let mci_speed = match speed_x10 {
+        15 => 1500,
+        20 => 2000,
+        _ => 1000,
+    };
+    let _ = run_mci(&format!("set zl_voice speed {mci_speed}"));
+}
+
+/// Registers or removes Zalo Lite's Windows sign-in autostart entry under `HKCU\...\Run`.
+pub fn set_windows_autostart(enabled: bool, exe_path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let sys_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let reg_exe = PathBuf::from(sys_root).join("System32").join("reg.exe");
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enabled {
+        let quoted = format!("\"{}\"", exe_path.to_string_lossy());
+        let out = Command::new(reg_exe)
+            .args(["add", RUN_KEY, "/v", "ZaloLite", "/t", "REG_SZ", "/d", &quoted, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Không gọi được reg.exe: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Không bật được tự khởi động cùng Windows: {}", err.trim()));
+        }
+    } else {
+        let out = Command::new(reg_exe)
+            .args(["delete", RUN_KEY, "/v", "ZaloLite", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Không gọi được reg.exe: {e}"))?;
+        // Exit code 1 when the value is already absent is safe to ignore.
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+            if !err.contains("unable to find") && !err.contains("không tìm thấy") {
+                return Err(format!("Không tắt được tự khởi động cùng Windows: {}", err.trim()));
+            }
+        }
     }
     Ok(())
 }

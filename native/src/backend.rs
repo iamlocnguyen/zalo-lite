@@ -5,11 +5,11 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use crate::models::{
-    BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem, GroupInviteItem,
-    GroupLinkInfo, GroupMember, LabelItem, LinkPreviewMeta, MentionSpan, OnlineFriend, OwnProfile,
-    PendingMemberItem, PrivacySettings, QuickMessageItem, ReactionCount, ReminderItem,
-    SearchResult, SentFriendRequest, SharedMediaItem, SharedNotifyState, StickerCategory,
-    StickerItem, ThreadDraftRecord, UiEvent,
+    BlockedUserItem, BoardItem, ChatMessage, Conversation, FoundUser, FriendRecommItem,
+    GroupInviteItem, GroupLinkInfo, GroupMember, GroupSettingUpdate, LabelItem, LinkPreviewMeta,
+    MentionSpan, OnlineFriend, OwnProfile, PendingMemberItem, PrivacySettings, QuickMessageItem,
+    ReactionCount, ReminderItem, SearchResult, SentFriendRequest, SharedMediaItem,
+    SharedNotifyState, StickerCategory, StickerItem, ThreadDraftRecord, UiEvent,
 };
 use crate::zalo::engine::ZaloEngine;
 
@@ -448,6 +448,14 @@ impl ApiClient {
         self.engine.unpin_board_item(group_id, topic_id)
     }
 
+    pub fn get_one_on_one_pins(&self, peer_id: &str) -> Result<Vec<BoardItem>, String> {
+        self.engine.get_one_on_one_pins(peer_id)
+    }
+
+    pub fn unpin_board_item_any(&self, thread_type: i32, thread_id: &str, topic_id: &str) -> Result<(), String> {
+        self.engine.unpin_board_item_any(thread_type, thread_id, topic_id)
+    }
+
     pub fn send_card(&self, thread_type: i32, thread_id: &str, target_user_id: &str) -> Result<(), String> {
         self.engine.send_card(thread_type, thread_id, target_user_id)
     }
@@ -537,6 +545,22 @@ impl ApiClient {
 
     pub fn toggle_group_deputy(&self, group_id: &str, member_id: &str, is_deputy: bool) -> Result<(), String> {
         self.engine.toggle_group_deputy(group_id, member_id, is_deputy)
+    }
+
+    pub fn update_group_setting(&self, group_id: &str, settings: &GroupSettingUpdate) -> Result<(), String> {
+        self.engine.update_group_setting(group_id, settings)
+    }
+
+    pub fn get_mutual_groups(&self, peer_uid: &str) -> Result<Vec<Conversation>, String> {
+        self.engine.get_mutual_groups(peer_uid)
+    }
+
+    pub fn set_conversation_hidden(&self, thread_type: i32, thread_id: &str, hidden: bool) -> Result<(), String> {
+        self.engine.set_conversation_hidden(thread_type, thread_id, hidden)
+    }
+
+    pub fn unhide_all_conversations(&self) -> Result<(), String> {
+        self.engine.unhide_all_conversations()
     }
 
     pub fn leave_group(&self, group_id: &str) -> Result<(), String> {
@@ -629,6 +653,10 @@ impl ApiClient {
 
     pub fn get_friend_recommendations(&self) -> Result<(Vec<FriendRecommItem>, Vec<FriendRecommItem>), String> {
         self.engine.get_friend_recommendations()
+    }
+
+    pub fn get_blocked_users(&self) -> Result<Vec<BlockedUserItem>, String> {
+        self.engine.get_blocked_users()
     }
 
     pub fn get_group_invitations(&self) -> Result<Vec<GroupInviteItem>, String> {

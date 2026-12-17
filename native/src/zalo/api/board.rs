@@ -286,7 +286,8 @@ pub fn get_poll_detail(
     })
 }
 
-/// Pins a chat message onto the group board (`boardType = 2`, `pinAct = 1`).
+/// Pins a chat message in either a group (`boardType = 2`, `/api/board/topic/createv2`)
+/// or a 1-on-1 conversation (`/api/board/oneone/create`).
 #[allow(clippy::too_many_arguments)]
 pub fn pin_message(
     agent: &ureq::Agent,
@@ -299,36 +300,170 @@ pub fn pin_message(
     text: &str,
     ts: i64,
 ) -> Result<(), String> {
-    if thread_type != 1 {
-        return Err("Hiện hỗ trợ ghim tin nhắn trong nhóm trò chuyện".to_string());
-    }
     if thread_id.trim().is_empty() || msg_id.trim().is_empty() {
-        return Err("Thiếu mã nhóm hoặc mã tin nhắn cần ghim".to_string());
+        return Err("Thiếu mã hội thoại hoặc mã tin nhắn cần ghim".to_string());
     }
-    let url = format!("{}/api/board/topic/createv2", session.service_url("group_board")?);
     let preview: String = text.trim().chars().take(180).collect();
-    let params_json = json!({
-        "title": if preview.is_empty() { "[Tin nhắn]" } else { &preview },
-        "msg": preview,
-        "globalMsgId": msg_id.trim(),
-        "msgId": msg_id.trim(),
-        "senderUid": sender_id.trim(),
-        "senderName": sender_name.trim(),
-        "ts": ts,
-    })
-    .to_string();
-    let payload = json!({
-        "grid": thread_id.trim(),
+    let title_text = if preview.is_empty() { "[Tin nhắn]" } else { &preview };
+    if thread_type == 1 {
+        let url = format!("{}/api/board/topic/createv2", session.service_url("group_board")?);
+        let params_json = json!({
+            "title": title_text,
+            "msg": preview,
+            "globalMsgId": msg_id.trim(),
+            "msgId": msg_id.trim(),
+            "senderUid": sender_id.trim(),
+            "senderName": sender_name.trim(),
+            "ts": ts,
+        })
+        .to_string();
+        let payload = json!({
+            "grid": thread_id.trim(),
+            "type": 2,
+            "color": -16777216,
+            "emoji": "",
+            "startTime": -1,
+            "duration": -1,
+            "params": params_json,
+            "repeat": 0,
+            "src": 1,
+            "imei": session.imei,
+            "pinAct": 1,
+        });
+        let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+        return Ok(());
+    }
+
+    // 1-on-1 pinned message via `/api/board/oneone/create`
+    let wire_uid = session.resolve_wire_thread_id(0, thread_id)?;
+    let url = format!("{}/api/board/oneone/create", session.service_url("group_board")?);
+    let obj = json!({
+        "uid": wire_uid,
         "type": 2,
         "color": -16777216,
         "emoji": "",
         "startTime": -1,
         "duration": -1,
-        "params": params_json,
         "repeat": 0,
         "src": 1,
+        "params": {
+            "title": title_text,
+            "msg": preview,
+            "globalMsgId": msg_id.trim(),
+            "msgId": msg_id.trim(),
+            "senderUid": sender_id.trim(),
+            "senderName": sender_name.trim(),
+            "ts": ts,
+            "msg_type": "webchat",
+        },
+    });
+    let payload = json!({
+        "objectData": obj.to_string(),
         "imei": session.imei,
-        "pinAct": 1,
+    });
+    let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
+    Ok(())
+}
+
+/// Lists pinned messages (`board_type = 2`) for a 1-on-1 conversation via `/api/board/oneone/list`.
+pub fn get_one_on_one_pins(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    peer_id: &str,
+) -> Result<Vec<BoardItem>, String> {
+    let wire_uid = session.resolve_wire_thread_id(0, peer_id)?;
+    let url = format!("{}/api/board/oneone/list", session.service_url("group_board")?);
+    let obj = json!({
+        "uid": wire_uid,
+        "board_type": 2,
+        "page": 1,
+        "count": 20,
+        "last_id": 0,
+        "last_type": 0,
+    });
+    let payload = json!({ "objectData": obj.to_string() });
+    let data = call_board_get_graceful(
+        agent,
+        session,
+        &url,
+        &payload,
+        false,
+        "get_one_on_one_pins",
+        peer_id,
+    )?;
+    let mut out = Vec::new();
+    let arr_opt = data
+        .as_array()
+        .or_else(|| data.get("items").and_then(|v| v.as_array()));
+    if let Some(arr) = arr_opt {
+        for item in arr {
+            let d = item.get("data").unwrap_or(item);
+            let id = value_to_string(d.get("id").or_else(|| d.get("reminderId"))).unwrap_or_default();
+            let params_val = match d.get("params") {
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                Some(v) => v.clone(),
+                None => Value::Null,
+            };
+            let title = params_val
+                .get("title")
+                .or_else(|| params_val.get("msg"))
+                .or_else(|| d.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if title.is_empty() && id.is_empty() {
+                continue;
+            }
+            let sender_name = params_val
+                .get("senderName")
+                .or_else(|| d.get("senderName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let msg_id = value_to_string(
+                params_val
+                    .get("globalMsgId")
+                    .or_else(|| params_val.get("msgId"))
+                    .or_else(|| d.get("globalMsgId"))
+                    .or_else(|| d.get("msgId")),
+            )
+            .unwrap_or_default();
+            let created_at = d
+                .get("created_time")
+                .or_else(|| d.get("createTime"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            out.push(BoardItem {
+                board_type: 2,
+                id,
+                title,
+                created_at,
+                closed: false,
+                allow_multi_choices: false,
+                sender_name,
+                msg_id,
+                options: Vec::new(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Unpins a 1-on-1 pinned message or reminder item via `/api/board/oneone/remove`.
+pub fn unpin_one_on_one_item(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    peer_id: &str,
+    topic_id: &str,
+) -> Result<(), String> {
+    if peer_id.trim().is_empty() || topic_id.trim().is_empty() {
+        return Err("Thiếu mã hội thoại hoặc mã mục ghim".to_string());
+    }
+    let wire_uid = session.resolve_wire_thread_id(0, peer_id)?;
+    let url = format!("{}/api/board/oneone/remove", session.service_url("group_board")?);
+    let payload = json!({
+        "uid": wire_uid,
+        "reminderId": topic_id.trim(),
     });
     let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
     Ok(())
