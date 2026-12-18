@@ -313,8 +313,12 @@ pub enum FailedMediaPayload {
         file_name: String,
         bytes: Vec<u8>,
         caption: String,
+        hd: bool,
     },
-    FilePath(std::path::PathBuf),
+    FilePath {
+        path: std::path::PathBuf,
+        hd: bool,
+    },
     VoicePath {
         path: std::path::PathBuf,
         duration_ms: u32,
@@ -950,6 +954,16 @@ pub enum UiEvent {
     UpdateApplyResult(Result<crate::updater::UpdateApplyOutcome, String>),
     VoiceAudioReady {
         msg_id: String,
+        result: Result<std::path::PathBuf, String>,
+    },
+    VoiceWaveformReady {
+        msg_id: String,
+        bars: Vec<f32>,
+    },
+    FolderZippedReady {
+        gen: u64,
+        thread_type: i32,
+        thread_id: String,
         result: Result<std::path::PathBuf, String>,
     },
     /// Emitted when WS startup `cmd 510/511` reports `queueStatus.*.evict == 1` (offline queue overflow).

@@ -12,7 +12,7 @@
 //! - Clean `NIM_DELETE` removal on drop so no ghost tray icon remains after exit
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -25,6 +25,7 @@ const WM_ACTIVATE_EXISTING: u32 = WM_APP + 3;
 const WM_UPDATE_TIP: u32 = WM_APP + 4;
 const WM_PREPARE_UPDATE: u32 = WM_APP + 5;
 const WM_UPDATE_BADGE: u32 = WM_APP + 6;
+const WM_UPDATE_TASKBAR_BADGE: u32 = WM_APP + 7;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
@@ -229,6 +230,41 @@ const MB_ICONASTERISK: u32 = 0x0000_0040;
 extern "system" {
     fn Shell_NotifyIconW(dw_message: u32, lp_data: *mut NotifyIconDataW) -> i32;
 }
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const GuidCom,
+        p_unk_outer: *mut c_void,
+        dw_cls_context: u32,
+        riid: *const GuidCom,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+}
+
+#[repr(C)]
+struct GuidCom {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const CLSID_TASKBAR_LIST: GuidCom = GuidCom {
+    data1: 0x56FD_F344,
+    data2: 0xFD6D,
+    data3: 0x11D0,
+    data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+};
+
+const IID_ITASKBAR_LIST3: GuidCom = GuidCom {
+    data1: 0xEA1A_FB91,
+    data2: 0x9E28,
+    data3: 0x4B86,
+    data4: [0x90, 0xE9, 0x9E, 0x9F, 0x8A, 0x5E, 0xEF, 0xAF],
+};
 
 /// RAII guard holding ownership of the Win32 per-user named mutex on the main thread.
 /// Releasing and closing the handle on `Drop` (or OS termination) frees the single-instance lock.
@@ -683,6 +719,7 @@ static TRAY_HICON: AtomicUsize = AtomicUsize::new(0);
 static TRAY_BASE_HICON: AtomicUsize = AtomicUsize::new(0);
 static TRAY_UNREAD_HICON: AtomicUsize = AtomicUsize::new(0);
 static TRAY_BADGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TASKBAR_UNREAD_COUNT: AtomicI32 = AtomicI32::new(-1);
 static FORCE_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` if the user clicked "Thoát hẳn" in the System Tray menu
@@ -756,6 +793,84 @@ pub fn update_tray_unread(has_unread: bool) {
         unsafe {
             let _ = PostMessageW(hwnd_raw as *mut c_void, WM_UPDATE_BADGE, 0, 0);
         }
+    }
+}
+
+/// Updates the Windows taskbar button overlay badge (`ITaskbarList3::SetOverlayIcon`)
+/// with the current unread count (`0` clears the overlay icon).
+pub fn update_taskbar_unread_badge(unread: i32) {
+    let clamped = unread.max(0);
+    let prev = TASKBAR_UNREAD_COUNT.swap(clamped, Ordering::AcqRel);
+    if prev == clamped {
+        return;
+    }
+    let hwnd_raw = TRAY_HWND.load(Ordering::Relaxed);
+    if hwnd_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(hwnd_raw as *mut c_void, WM_UPDATE_TASKBAR_BADGE, clamped as usize, 0);
+        }
+    }
+}
+
+/// Applies an unread overlay `HICON` onto the current process's main window via `ITaskbarList3`.
+unsafe fn apply_taskbar_overlay_on_tray_thread(tray_hwnd: *mut c_void, unread: i32) {
+    let mut search = MainWindowSearch {
+        target_pid: GetCurrentProcessId(),
+        tray_hwnd,
+        found_hwnd: std::ptr::null_mut(),
+    };
+    let _ = EnumWindows(
+        enum_main_window_proc,
+        (&mut search as *mut MainWindowSearch) as isize,
+    );
+    let main_hwnd = search.found_hwnd;
+    if main_hwnd.is_null() || IsWindow(main_hwnd) == 0 {
+        return;
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+    let need_uninit = hr_init == 0 || hr_init == 1;
+
+    let mut tbl_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = CoCreateInstance(
+        &CLSID_TASKBAR_LIST,
+        std::ptr::null_mut(),
+        CLSCTX_INPROC_SERVER,
+        &IID_ITASKBAR_LIST3,
+        &mut tbl_ptr,
+    );
+    if hr >= 0 && !tbl_ptr.is_null() {
+        let vtbl = *(tbl_ptr as *const *const *const c_void);
+        let hr_init_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(3));
+        let set_overlay_fn: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *const u16,
+        ) -> i32 = std::mem::transmute(*vtbl.add(18));
+        let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+
+        if hr_init_fn(tbl_ptr) >= 0 {
+            if unread > 0 {
+                let hicon = crate::zalo_icon::create_unread_badge_hicon(unread);
+                let tip = to_wide(&format!("{unread} tin nhắn chưa đọc"));
+                let _ = set_overlay_fn(tbl_ptr, main_hwnd, hicon, tip.as_ptr());
+                if !hicon.is_null() {
+                    let _ = DestroyIcon(hicon);
+                }
+            } else {
+                let _ = set_overlay_fn(tbl_ptr, main_hwnd, std::ptr::null_mut(), std::ptr::null());
+            }
+        }
+        let _ = release_fn(tbl_ptr);
+    }
+
+    if need_uninit {
+        CoUninitialize();
     }
 }
 
@@ -981,6 +1096,11 @@ unsafe extern "system" fn tray_wnd_proc(
                 nid.h_icon = next_hicon;
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
             }
+            0
+        }
+        WM_UPDATE_TASKBAR_BADGE => {
+            let cnt = TASKBAR_UNREAD_COUNT.load(Ordering::Acquire).max(0);
+            apply_taskbar_overlay_on_tray_thread(hwnd, cnt);
             0
         }
         WM_ACTIVATE_EXISTING => {

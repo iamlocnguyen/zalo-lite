@@ -61,6 +61,8 @@ pub enum Icon {
     VolumeOn,
     VolumeOff,
     Lock,
+    RotateLeft,
+    RotateRight,
 }
 
 /// Paints a crisp vector icon centered at `center` within a square of side `size`.
@@ -486,6 +488,26 @@ pub fn paint_icon(
             painter.line_segment([p(-2.6, -3.2), p(0.0, -4.8)], stroke);
             painter.line_segment([p(0.0, -4.8), p(2.6, -3.2)], stroke);
             painter.line_segment([p(2.6, -3.2), p(2.6, -0.5)], stroke);
+        }
+        Icon::RotateLeft => {
+            painter.line_segment([p(-4.5, -1.0), p(-2.0, -4.5)], stroke);
+            painter.line_segment([p(-2.0, -4.5), p(3.0, -4.5)], stroke);
+            painter.line_segment([p(3.0, -4.5), p(5.0, -1.0)], stroke);
+            painter.line_segment([p(5.0, -1.0), p(4.5, 3.5)], stroke);
+            painter.line_segment([p(4.5, 3.5), p(0.0, 5.0)], stroke);
+            painter.line_segment([p(0.0, 5.0), p(-4.0, 3.5)], stroke);
+            painter.line_segment([p(-4.5, -1.0), p(-6.2, -3.2)], stroke);
+            painter.line_segment([p(-4.5, -1.0), p(-1.8, -1.2)], stroke);
+        }
+        Icon::RotateRight => {
+            painter.line_segment([p(4.5, -1.0), p(2.0, -4.5)], stroke);
+            painter.line_segment([p(2.0, -4.5), p(-3.0, -4.5)], stroke);
+            painter.line_segment([p(-3.0, -4.5), p(-5.0, -1.0)], stroke);
+            painter.line_segment([p(-5.0, -1.0), p(-4.5, 3.5)], stroke);
+            painter.line_segment([p(-4.5, 3.5), p(0.0, 5.0)], stroke);
+            painter.line_segment([p(0.0, 5.0), p(4.0, 3.5)], stroke);
+            painter.line_segment([p(4.5, -1.0), p(6.2, -3.2)], stroke);
+            painter.line_segment([p(4.5, -1.0), p(1.8, -1.2)], stroke);
         }
     }
 }

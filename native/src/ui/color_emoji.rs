@@ -1,12 +1,15 @@
 //! Pure-Rust OpenType `COLRv0` + `CPAL` + `GSUB` + `glyf` color emoji rasterizer & LRU texture cache.
 //! Enables crisp full-color Windows 11 / Zalo PC emojis (`❤️`, `👍`, `😆`, ZWJ sequences, skin tones)
-//! inside `egui_software_backend` with zero external crates and `< 1 MB` cached texture memory.
+//! inside `egui_software_backend` with zero external crates.
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use egui;
 
-const MAX_EMOJI_TEX_CACHE: usize = 192;
+const MAX_EMOJI_TEX_CACHE: usize = 512;
 const MAX_COMPOUND_DEPTH: usize = 8;
 
 /// Extracts a complete Unicode emoji cluster from the beginning of `s`, if present.
@@ -92,8 +95,29 @@ fn is_regional_indicator(c: char) -> bool {
 }
 
 /// Installs the parsed `COLRv0` font into `ctx` temp data for UI modules to query.
+///
+/// Retains the provided `font_bytes` in memory; prefer [`install_from_path`] for large system fonts.
+#[allow(dead_code)]
 pub fn install(ctx: &egui::Context, font_bytes: Vec<u8>) {
-    if let Some(parsed) = ParsedColrFont::parse(font_bytes) {
+    if let Some(parsed) = ParsedColrFont::parse_owned(font_bytes) {
+        let engine = Arc::new(Mutex::new(ColorEmojiEngine {
+            font: parsed,
+            tex_cache: HashMap::new(),
+            tex_lru: VecDeque::new(),
+        }));
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("zalo_color_emoji_engine"), engine);
+        });
+    }
+}
+
+/// Parses `COLRv0`/`CPAL` metadata from `path` on disk and drops the raw font buffer immediately,
+/// reading individual glyph outlines from disk on cache miss to save ~12+ MB of permanent RAM.
+pub fn install_from_path(ctx: &egui::Context, path: &Path) {
+    let Ok(font_bytes) = std::fs::read(path) else {
+        return;
+    };
+    if let Some(parsed) = ParsedColrFont::parse_disk(&font_bytes, path.to_path_buf()) {
         let engine = Arc::new(Mutex::new(ColorEmojiEngine {
             font: parsed,
             tex_cache: HashMap::new(),
@@ -111,7 +135,9 @@ pub fn clear_textures(ctx: &egui::Context) {
     if let Some(eng_arc) = eng_opt {
         if let Ok(mut eng) = eng_arc.lock() {
             eng.tex_cache.clear();
+            eng.tex_cache.shrink_to_fit();
             eng.tex_lru.clear();
+            eng.tex_lru.shrink_to_fit();
         }
     }
 }
@@ -158,7 +184,7 @@ pub fn paint_emoji_at(
 
 /// Self-check helper verifying that `font_bytes` parses `COLRv0`/`CPAL` and rasterizes `"❤️"` to non-empty RGBA pixels.
 pub fn self_check_colr_rasterize(font_bytes: &[u8]) -> Result<(), String> {
-    let parsed = ParsedColrFont::parse(font_bytes.to_vec())
+    let parsed = ParsedColrFont::parse_owned(font_bytes.to_vec())
         .ok_or_else(|| "Không parse được bảng COLR/CPAL của font emoji".to_string())?;
     let rgba = parsed
         .rasterize_cluster("❤️", 24)
@@ -205,12 +231,17 @@ impl ColorEmojiEngine {
     }
 }
 
+enum GlyphByteSource {
+    /// Streams only requested glyph byte ranges from disk on cache miss (zero retained TTF buffer).
+    Disk(PathBuf),
+    /// Retains an in-memory TTF slice (used by headless `--self-check`).
+    Owned(Vec<u8>),
+}
+
 struct ParsedColrFont {
-    data: Vec<u8>,
-    index_to_loc_fmt: i16,
-    num_glyphs: u16,
-    loca_off: usize,
+    source: GlyphByteSource,
     glyf_off: usize,
+    loca_offsets: Vec<u32>,
     cmap: HashMap<u32, u16>,
     ligatures: HashMap<Vec<u16>, u16>,
     colr_base: HashMap<u16, (u16, u16)>,
@@ -219,11 +250,22 @@ struct ParsedColrFont {
 }
 
 impl ParsedColrFont {
-    fn parse(data: Vec<u8>) -> Option<Self> {
+    fn parse_owned(data: Vec<u8>) -> Option<Self> {
+        Self::parse_inner(&data, GlyphByteSource::Owned(Vec::new())).map(|mut parsed| {
+            parsed.source = GlyphByteSource::Owned(data);
+            parsed
+        })
+    }
+
+    fn parse_disk(data: &[u8], path: PathBuf) -> Option<Self> {
+        Self::parse_inner(data, GlyphByteSource::Disk(path))
+    }
+
+    fn parse_inner(data: &[u8], source: GlyphByteSource) -> Option<Self> {
         if data.len() < 12 {
             return None;
         }
-        let num_tables = read_u16(&data, 4)? as usize;
+        let num_tables = read_u16(data, 4)? as usize;
         let mut tables: HashMap<[u8; 4], (usize, usize)> = HashMap::new();
         for i in 0..num_tables {
             let off = 12 + i * 16;
@@ -231,8 +273,8 @@ impl ParsedColrFont {
                 break;
             }
             let tag = [data[off], data[off + 1], data[off + 2], data[off + 3]];
-            let t_off = read_u32(&data, off + 8)? as usize;
-            let t_len = read_u32(&data, off + 12)? as usize;
+            let t_off = read_u32(data, off + 8)? as usize;
+            let t_len = read_u32(data, off + 12)? as usize;
             if t_off.saturating_add(t_len) <= data.len() {
                 tables.insert(tag, (t_off, t_len));
             }
@@ -241,28 +283,37 @@ impl ParsedColrFont {
         let &(head_off, _) = tables.get(b"head")?;
         let &(maxp_off, _) = tables.get(b"maxp")?;
         let &(loca_off, _) = tables.get(b"loca")?;
-        let &(glyf_off, _) = tables.get(b"glyf")?;
+        let &(glyf_off, glyf_len) = tables.get(b"glyf")?;
         let &(cmap_off, _) = tables.get(b"cmap")?;
         let &(colr_off, _) = tables.get(b"COLR")?;
         let &(cpal_off, _) = tables.get(b"CPAL")?;
 
-        let index_to_loc_fmt = read_i16(&data, head_off + 50)?;
-        let num_glyphs = read_u16(&data, maxp_off + 4)?;
-        let cmap = parse_cmap(&data, cmap_off);
+        let index_to_loc_fmt = read_i16(data, head_off + 50)?;
+        let num_glyphs = read_u16(data, maxp_off + 4)? as usize;
+        let mut loca_offsets = Vec::with_capacity(num_glyphs + 1);
+        for idx in 0..=num_glyphs {
+            let val = if index_to_loc_fmt == 0 {
+                read_u16(data, loca_off + idx * 2).map(|v| u32::from(v) * 2)
+            } else {
+                read_u32(data, loca_off + idx * 4)
+            }?;
+            loca_offsets.push(val.min(glyf_len as u32));
+        }
+        let cmap = parse_cmap(data, cmap_off);
         if cmap.is_empty() {
             return None;
         }
 
         let ligatures = tables
             .get(b"GSUB")
-            .map(|&(gsub_off, _)| parse_gsub_ligatures(&data, gsub_off))
+            .map(|&(gsub_off, _)| parse_gsub_ligatures(data, gsub_off))
             .unwrap_or_default();
 
         // Parse COLR v0 base records and layer records (present in both COLR v0 and COLR v1 Windows fonts).
-        let num_base = read_u16(&data, colr_off + 2)? as usize;
-        let base_rel = read_u32(&data, colr_off + 4)? as usize;
-        let layer_rel = read_u32(&data, colr_off + 8)? as usize;
-        let num_layer = read_u16(&data, colr_off + 12)? as usize;
+        let num_base = read_u16(data, colr_off + 2)? as usize;
+        let base_rel = read_u32(data, colr_off + 4)? as usize;
+        let layer_rel = read_u32(data, colr_off + 8)? as usize;
+        let num_layer = read_u16(data, colr_off + 12)? as usize;
 
         let mut colr_base = HashMap::with_capacity(num_base);
         let base_abs = colr_off + base_rel;
@@ -271,9 +322,9 @@ impl ParsedColrFont {
             if rec + 6 > data.len() {
                 break;
             }
-            let gid = read_u16(&data, rec)?;
-            let first_layer = read_u16(&data, rec + 2)?;
-            let n_layers = read_u16(&data, rec + 4)?;
+            let gid = read_u16(data, rec)?;
+            let first_layer = read_u16(data, rec + 2)?;
+            let n_layers = read_u16(data, rec + 4)?;
             colr_base.insert(gid, (first_layer, n_layers));
         }
 
@@ -284,14 +335,14 @@ impl ParsedColrFont {
             if rec + 4 > data.len() {
                 break;
             }
-            let gid = read_u16(&data, rec)?;
-            let pal_idx = read_u16(&data, rec + 2)?;
+            let gid = read_u16(data, rec)?;
+            let pal_idx = read_u16(data, rec + 2)?;
             colr_layers.push((gid, pal_idx));
         }
 
         // Parse CPAL palette 0 colors (BGRA in TTF -> RGBA).
-        let num_color_records = read_u16(&data, cpal_off + 6)? as usize;
-        let colors_rel = read_u32(&data, cpal_off + 8)? as usize;
+        let num_color_records = read_u16(data, cpal_off + 6)? as usize;
+        let colors_rel = read_u32(data, cpal_off + 8)? as usize;
         let colors_abs = cpal_off + colors_rel;
         let mut cpal_colors = Vec::with_capacity(num_color_records);
         for i in 0..num_color_records {
@@ -307,11 +358,9 @@ impl ParsedColrFont {
         }
 
         Some(Self {
-            data,
-            index_to_loc_fmt,
-            num_glyphs,
-            loca_off,
+            source,
             glyf_off,
+            loca_offsets,
             cmap,
             ligatures,
             colr_base,
@@ -362,6 +411,11 @@ impl ParsedColrFont {
         let mut max_x = f32::MIN;
         let mut max_y = f32::MIN;
 
+        let mut file_handle = match &self.source {
+            GlyphByteSource::Disk(path) => File::open(path).ok(),
+            GlyphByteSource::Owned(_) => None,
+        };
+        let mut scratch = Vec::new();
         let mut layer_contours = Vec::with_capacity(layers.len());
         for &(lgid, pal_idx) in layers {
             let color = if pal_idx == 0xFFFF {
@@ -369,7 +423,13 @@ impl ParsedColrFont {
             } else {
                 *self.cpal_colors.get(pal_idx as usize)?
             };
-            let contours = self.extract_glyph_contours(lgid, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0);
+            let contours = self.extract_glyph_contours(
+                lgid,
+                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                0,
+                &mut file_handle,
+                &mut scratch,
+            );
             for c in &contours {
                 for &(x, y) in c {
                     min_x = min_x.min(x);
@@ -432,25 +492,36 @@ impl ParsedColrFont {
     }
 
     fn glyph_byte_range(&self, gid: u16) -> Option<(usize, usize)> {
-        if gid >= self.num_glyphs {
-            return None;
-        }
         let idx = gid as usize;
-        let (s, e) = if self.index_to_loc_fmt == 0 {
-            let a = read_u16(&self.data, self.loca_off + idx * 2)? as usize * 2;
-            let b = read_u16(&self.data, self.loca_off + (idx + 1) * 2)? as usize * 2;
-            (a, b)
-        } else {
-            let a = read_u32(&self.data, self.loca_off + idx * 4)? as usize;
-            let b = read_u32(&self.data, self.loca_off + (idx + 1) * 4)? as usize;
-            (a, b)
-        };
+        let s = *self.loca_offsets.get(idx)? as usize;
+        let e = *self.loca_offsets.get(idx + 1)? as usize;
         if s >= e {
             return None;
         }
-        let start = self.glyf_off + s;
-        let end = self.glyf_off + e;
-        (end <= self.data.len()).then_some((start, end))
+        Some((self.glyf_off + s, self.glyf_off + e))
+    }
+
+    fn read_glyph_slice<'a>(
+        &'a self,
+        gid: u16,
+        file_handle: &mut Option<File>,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<&'a [u8]> {
+        let (start, end) = self.glyph_byte_range(gid)?;
+        let len = end.checked_sub(start)?;
+        if len == 0 || len > 512 * 1024 {
+            return None;
+        }
+        match &self.source {
+            GlyphByteSource::Owned(data) => data.get(start..end),
+            GlyphByteSource::Disk(_) => {
+                let file = file_handle.as_mut()?;
+                file.seek(SeekFrom::Start(start as u64)).ok()?;
+                scratch.resize(len, 0);
+                file.read_exact(scratch).ok()?;
+                Some(scratch.as_slice())
+            }
+        }
     }
 
     fn extract_glyph_contours(
@@ -458,172 +529,73 @@ impl ParsedColrFont {
         gid: u16,
         xf: [f32; 6], // [a, b, c, d, tx, ty]
         depth: usize,
+        file_handle: &mut Option<File>,
+        scratch: &mut Vec<u8>,
     ) -> Vec<Vec<(f32, f32)>> {
         if depth > MAX_COMPOUND_DEPTH {
             return Vec::new();
         }
-        let Some((g_start, g_end)) = self.glyph_byte_range(gid) else {
+        let Some(g_slice) = self.read_glyph_slice(gid, file_handle, scratch) else {
             return Vec::new();
         };
-        if g_start + 10 > g_end {
+        if g_slice.len() < 10 {
             return Vec::new();
         }
-        let num_contours = read_i16(&self.data, g_start).unwrap_or(0);
+        let num_contours = read_i16(g_slice, 0).unwrap_or(0);
         if num_contours > 0 {
-            self.extract_simple_contours(g_start, g_end, num_contours as usize, xf)
+            extract_simple_contours(g_slice, num_contours as usize, xf)
         } else if num_contours < 0 {
-            self.extract_compound_contours(g_start + 10, g_end, xf, depth)
+            let owned_slice = g_slice.to_vec();
+            self.extract_compound_contours(&owned_slice[10..], xf, depth, file_handle, scratch)
         } else {
             Vec::new()
         }
     }
 
-    fn extract_simple_contours(
-        &self,
-        g_start: usize,
-        g_end: usize,
-        num_contours: usize,
-        xf: [f32; 6],
-    ) -> Vec<Vec<(f32, f32)>> {
-        let mut cur = g_start + 10;
-        let mut end_pts = Vec::with_capacity(num_contours);
-        for _ in 0..num_contours {
-            let Some(ep) = read_u16(&self.data, cur) else {
-                return Vec::new();
-            };
-            end_pts.push(ep as usize);
-            cur += 2;
-        }
-        let total_pts = end_pts.last().copied().map(|v| v + 1).unwrap_or(0);
-        if total_pts == 0 || total_pts > 4096 {
-            return Vec::new();
-        }
-        let Some(instr_len) = read_u16(&self.data, cur) else {
-            return Vec::new();
-        };
-        cur += 2 + instr_len as usize;
-        if cur >= g_end {
-            return Vec::new();
-        }
-
-        let mut flags = Vec::with_capacity(total_pts);
-        while flags.len() < total_pts && cur < g_end {
-            let f = self.data[cur];
-            cur += 1;
-            flags.push(f);
-            if (f & 0x08) != 0 && cur < g_end {
-                let rep = self.data[cur] as usize;
-                cur += 1;
-                for _ in 0..rep.min(total_pts - flags.len()) {
-                    flags.push(f);
-                }
-            }
-        }
-        if flags.len() != total_pts {
-            return Vec::new();
-        }
-
-        let mut xs = Vec::with_capacity(total_pts);
-        let mut x = 0i32;
-        for &f in &flags {
-            let dx = if (f & 0x02) != 0 {
-                if cur >= g_end { return Vec::new(); }
-                let v = i32::from(self.data[cur]);
-                cur += 1;
-                if (f & 0x10) != 0 { v } else { -v }
-            } else if (f & 0x10) != 0 {
-                0
-            } else {
-                let v = i32::from(read_i16(&self.data, cur).unwrap_or(0));
-                cur += 2;
-                v
-            };
-            x += dx;
-            xs.push(x as f32);
-        }
-
-        let mut ys = Vec::with_capacity(total_pts);
-        let mut y = 0i32;
-        for &f in &flags {
-            let dy = if (f & 0x04) != 0 {
-                if cur >= g_end { return Vec::new(); }
-                let v = i32::from(self.data[cur]);
-                cur += 1;
-                if (f & 0x20) != 0 { v } else { -v }
-            } else if (f & 0x20) != 0 {
-                0
-            } else {
-                let v = i32::from(read_i16(&self.data, cur).unwrap_or(0));
-                cur += 2;
-                v
-            };
-            y += dy;
-            ys.push(y as f32);
-        }
-
-        let mut out = Vec::with_capacity(num_contours);
-        let mut start = 0usize;
-        for end in end_pts {
-            if end < start || end >= total_pts {
-                break;
-            }
-            let raw_pts: Vec<(f32, f32, bool)> = (start..=end)
-                .map(|idx| {
-                    let px = xf[0] * xs[idx] + xf[2] * ys[idx] + xf[4];
-                    let py = xf[1] * xs[idx] + xf[3] * ys[idx] + xf[5];
-                    (px, py, (flags[idx] & 0x01) != 0)
-                })
-                .collect();
-            let poly = flatten_ttf_contour(&raw_pts);
-            if poly.len() >= 3 {
-                out.push(poly);
-            }
-            start = end + 1;
-        }
-        out
-    }
-
     fn extract_compound_contours(
         &self,
-        mut cur: usize,
-        g_end: usize,
+        comp_bytes: &[u8],
         parent_xf: [f32; 6],
         depth: usize,
+        file_handle: &mut Option<File>,
+        scratch: &mut Vec<u8>,
     ) -> Vec<Vec<(f32, f32)>> {
         let mut out = Vec::new();
+        let mut cur = 0usize;
+        let g_end = comp_bytes.len();
         while cur + 4 <= g_end {
-            let Some(flags) = read_u16(&self.data, cur) else { break };
-            let Some(comp_gid) = read_u16(&self.data, cur + 2) else { break };
+            let Some(flags) = read_u16(comp_bytes, cur) else { break };
+            let Some(comp_gid) = read_u16(comp_bytes, cur + 2) else { break };
             cur += 4;
 
             let (arg1, arg2) = if (flags & 0x0001) != 0 {
-                let a1 = read_i16(&self.data, cur).unwrap_or(0) as f32;
-                let a2 = read_i16(&self.data, cur + 2).unwrap_or(0) as f32;
+                let a1 = read_i16(comp_bytes, cur).unwrap_or(0) as f32;
+                let a2 = read_i16(comp_bytes, cur + 2).unwrap_or(0) as f32;
                 cur += 4;
                 (a1, a2)
             } else {
                 if cur + 2 > g_end { break; }
-                let a1 = (self.data[cur] as i8) as f32;
-                let a2 = (self.data[cur + 1] as i8) as f32;
+                let a1 = (comp_bytes[cur] as i8) as f32;
+                let a2 = (comp_bytes[cur + 1] as i8) as f32;
                 cur += 2;
                 (a1, a2)
             };
 
             let (mut a, mut b, mut c, mut d) = (1.0f32, 0.0f32, 0.0f32, 1.0f32);
             if (flags & 0x0008) != 0 {
-                let s = f2dot14(read_i16(&self.data, cur).unwrap_or(0x4000));
+                let s = f2dot14(read_i16(comp_bytes, cur).unwrap_or(0x4000));
                 cur += 2;
                 a = s;
                 d = s;
             } else if (flags & 0x0040) != 0 {
-                a = f2dot14(read_i16(&self.data, cur).unwrap_or(0x4000));
-                d = f2dot14(read_i16(&self.data, cur + 2).unwrap_or(0x4000));
+                a = f2dot14(read_i16(comp_bytes, cur).unwrap_or(0x4000));
+                d = f2dot14(read_i16(comp_bytes, cur + 2).unwrap_or(0x4000));
                 cur += 4;
             } else if (flags & 0x0080) != 0 {
-                a = f2dot14(read_i16(&self.data, cur).unwrap_or(0x4000));
-                b = f2dot14(read_i16(&self.data, cur + 2).unwrap_or(0));
-                c = f2dot14(read_i16(&self.data, cur + 4).unwrap_or(0));
-                d = f2dot14(read_i16(&self.data, cur + 6).unwrap_or(0x4000));
+                a = f2dot14(read_i16(comp_bytes, cur).unwrap_or(0x4000));
+                b = f2dot14(read_i16(comp_bytes, cur + 2).unwrap_or(0));
+                c = f2dot14(read_i16(comp_bytes, cur + 4).unwrap_or(0));
+                d = f2dot14(read_i16(comp_bytes, cur + 6).unwrap_or(0x4000));
                 cur += 8;
             }
 
@@ -641,7 +613,7 @@ impl ParsedColrFont {
                 parent_xf[0] * tx + parent_xf[2] * ty + parent_xf[4],
                 parent_xf[1] * tx + parent_xf[3] * ty + parent_xf[5],
             ];
-            out.extend(self.extract_glyph_contours(comp_gid, combined, depth + 1));
+            out.extend(self.extract_glyph_contours(comp_gid, combined, depth + 1, file_handle, scratch));
 
             if (flags & 0x0020) == 0 {
                 break;
@@ -649,6 +621,110 @@ impl ParsedColrFont {
         }
         out
     }
+}
+
+fn extract_simple_contours(
+    g_slice: &[u8],
+    num_contours: usize,
+    xf: [f32; 6],
+) -> Vec<Vec<(f32, f32)>> {
+    let g_end = g_slice.len();
+    let mut cur = 10usize;
+    let mut end_pts = Vec::with_capacity(num_contours);
+    for _ in 0..num_contours {
+        let Some(ep) = read_u16(g_slice, cur) else {
+            return Vec::new();
+        };
+        end_pts.push(ep as usize);
+        cur += 2;
+    }
+    let total_pts = end_pts.last().copied().map(|v| v + 1).unwrap_or(0);
+    if total_pts == 0 || total_pts > 4096 {
+        return Vec::new();
+    }
+    let Some(instr_len) = read_u16(g_slice, cur) else {
+        return Vec::new();
+    };
+    cur += 2 + instr_len as usize;
+    if cur >= g_end {
+        return Vec::new();
+    }
+
+    let mut flags = Vec::with_capacity(total_pts);
+    while flags.len() < total_pts && cur < g_end {
+        let f = g_slice[cur];
+        cur += 1;
+        flags.push(f);
+        if (f & 0x08) != 0 && cur < g_end {
+            let rep = g_slice[cur] as usize;
+            cur += 1;
+            for _ in 0..rep.min(total_pts - flags.len()) {
+                flags.push(f);
+            }
+        }
+    }
+    if flags.len() != total_pts {
+        return Vec::new();
+    }
+
+    let mut xs = Vec::with_capacity(total_pts);
+    let mut x = 0i32;
+    for &f in &flags {
+        let dx = if (f & 0x02) != 0 {
+            if cur >= g_end { return Vec::new(); }
+            let v = i32::from(g_slice[cur]);
+            cur += 1;
+            if (f & 0x10) != 0 { v } else { -v }
+        } else if (f & 0x10) != 0 {
+            0
+        } else {
+            let v = i32::from(read_i16(g_slice, cur).unwrap_or(0));
+            cur += 2;
+            v
+        };
+        x += dx;
+        xs.push(x as f32);
+    }
+
+    let mut ys = Vec::with_capacity(total_pts);
+    let mut y = 0i32;
+    for &f in &flags {
+        let dy = if (f & 0x04) != 0 {
+            if cur >= g_end { return Vec::new(); }
+            let v = i32::from(g_slice[cur]);
+            cur += 1;
+            if (f & 0x20) != 0 { v } else { -v }
+        } else if (f & 0x20) != 0 {
+            0
+        } else {
+            let v = i32::from(read_i16(g_slice, cur).unwrap_or(0));
+            cur += 2;
+            v
+        };
+        y += dy;
+        ys.push(y as f32);
+    }
+
+    let mut out = Vec::with_capacity(num_contours);
+    let mut start = 0usize;
+    for end in end_pts {
+        if end < start || end >= total_pts {
+            break;
+        }
+        let raw_pts: Vec<(f32, f32, bool)> = (start..=end)
+            .map(|idx| {
+                let px = xf[0] * xs[idx] + xf[2] * ys[idx] + xf[4];
+                let py = xf[1] * xs[idx] + xf[3] * ys[idx] + xf[5];
+                (px, py, (flags[idx] & 0x01) != 0)
+            })
+            .collect();
+        let poly = flatten_ttf_contour(&raw_pts);
+        if poly.len() >= 3 {
+            out.push(poly);
+        }
+        start = end + 1;
+    }
+    out
 }
 
 fn flatten_ttf_contour(pts: &[(f32, f32, bool)]) -> Vec<(f32, f32)> {

@@ -95,6 +95,8 @@ pub fn update_tray_tooltip(_tip: &str) {}
 
 pub fn update_tray_unread(_has_unread: bool) {}
 
+pub fn update_taskbar_unread_badge(_unread: i32) {}
+
 pub fn flash_main_window() {}
 
 fn escape_applescript(input: &str) -> String {

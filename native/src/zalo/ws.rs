@@ -1152,9 +1152,42 @@ fn handle_binary_frame(
                             }
                             ctx.request_repaint();
                         }
-                    } else if matches!(act_type, "friend" | "friend_request" | "profile" | "my_settings" | "pin" | "conversation") {
+                    } else if matches!(act_type, "friend" | "friend_request" | "profile" | "my_settings" | "pin" | "pin_msg" | "conversation") {
                         let _ = ui_tx.send(UiEvent::ContactsSynced);
+                        if matches!(act_type, "pin" | "pin_msg") {
+                            if let Some(gid) = value_to_string(
+                                ctrl.pointer("/content/data/gid")
+                                    .or_else(|| ctrl.pointer("/content/data/groupId"))
+                                    .or_else(|| ctrl.pointer("/content/gid")),
+                            )
+                            .filter(|s| !s.is_empty())
+                            {
+                                let _ = ui_tx.send(UiEvent::GroupBoardChanged { group_id: gid });
+                            }
+                        }
                         ctx.request_repaint();
+                    } else if matches!(act_type, "undo" | "recall" | "delete") {
+                        if let Some(target_id) = value_to_string(
+                            ctrl.pointer("/content/data/globalMsgId")
+                                .or_else(|| ctrl.pointer("/content/data/gMsgID"))
+                                .or_else(|| ctrl.pointer("/content/globalMsgId")),
+                        )
+                        .filter(|s| !s.is_empty() && s != "0")
+                        {
+                            if let Ok(db) = store.lock() {
+                                let _ = db.mark_message_deleted(&session.uid, &target_id);
+                            }
+                            let _ = ui_tx.send(UiEvent::Undo {
+                                global_msg_id: target_id,
+                            });
+                            ctx.request_repaint();
+                        }
+                    } else if !act_type.is_empty() {
+                        let act = ctrl
+                            .pointer("/content/act")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        ws_log_error(&format!("unhandled cmd=601 act_type={act_type} act={act}"));
                     }
                 }
             }
@@ -1219,14 +1252,25 @@ fn handle_binary_frame(
                     continue;
                 }
                 let act_kind = act.get("act").and_then(|v| v.as_str()).unwrap_or("");
-                let raw = act.get("data").and_then(|v| v.as_str()).unwrap_or("");
-                let wrapped = format!("{{{raw}}}");
-                if let Ok(d) = serde_json::from_str::<Value>(&wrapped) {
+                let parsed_data = match act.get("data") {
+                    Some(Value::Object(_)) => act.get("data").cloned(),
+                    Some(Value::String(raw)) => {
+                        let trimmed = raw.trim();
+                        let json_str = if trimmed.starts_with('{') {
+                            trimmed.to_string()
+                        } else {
+                            format!("{{{trimmed}}}")
+                        };
+                        serde_json::from_str::<Value>(&json_str).ok()
+                    }
+                    _ => None,
+                };
+                if let Some(d) = parsed_data {
                     let is_group = act_kind == "gtyping";
                     let thread_id = if is_group {
-                        value_to_string(d.get("gid")).unwrap_or_default()
+                        value_to_string(d.get("gid").or_else(|| d.get("groupId"))).unwrap_or_default()
                     } else {
-                        value_to_string(d.get("uid")).unwrap_or_default()
+                        value_to_string(d.get("uid").or_else(|| d.get("userId"))).unwrap_or_default()
                     };
                     if !thread_id.is_empty() {
                         let _ = ui_tx.send(UiEvent::Typing {
@@ -1339,8 +1383,24 @@ fn process_ws_message_list(
     let mut saved_count = 0usize;
     let mut skipped_count = 0usize;
     for raw_msg in msgs {
-        if raw_msg.pointer("/content/deleteMsg").is_some() {
-            if let Some(target_id) = value_to_string(raw_msg.pointer("/content/globalMsgId")) {
+        let mt_undo = raw_msg
+            .get("msgType")
+            .and_then(|v| v.as_str())
+            .is_some_and(|mt| mt.eq_ignore_ascii_case("chat.undo") || mt.eq_ignore_ascii_case("chat.delete"));
+        if raw_msg.pointer("/content/deleteMsg").is_some()
+            || raw_msg.pointer("/content/undoMsg").is_some()
+            || mt_undo
+        {
+            if let Some(target_id) = value_to_string(
+                raw_msg
+                    .pointer("/content/deleteMsg/globalMsgId")
+                    .or_else(|| raw_msg.pointer("/content/deleteMsg/gMsgID"))
+                    .or_else(|| raw_msg.pointer("/content/undoMsg/globalMsgId"))
+                    .or_else(|| raw_msg.pointer("/content/globalMsgId"))
+                    .or_else(|| raw_msg.pointer("/content/params/globalMsgId")),
+            )
+            .filter(|s| !s.is_empty() && s != "0")
+            {
                 if let Ok(db) = store.lock() {
                     let _ = db.mark_message_deleted(&session.uid, &target_id);
                 }
@@ -1348,8 +1408,8 @@ fn process_ws_message_list(
                     global_msg_id: target_id,
                 });
                 ctx.request_repaint();
+                continue;
             }
-            continue;
         }
         if let Some(inc) = normalize_ws_message_with_aliases(
             raw_msg,
@@ -2066,7 +2126,11 @@ fn process_clear_unreads_and_receipts(
                     &tid,
                     msg_id.as_deref(),
                     0,
-                    chrono::Utc::now().timestamp_millis(),
+                    item.get("mSTs")
+                        .or_else(|| item.get("ts"))
+                        .and_then(|v| v.as_i64())
+                        .filter(|&t| t > 0)
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
                     std::slice::from_ref(&tid),
                 ) {
                     changed = true;
@@ -2118,7 +2182,11 @@ fn process_clear_unreads_and_receipts(
                         &gid,
                         msg_id.as_deref(),
                         0,
-                        chrono::Utc::now().timestamp_millis(),
+                        item.get("mSTs")
+                            .or_else(|| item.get("ts"))
+                            .and_then(|v| v.as_i64())
+                            .filter(|&t| t > 0)
+                            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
                         &peer_uids,
                     ) {
                         changed = true;

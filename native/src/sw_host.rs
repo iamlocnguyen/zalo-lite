@@ -49,7 +49,7 @@ pub trait SwApp {
     fn is_hidden_to_tray(&self) -> bool;
 
     /// Releases transient UI caches and trims memory when entering the System Tray.
-    fn release_hidden_resources(&mut self);
+    fn release_hidden_resources(&mut self, ctx: &egui::Context);
 
     /// Reloads visible state from SQLite when restored from the System Tray.
     fn on_restored_from_tray(&mut self, ctx: &egui::Context);
@@ -368,7 +368,7 @@ impl<A: SwApp> SoftwareHost<A> {
             // Free the Win32 DIB surface and UI caches immediately when hidden in tray.
             self.surface = None;
             self.next_repaint_at = None;
-            self.app.release_hidden_resources();
+            self.app.release_hidden_resources(&self.egui_ctx);
             self.was_hidden = true;
             return;
         }

@@ -1133,9 +1133,23 @@ impl ZaloEngine {
         bytes: &[u8],
         caption: &str,
     ) -> Result<ChatMessage, String> {
-        self.send_image_bytes_inner(thread_type, thread_id, file_name, bytes, caption, false)
+        self.send_image_bytes_inner(thread_type, thread_id, file_name, bytes, caption, true, false)
     }
 
+    /// Uploads and sends image bytes with selectable HD/Standard quality (`hd`).
+    pub fn send_image_bytes_quiet_ex(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        file_name: &str,
+        bytes: &[u8],
+        caption: &str,
+        hd: bool,
+    ) -> Result<ChatMessage, String> {
+        self.send_image_bytes_inner(thread_type, thread_id, file_name, bytes, caption, hd, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn send_image_bytes_inner(
         &self,
         thread_type: i32,
@@ -1143,10 +1157,11 @@ impl ZaloEngine {
         file_name: &str,
         bytes: &[u8],
         caption: &str,
+        hd: bool,
         emit_incoming: bool,
     ) -> Result<ChatMessage, String> {
         let sess = self.require_session()?;
-        let (msg_id, cli_msg_id, url, thumb) = messaging::upload_and_send_image(
+        let (msg_id, cli_msg_id, url, thumb) = messaging::upload_and_send_image_ex(
             &self.http,
             &sess,
             thread_type,
@@ -1154,6 +1169,7 @@ impl ZaloEngine {
             file_name,
             bytes,
             caption,
+            hd,
         )?;
         let ts = chrono::Utc::now().timestamp_millis();
         let clean_name = api::sanitize_file_name(file_name);
@@ -1218,7 +1234,18 @@ impl ZaloEngine {
         thread_id: &str,
         file_path: &Path,
     ) -> Result<ChatMessage, String> {
-        self.send_attachment_path_inner(thread_type, thread_id, file_path, false)
+        self.send_attachment_path_inner(thread_type, thread_id, file_path, true, false)
+    }
+
+    /// Sends a local image or file path with selectable HD/Standard quality (`hd`).
+    pub fn send_attachment_path_quiet_ex(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        file_path: &Path,
+        hd: bool,
+    ) -> Result<ChatMessage, String> {
+        self.send_attachment_path_inner(thread_type, thread_id, file_path, hd, false)
     }
 
     fn send_attachment_path_inner(
@@ -1226,6 +1253,7 @@ impl ZaloEngine {
         thread_type: i32,
         thread_id: &str,
         file_path: &Path,
+        hd: bool,
         emit_incoming: bool,
     ) -> Result<ChatMessage, String> {
         let ext = file_path
@@ -1245,6 +1273,7 @@ impl ZaloEngine {
                 file_name,
                 &bytes,
                 "",
+                hd,
                 emit_incoming,
             );
         }

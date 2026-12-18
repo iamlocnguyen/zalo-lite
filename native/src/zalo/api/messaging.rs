@@ -135,7 +135,7 @@ pub fn send_text_message_with_urgency(
     Ok((msg_id, client_id.to_string()))
 }
 
-/// Uploads an image buffer (`jpg`/`png`/`webp`, ≤ 25 MB) and sends it as a photo message.
+/// Uploads an image buffer (`jpg`/`png`/`webp`, ≤ 25 MB) at HD quality and sends it as a photo message.
 pub fn upload_and_send_image(
     agent: &ureq::Agent,
     session: &ZaloSession,
@@ -145,6 +145,31 @@ pub fn upload_and_send_image(
     bytes: &[u8],
     caption: &str,
 ) -> Result<(String, String, String, String), String> {
+    upload_and_send_image_ex(
+        agent,
+        session,
+        thread_type,
+        thread_id,
+        raw_file_name,
+        bytes,
+        caption,
+        true,
+    )
+}
+
+/// Uploads an image buffer with selectable quality (`hd = true` keeps original bytes;
+/// `hd = false` downscales large photos to 1280px JPEG 82% for fast Standard sending).
+#[allow(clippy::too_many_arguments)]
+pub fn upload_and_send_image_ex(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    raw_file_name: &str,
+    bytes: &[u8],
+    caption: &str,
+    hd: bool,
+) -> Result<(String, String, String, String), String> {
     if bytes.is_empty() {
         return Err("Tệp rỗng (0 byte)".to_string());
     }
@@ -152,10 +177,35 @@ pub fn upload_and_send_image(
     if bytes.len() > max_bytes {
         return Err(format!("Tệp vượt quá giới hạn {} MB", max_bytes / (1024 * 1024)));
     }
-    let file_name = sanitize_file_name(raw_file_name);
-    let (width, height) = image::load_from_memory(bytes)
-        .map(|img| (img.width(), img.height()))
-        .unwrap_or((800, 600));
+    let mut owned_encoded: Option<Vec<u8>> = None;
+    let mut file_name = sanitize_file_name(raw_file_name);
+    let (mut width, mut height) = (800u32, 600u32);
+    if let Ok(img) = image::load_from_memory(bytes) {
+        if !hd {
+            let scaled = if img.width() > 1280 || img.height() > 1280 {
+                img.resize(1280, 1280, image::imageops::FilterType::Triangle)
+            } else {
+                img
+            };
+            width = scaled.width();
+            height = scaled.height();
+            let rgb = scaled.to_rgb8();
+            let mut jpg_buf = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_buf, 82);
+            if enc.encode_image(&rgb).is_ok() && !jpg_buf.is_empty() && jpg_buf.len() < bytes.len() {
+                owned_encoded = Some(jpg_buf);
+                let stem = file_name
+                    .rsplit_once('.')
+                    .map(|(s, _)| s)
+                    .unwrap_or(&file_name);
+                file_name = format!("{stem}.jpg");
+            }
+        } else {
+            width = img.width();
+            height = img.height();
+        }
+    }
+    let payload: &[u8] = owned_encoded.as_deref().unwrap_or(bytes);
 
     let is_group = thread_type == 1;
     // Resolve target ID before uploading chunks so missing Cloud `send2me_id` fails immediately.
@@ -164,11 +214,11 @@ pub fn upload_and_send_image(
     let scope = if is_group { "group" } else { "message" };
     let type_param = if is_group { "11" } else { "2" };
     let chunk_size = session.chunk_size_file.max(64 * 1024);
-    let total_chunk = bytes.len().div_ceil(chunk_size);
+    let total_chunk = payload.len().div_ceil(chunk_size);
     let client_id = chrono::Utc::now().timestamp_millis();
 
     let mut upload_result = Value::Null;
-    for (idx, chunk) in bytes.chunks(chunk_size).enumerate() {
+    for (idx, chunk) in payload.chunks(chunk_size).enumerate() {
         let parsed = post_upload_chunk(
             agent,
             session,
@@ -177,7 +227,7 @@ pub fn upload_and_send_image(
             is_group,
             target_id,
             &file_name,
-            bytes.len(),
+            payload.len(),
             total_chunk,
             idx + 1,
             client_id,
@@ -202,9 +252,9 @@ pub fn upload_and_send_image(
     send_params.insert("width".to_string(), json!(width));
     send_params.insert("height".to_string(), json!(height));
     send_params.insert("rawUrl".to_string(), json!(normal_url));
-    send_params.insert("hdUrl".to_string(), json!(hd_url));
+    send_params.insert("hdUrl".to_string(), json!(if hd { &hd_url } else { &normal_url }));
     send_params.insert("thumbUrl".to_string(), json!(thumb_url));
-    send_params.insert("hdSize".to_string(), json!(bytes.len().to_string()));
+    send_params.insert("hdSize".to_string(), json!(payload.len().to_string()));
     send_params.insert("zsource".to_string(), json!(-1));
     send_params.insert("ttl".to_string(), json!(0));
     send_params.insert("jcp".to_string(), json!("{\"convertible\":\"jxl\"}"));

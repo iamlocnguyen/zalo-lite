@@ -102,6 +102,8 @@ pub struct ChatFeedContext<'a> {
     pub loading_voice_msg_id: Option<&'a str>,
     pub voice_progress: Option<(u32, u32)>,
     pub voice_speed_x10: u8,
+    pub voice_waveforms: &'a HashMap<String, Vec<f32>>,
+    pub font_scale: f32,
     pub sync_in_flight: bool,
     pub loading_initial_messages: bool,
 }
@@ -165,6 +167,10 @@ pub enum ChatFeedAction {
     ToggleVoicePlay {
         msg_id: String,
         url: String,
+    },
+    SeekVoice {
+        msg_id: String,
+        ratio: f32,
     },
     CycleVoiceSpeed,
     OpenContactCard {
@@ -459,8 +465,72 @@ pub fn find_folded_match_ranges(text: &str, folded_needle: &str) -> Vec<(usize, 
     ranges
 }
 
-/// Appends `seg` into `job` while highlighting `@mention` tokens in `mention_color` and
-/// `search_folded` matches using `hit_bg`.
+/// Finds paired inline formatting spans (`*bold*` = 1, `_italic_` = 2, `~strike~` = 3)
+/// while skipping word-internal underscores (e.g. `snake_case`) and overlapping `@mention` spans.
+fn find_inline_format_spans(seg: &str, blocked: &[(usize, usize)]) -> Vec<(usize, usize, u8)> {
+    if !seg.contains('*') && !seg.contains('_') && !seg.contains('~') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let marker = bytes[i];
+        let kind = match marker {
+            b'*' => 1u8,
+            b'_' => 2u8,
+            b'~' => 3u8,
+            _ => {
+                if let Some(ch) = seg[i..].chars().next() {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+                continue;
+            }
+        };
+        let left_ok = i == 0
+            || seg[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+        let inner_start = i + 1;
+        let next_ok = inner_start < bytes.len()
+            && seg[inner_start..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace() && c != marker as char);
+        let in_blocked = blocked.iter().any(|&(bs, be)| i >= bs && i < be);
+        if left_ok && next_ok && !in_blocked {
+            if let Some(rel_end) = seg[inner_start..].find(marker as char) {
+                let close_idx = inner_start + rel_end;
+                let prev_ok = seg[inner_start..close_idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace());
+                let after_idx = close_idx + 1;
+                let right_ok = after_idx == bytes.len()
+                    || seg[after_idx..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+                let overlaps_blocked = blocked
+                    .iter()
+                    .any(|&(bs, be)| bs < after_idx && be > i);
+                if prev_ok && right_ok && !overlaps_blocked && close_idx > inner_start {
+                    out.push((inner_start, close_idx, kind));
+                    i = after_idx;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Appends `seg` into `job` while highlighting `@mention` tokens in `mention_color`,
+/// paired `*bold*`/`_italic_`/`~strike~` formatting, and `search_folded` matches using `hit_bg`.
 #[allow(clippy::too_many_arguments)]
 fn append_highlighted_segment(
     job: &mut egui::text::LayoutJob,
@@ -505,8 +575,13 @@ fn append_highlighted_segment(
     let search_ranges = search_folded
         .map(|q| find_folded_match_ranges(seg, q))
         .unwrap_or_default();
+    let format_spans = if font_id.family == egui::FontFamily::Proportional {
+        find_inline_format_spans(seg, &mention_ranges)
+    } else {
+        Vec::new()
+    };
 
-    if mention_ranges.is_empty() && search_ranges.is_empty() {
+    if mention_ranges.is_empty() && search_ranges.is_empty() && format_spans.is_empty() {
         job.append(
             seg,
             0.0,
@@ -520,7 +595,7 @@ fn append_highlighted_segment(
         return;
     }
 
-    // Merge byte boundaries for both mention styling and search highlights without allocating.
+    // Merge byte boundaries for mention styling, inline formatting, and search highlights.
     let mut cuts: Vec<usize> = vec![0, seg.len()];
     for &(s, e) in &mention_ranges {
         cuts.push(s);
@@ -530,6 +605,12 @@ fn append_highlighted_segment(
         cuts.push(s);
         cuts.push(e);
     }
+    for &(s, e, _) in &format_spans {
+        cuts.push(s.saturating_sub(1));
+        cuts.push(s);
+        cuts.push(e);
+        cuts.push((e + 1).min(seg.len()));
+    }
     cuts.sort_unstable();
     cuts.dedup();
     for win in cuts.windows(2) {
@@ -537,15 +618,44 @@ fn append_highlighted_segment(
         if s >= e {
             continue;
         }
+        // Hide the 1-byte paired `*`, `_`, or `~` delimiters when formatting is active.
+        if e == s + 1
+            && format_spans
+                .iter()
+                .any(|&(fs, fe, _)| s == fs.saturating_sub(1) || s == fe)
+        {
+            continue;
+        }
         let is_mention = mention_ranges.iter().any(|&(ms, me)| s >= ms && e <= me);
         let is_hit = search_ranges.iter().any(|&(hs, he)| s >= hs && e <= he);
+        let fmt_kind = format_spans
+            .iter()
+            .find(|&&(fs, fe, _)| s >= fs && e <= fe)
+            .map(|&(_, _, k)| k)
+            .unwrap_or(0);
+        let mut span_color = if is_mention { mention_color } else { fg };
+        let mut span_font = font_id.clone();
+        if fmt_kind == 1 && !is_mention {
+            span_font.size = (font_id.size + 0.4).min(16.0);
+            span_color = if fg.r() < 80 {
+                egui::Color32::BLACK
+            } else {
+                egui::Color32::WHITE
+            };
+        }
         job.append(
             &seg[s..e],
             0.0,
             egui::TextFormat {
-                font_id: font_id.clone(),
-                color: if is_mention { mention_color } else { fg },
+                font_id: span_font,
+                color: span_color,
                 background: if is_hit { hit_bg } else { base_bg },
+                italics: fmt_kind == 2,
+                strikethrough: if fmt_kind == 3 {
+                    egui::Stroke::new(1.1_f32, span_color)
+                } else {
+                    egui::Stroke::NONE
+                },
                 ..Default::default()
             },
         );
@@ -598,7 +708,14 @@ fn render_inline_segment(
         while offset < seg.len() {
             let rest = &seg[offset..];
             if let Some(cluster) = crate::ui::color_emoji::next_emoji_cluster(rest) {
-                let render_px = ((16.5 * ui.ctx().pixels_per_point()).round() as u16).clamp(18, 48);
+                let body_sz = ui
+                    .style()
+                    .text_styles
+                    .get(&egui::TextStyle::Body)
+                    .map(|f| f.size)
+                    .unwrap_or(13.8);
+                let em_pts = (body_sz * 1.19).clamp(13.5, 22.0);
+                let render_px = ((em_pts * ui.ctx().pixels_per_point()).round() as u16).clamp(18, 48);
                 if let Some(tex) = crate::ui::color_emoji::emoji_texture(ui.ctx(), cluster, render_px) {
                     if offset > plain_start {
                         render_inline_text_only(
@@ -610,7 +727,7 @@ fn render_inline_segment(
                         );
                     }
                     ui.add_space(1.0);
-                    ui.image((tex.id(), egui::vec2(16.5, 16.5)));
+                    ui.image((tex.id(), egui::vec2(em_pts, em_pts)));
                     ui.add_space(1.0);
                     offset += cluster.len();
                     plain_start = offset;
@@ -644,8 +761,14 @@ fn render_inline_text_only(
         return;
     }
     let mut job = egui::text::LayoutJob::default();
-    let body_font = egui::FontId::proportional(13.8);
-    let mono_font = egui::FontId::monospace(12.5);
+    let body_sz = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map(|f| f.size)
+        .unwrap_or(13.8);
+    let body_font = egui::FontId::proportional(body_sz);
+    let mono_font = egui::FontId::monospace((body_sz * 0.90).max(11.0));
     let mut rest = seg;
     while let Some(start) = rest.find('`') {
         if start > 0 {
@@ -1029,6 +1152,7 @@ pub fn render_chat_feed(
     let mut actions = Vec::new();
     let mut queued_avatars: HashSet<String> = HashSet::new();
     ui_state.visible_image_urls.clear();
+    let font_scale = crate::ui::theme::clamp_chat_font_scale(feed.font_scale);
 
     let mut close_menu_requested =
         !esc_consumed && !feed.is_modal_open && ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1418,6 +1542,7 @@ pub fn render_chat_feed(
                         latest_self_sent_id == Some(m.msg_id.as_str()),
                         img_url,
                         inner_max,
+                        font_scale,
                         feed.image_cache,
                     )
                 } else {
@@ -1596,6 +1721,10 @@ pub fn render_chat_feed(
 
                     let bubble_resp = frame
                         .show(ui, |ui| {
+                            ui.style_mut().text_styles.insert(
+                                egui::TextStyle::Body,
+                                egui::FontId::proportional(13.8 * font_scale),
+                            );
                             if m.is_self {
                                 ui.set_width(self_content_w);
                             } else {
@@ -1790,6 +1919,7 @@ pub fn render_chat_feed(
                                                 feed.loading_voice_msg_id == Some(m.msg_id.as_str()),
                                                 if is_this_playing { feed.voice_progress } else { None },
                                                 feed.voice_speed_x10,
+                                                feed.voice_waveforms.get(&m.msg_id).map(Vec::as_slice),
                                                 &mut actions,
                                             );
                                     } else if let Some(ref video) = m.rich.video {
@@ -1909,7 +2039,7 @@ pub fn render_chat_feed(
                                                 }
                                                 let img_resp = ui.add(img_widget);
                                                 if standalone_img && att_kind == "image" {
-                                                    // Paint Zalo PC "HD" pill on top-left of standalone photo.
+                                                    // Paint Zalo PC "HD" pill on top-left and HH:MM pill on bottom-right of standalone photo.
                                                     let hd_rect = egui::Rect::from_min_size(
                                                         img_resp.rect.min + egui::vec2(7.0, 7.0),
                                                         egui::vec2(26.0, 17.0),
@@ -1926,6 +2056,28 @@ pub fn render_chat_feed(
                                                         egui::FontId::proportional(10.0),
                                                         egui::Color32::WHITE,
                                                     );
+                                                    if m.ts > 0 && img_resp.rect.width() >= 76.0 {
+                                                        let ts_str = format_hhmm(m.ts);
+                                                        let ts_rect = egui::Rect::from_min_size(
+                                                            egui::pos2(
+                                                                img_resp.rect.right() - 45.0,
+                                                                img_resp.rect.bottom() - 24.0,
+                                                            ),
+                                                            egui::vec2(38.0, 17.0),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            ts_rect,
+                                                            8.5,
+                                                            egui::Color32::from_black_alpha(145),
+                                                        );
+                                                        ui.painter().text(
+                                                            ts_rect.center(),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            ts_str,
+                                                            egui::FontId::proportional(10.0),
+                                                            egui::Color32::WHITE,
+                                                        );
+                                                    }
                                                 }
                                                 if att_kind == "image"
                                                     && (att_url.starts_with("https://")
@@ -2129,11 +2281,13 @@ pub fn render_chat_feed(
                                         }
                                     }
 
-                                    if meta.show_timestamp || standalone_img {
+                                    let show_bottom_meta = (meta.show_timestamp && !standalone_img)
+                                        || (standalone_img && m.is_self && m.delivery != DeliveryStatus::Sent);
+                                    if show_bottom_meta {
                                         ui.add_space(if standalone_img { 4.0 } else { 2.0 });
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 5.0;
-                                            if standalone_img || meta.is_borderless_sticker {
+                                            if meta.is_borderless_sticker {
                                                 egui::Frame::NONE
                                                     .fill(p.status_pill_bg)
                                                     .corner_radius(9.0)
@@ -2142,13 +2296,15 @@ pub fn render_chat_feed(
                                                         ui.colored_label(
                                                             egui::Color32::from_rgb(225, 230, 240),
                                                             egui::RichText::new(format_hhmm(m.ts)).size(10.5),
-                                                        );
+                                                        )
+                                                        .on_hover_text(format_full_ts(m.ts));
                                                     });
                                             } else {
                                                 ui.colored_label(
                                                     p.muted,
                                                     egui::RichText::new(format_hhmm(m.ts)).size(10.5),
-                                                );
+                                                )
+                                                .on_hover_text(format_full_ts(m.ts));
                                             }
                                             if m.is_self {
                                                 match m.delivery {
@@ -2263,9 +2419,9 @@ pub fn render_chat_feed(
                 })
                 .response;
 
-                // Zalo PC reaction pills aligned cleanly to the bottom edge of the bubble
+                // Zalo PC reaction pills overlap the bottom corner of the message bubble.
                 if !m.deleted && !m.reactions.is_empty() {
-                    ui.add_space(2.0);
+                    ui.add_space(-8.0);
                     let mut reaction_row = |ui: &mut egui::Ui| {
                         for r in &m.reactions {
                             let (icon, name) = reaction_label(&r.icon);
@@ -2325,14 +2481,15 @@ pub fn render_chat_feed(
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if m.is_self {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_space(6.0);
+                                ui.add_space(10.0);
                                 reaction_row(ui);
                             });
                         } else {
-                            ui.add_space(theme::AVATAR_M + select_gutter + 10.0);
+                            ui.add_space(theme::AVATAR_M + select_gutter + 16.0);
                             reaction_row(ui);
                         }
                     });
+                    ui.add_space(2.0);
                 }
 
                 // Zalo PC outside status pill directly below the latest self-sent message:
@@ -3246,6 +3403,7 @@ fn compute_self_content_width(
     _is_latest_self_sent: bool,
     img_url: &str,
     inner_max: f32,
+    font_scale: f32,
     image_cache: &HashMap<String, egui::TextureHandle>,
 ) -> f32 {
     if meta.is_borderless_sticker {
@@ -3272,7 +3430,7 @@ fn compute_self_content_width(
         let g = ui.fonts_mut(|f| {
             f.layout(
                 m.text.clone(),
-                egui::FontId::proportional(13.8),
+                egui::FontId::proportional(13.8 * font_scale),
                 p.text,
                 inner_max,
             )
@@ -3856,6 +4014,7 @@ fn render_voice_card_bubble(
     is_loading: bool,
     progress: Option<(u32, u32)>,
     voice_speed_x10: u8,
+    waveform: Option<&[f32]>,
     actions: &mut Vec<ChatFeedAction>,
 ) {
     ui.add_space(2.0);
@@ -3892,9 +4051,30 @@ fn render_voice_card_bubble(
                     });
                 }
 
-                let (wr, _) =
-                    ui.allocate_exact_size(egui::vec2(106.0, 20.0), egui::Sense::hover());
-                let bars = [5.0, 11.0, 15.0, 8.0, 13.0, 17.0, 10.0, 14.0, 7.0, 12.0, 16.0, 9.0, 6.0];
+                let can_seek = is_playing && m.url.starts_with("https://");
+                let (wr, wresp) = ui.allocate_exact_size(
+                    egui::vec2(116.0, 20.0),
+                    if can_seek {
+                        egui::Sense::click_and_drag()
+                    } else {
+                        egui::Sense::hover()
+                    },
+                );
+                let bars_storage: Vec<f32> = if let Some(wf) = waveform.filter(|w| !w.is_empty()) {
+                    wf.iter().take(20).map(|v| v.clamp(0.0, 1.0) * 14.0 + 4.0).collect()
+                } else {
+                    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+                    for b in m.msg_id.bytes() {
+                        h = h.wrapping_mul(131).wrapping_add(u64::from(b));
+                    }
+                    (0..20usize)
+                        .map(|i| {
+                            h = h.wrapping_mul(6364136223846793005).wrapping_add(i as u64 + 1);
+                            4.5 + ((h >> 32) % 13) as f32
+                        })
+                        .collect()
+                };
+                let bar_step = (wr.width() - 6.0) / (bars_storage.len().max(1) as f32);
                 let ratio = progress
                     .and_then(|(pos, len)| {
                         let denom = if len > 0 {
@@ -3908,12 +4088,12 @@ fn render_voice_card_bubble(
                     })
                     .unwrap_or(0.0);
                 let active_bars = if is_playing {
-                    ((ratio * bars.len() as f32).ceil() as usize).max(1)
+                    ((ratio * bars_storage.len() as f32).ceil() as usize).max(1)
                 } else {
                     0
                 };
-                for (idx, h) in bars.iter().enumerate() {
-                    let x = wr.left() + 4.0 + idx as f32 * 8.0;
+                for (idx, h) in bars_storage.iter().enumerate() {
+                    let x = wr.left() + 3.0 + idx as f32 * bar_step;
                     ui.painter().line_segment(
                         [
                             egui::pos2(x, wr.center().y - h * 0.5),
@@ -3928,6 +4108,22 @@ fn render_voice_card_bubble(
                             },
                         ),
                     );
+                }
+                if can_seek {
+                    let knob_x = (wr.left() + 4.0 + ratio * (wr.width() - 8.0)).clamp(wr.left() + 4.0, wr.right() - 4.0);
+                    ui.painter().circle_filled(egui::pos2(knob_x, wr.center().y), 3.6, p.primary);
+                    let interact = wresp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Nhấn để tua đoạn thoại");
+                    if interact.clicked() || interact.drag_stopped() {
+                        if let Some(pos) = interact.interact_pointer_pos() {
+                            let seek_ratio = ((pos.x - wr.left()) / wr.width()).clamp(0.0, 1.0);
+                            actions.push(ChatFeedAction::SeekVoice {
+                                msg_id: m.msg_id.clone(),
+                                ratio: seek_ratio,
+                            });
+                        }
+                    }
                 }
 
                 let dur_lbl = if is_loading {
@@ -4422,4 +4618,93 @@ fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
         mix(a.b(), b.b()),
         mix(a.a(), b.a()),
     )
+}
+
+/// Extracts a normalized `0.0..=1.0` waveform amplitude envelope (`bars` buckets)
+/// from RIFF/WAVE PCM samples (8-bit or 16-bit) or compressed audio payloads.
+pub fn extract_audio_waveform(bytes: &[u8], bars: usize) -> Vec<f32> {
+    let count = bars.max(1);
+    if bytes.len() < 64 {
+        return vec![0.35; count];
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        let mut bits_per_sample: u16 = 16;
+        let mut data_slice: Option<&[u8]> = None;
+        let mut pos = 12usize;
+        while pos + 8 <= bytes.len() {
+            let chunk_id = &bytes[pos..pos + 4];
+            let chunk_len = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as usize;
+            let body_start = pos + 8;
+            let body_end = body_start.saturating_add(chunk_len).min(bytes.len());
+            if chunk_id == b"fmt " && body_start + 16 <= body_end {
+                bits_per_sample = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
+            } else if chunk_id == b"data" {
+                data_slice = Some(&bytes[body_start..body_end]);
+                break;
+            }
+            let padded = chunk_len + (chunk_len & 1);
+            pos = body_start.saturating_add(padded);
+        }
+        if let Some(pcm) = data_slice {
+            if bits_per_sample == 16 && pcm.len() >= count * 2 {
+                let sample_count = pcm.len() / 2;
+                let step = (sample_count / count).max(1);
+                let mut raw_rms = Vec::with_capacity(count);
+                for b in 0..count {
+                    let s0 = b * step;
+                    let s1 = ((b + 1) * step).min(sample_count);
+                    let mut sum_sq = 0.0_f64;
+                    let mut n = 0usize;
+                    let stride = ((s1 - s0) / 128).max(1);
+                    let mut i = s0;
+                    while i < s1 {
+                        let lo = pcm[i * 2];
+                        let hi = pcm[i * 2 + 1];
+                        let val = i16::from_le_bytes([lo, hi]) as f64 / 32768.0;
+                        sum_sq += val * val;
+                        n += 1;
+                        i += stride;
+                    }
+                    raw_rms.push(if n > 0 { (sum_sq / n as f64).sqrt() as f32 } else { 0.0 });
+                }
+                let peak = raw_rms.iter().copied().fold(0.01_f32, f32::max);
+                return raw_rms.into_iter().map(|v| (v / peak).clamp(0.08, 1.0)).collect();
+            }
+        }
+    }
+
+    // Fallback energy variation for AAC/M4A/OGG streams using payload body bytes.
+    let body = &bytes[bytes.len().min(64)..];
+    let step = (body.len() / count).max(1);
+    let mut vals = Vec::with_capacity(count);
+    for b in 0..count {
+        let s0 = b * step;
+        let s1 = ((b + 1) * step).min(body.len());
+        if s0 >= s1 {
+            vals.push(0.25);
+            continue;
+        }
+        let mut acc = 0.0_f32;
+        let mut n = 0usize;
+        let stride = ((s1 - s0) / 96).max(1);
+        let mut i = s0;
+        while i + 1 < s1 {
+            let d = (body[i] as i16 - body[i + 1] as i16).abs() as f32 / 255.0;
+            acc += d;
+            n += 1;
+            i += stride;
+        }
+        vals.push(if n > 0 { acc / n as f32 } else { 0.25 });
+    }
+    let min_v = vals.iter().copied().fold(f32::MAX, f32::min);
+    let max_v = vals.iter().copied().fold(0.0_f32, f32::max);
+    let span = (max_v - min_v).max(0.02);
+    vals.into_iter()
+        .map(|v| (((v - min_v) / span) * 0.85 + 0.15).clamp(0.1, 1.0))
+        .collect()
 }

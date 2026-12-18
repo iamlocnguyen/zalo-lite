@@ -46,6 +46,10 @@ pub fn play_voice_file_with_speed(path: &Path, speed_x10: u8) -> Result<(), Stri
 
 pub fn set_voice_playback_speed(_speed_x10: u8) {}
 
+pub fn seek_voice_playback_ms(_pos_ms: u32) -> Result<(), String> {
+    Ok(())
+}
+
 pub fn set_windows_autostart(_enabled: bool, _exe_path: &Path) -> Result<(), String> {
     Ok(())
 }

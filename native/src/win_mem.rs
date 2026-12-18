@@ -716,6 +716,15 @@ pub fn set_voice_playback_speed(speed_x10: u8) {
     let _ = run_mci(&format!("set zl_voice speed {mci_speed}"));
 }
 
+/// Seeks an actively playing `zl_voice` MCI clip to `pos_ms` milliseconds and continues playback.
+///
+/// # Errors
+/// Returns an error string if the MCI device rejects the seek command.
+pub fn seek_voice_playback_ms(pos_ms: u32) -> Result<(), String> {
+    let _ = run_mci("set zl_voice time format ms");
+    run_mci(&format!("play zl_voice from {pos_ms}")).map(|_| ())
+}
+
 /// Registers or removes Zalo Lite's Windows sign-in autostart entry under `HKCU\...\Run`.
 pub fn set_windows_autostart(enabled: bool, exe_path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;

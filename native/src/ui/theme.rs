@@ -73,10 +73,29 @@ pub struct UiPreferences {
     /// Voice playback speed multiplier scaled by 10 (`10` = 1x, `15` = 1.5x, `20` = 2x).
     #[serde(default = "default_voice_speed")]
     pub voice_speed_x10: u8,
+    /// Chat message font scale (`0.88` small, `1.0` default, `1.15` large).
+    #[serde(default = "default_font_scale")]
+    pub chat_font_scale: f32,
+    /// Whether newly staged/pasted images default to HD/original upload quality.
+    #[serde(default = "default_true")]
+    pub hd_image_default: bool,
 }
 
 fn default_voice_speed() -> u8 {
     10
+}
+
+fn default_font_scale() -> f32 {
+    1.0
+}
+
+/// Clamps user-configured chat font scale into a safe readable range (`0.85..=1.3`).
+pub fn clamp_chat_font_scale(raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        1.0
+    } else {
+        raw.clamp(0.85, 1.3)
+    }
 }
 
 impl Default for UiPreferences {
@@ -93,6 +112,8 @@ impl Default for UiPreferences {
             launch_at_startup: false,
             hidden_chat_pin_hash: String::new(),
             voice_speed_x10: 10,
+            chat_font_scale: 1.0,
+            hd_image_default: true,
         }
     }
 }
@@ -167,7 +188,9 @@ pub fn load_ui_prefs(data_dir: &Path) -> UiPreferences {
         return UiPreferences::default();
     };
     let clean = raw.trim_start_matches('\u{feff}').trim();
-    serde_json::from_str::<UiPreferences>(clean).unwrap_or_default()
+    let mut prefs = serde_json::from_str::<UiPreferences>(clean).unwrap_or_default();
+    prefs.chat_font_scale = clamp_chat_font_scale(prefs.chat_font_scale);
+    prefs
 }
 
 /// Saves [`UiPreferences`] atomically to `<data_dir>/ui_prefs.json` via a `.part` staging file.

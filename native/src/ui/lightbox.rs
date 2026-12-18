@@ -9,10 +9,12 @@ use egui;
 pub struct LightboxState {
     pub url: Option<String>,
     pub texture: Option<egui::TextureHandle>,
+    pub base_rgba: Option<([usize; 2], Vec<u8>)>,
     pub raw_bytes: Vec<u8>,
     pub loading: bool,
     pub error: Option<String>,
     pub zoom: f32,
+    pub rotation_quarters: u8,
 }
 
 impl LightboxState {
@@ -24,22 +26,92 @@ impl LightboxState {
         self.zoom = 1.0;
     }
 
-    /// Releases the GPU texture handle and raw image buffer immediately.
+    /// Stores the decoded image buffer and uploads its initial texture to `egui`.
+    pub fn set_loaded(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        size: [usize; 2],
+        rgba: Vec<u8>,
+        raw_bytes: Vec<u8>,
+    ) {
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+        let tex = ctx.load_texture(
+            format!("lightbox:{url}"),
+            color_img,
+            egui::TextureOptions::LINEAR,
+        );
+        self.texture = Some(tex);
+        self.base_rgba = Some((size, rgba));
+        self.raw_bytes = raw_bytes;
+        self.error = None;
+        self.loading = false;
+        self.rotation_quarters = 0;
+    }
+
+    /// Rotates the active Lightbox image by 90 degrees clockwise or counter-clockwise.
+    pub fn rotate(&mut self, ctx: &egui::Context, clockwise: bool) {
+        let Some((size, rgba)) = self.base_rgba.as_ref() else {
+            return;
+        };
+        let Some(url) = self.url.as_deref() else {
+            return;
+        };
+        self.rotation_quarters = if clockwise {
+            (self.rotation_quarters + 1) % 4
+        } else {
+            (self.rotation_quarters + 3) % 4
+        };
+        let (rot_sz, rot_rgba) = rotate_rgba_quarters(*size, rgba, self.rotation_quarters);
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(rot_sz, &rot_rgba);
+        self.texture = Some(ctx.load_texture(
+            format!("lightbox:{url}:r{}", self.rotation_quarters),
+            color_img,
+            egui::TextureOptions::LINEAR,
+        ));
+    }
+
+    /// Releases the texture handle and raw image buffer immediately.
     pub fn close(&mut self) {
         self.url = None;
         self.texture = None;
+        self.base_rgba = None;
         self.raw_bytes.clear();
         self.raw_bytes.shrink_to_fit();
         self.loading = false;
         self.error = None;
         self.zoom = 1.0;
+        self.rotation_quarters = 0;
     }
+}
+
+fn rotate_rgba_quarters(size: [usize; 2], src: &[u8], quarters: u8) -> ([usize; 2], Vec<u8>) {
+    let (w, h) = (size[0], size[1]);
+    if quarters % 4 == 0 || w == 0 || h == 0 || src.len() < w * h * 4 {
+        return (size, src.to_vec());
+    }
+    let (dst_w, dst_h) = if quarters % 2 == 1 { (h, w) } else { (w, h) };
+    let mut dst = vec![0u8; dst_w * dst_h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = match quarters % 4 {
+                1 => (h - 1 - y, x),
+                2 => (w - 1 - x, h - 1 - y),
+                _ => (y, w - 1 - x),
+            };
+            let s_idx = (y * w + x) * 4;
+            let d_idx = (ny * dst_w + nx) * 4;
+            dst[d_idx..d_idx + 4].copy_from_slice(&src[s_idx..s_idx + 4]);
+        }
+    }
+    ([dst_w, dst_h], dst)
 }
 
 /// Action emitted by [`render_lightbox`] back to `ZaloLiteApp`.
 pub enum LightboxAction {
     Prev,
     Next,
+    SelectUrl(String),
     CopyBytes(Vec<u8>),
     Toast(String),
 }
@@ -56,12 +128,13 @@ fn guess_image_filename(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Renders the full-size Image Lightbox window with zoom, copy, save, and prev/next navigation.
+/// Renders the full-size Image Lightbox window with zoom, rotate, copy, save, and filmstrip navigation.
 pub fn render_lightbox(
     ctx: &egui::Context,
     p: &ThemePalette,
     state: &mut LightboxState,
     nav_pos: Option<(usize, usize)>,
+    filmstrip: &[(&str, Option<&egui::TextureHandle>)],
 ) -> Vec<LightboxAction> {
     let mut actions = Vec::new();
     if state.url.is_none() {
@@ -175,6 +248,37 @@ pub fn render_lightbox(
                         state.zoom = (state.zoom + 0.25).min(6.0);
                     }
                 });
+                if state.base_rgba.is_some() {
+                    ui.separator();
+                    if icons::icon_button(
+                        ui,
+                        p,
+                        Icon::RotateLeft,
+                        15.0,
+                        egui::vec2(28.0, 28.0),
+                        p.subtext,
+                        false,
+                        "Xoay trái 90°",
+                    )
+                    .clicked()
+                    {
+                        state.rotate(ctx, false);
+                    }
+                    if icons::icon_button(
+                        ui,
+                        p,
+                        Icon::RotateRight,
+                        15.0,
+                        egui::vec2(28.0, 28.0),
+                        p.subtext,
+                        false,
+                        "Xoay phải 90°",
+                    )
+                    .clicked()
+                    {
+                        state.rotate(ctx, true);
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(url) = &state.url {
                         ui.hyperlink_to("Mở trình duyệt", url);
@@ -250,6 +354,65 @@ pub fn render_lightbox(
                         ui.colored_label(p.danger, msg);
                     }
                 });
+            if filmstrip.len() > 1 {
+                ui.add_space(6.0);
+                let active_url = state.url.as_deref().unwrap_or("");
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(24, 29, 38))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("lightbox_filmstrip")
+                            .max_height(52.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for (u, tex_opt) in filmstrip {
+                                        let is_cur = *u == active_url;
+                                        let (tr, tresp) = ui.allocate_exact_size(
+                                            egui::vec2(46.0, 46.0),
+                                            egui::Sense::click(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            tr,
+                                            5.0,
+                                            egui::Color32::from_rgb(38, 46, 58),
+                                        );
+                                        if let Some(tex) = tex_opt {
+                                            ui.put(
+                                                tr.shrink(2.0),
+                                                egui::Image::new((tex.id(), tr.shrink(2.0).size()))
+                                                    .corner_radius(4.0),
+                                            );
+                                        }
+                                        if is_cur {
+                                            ui.painter().rect_stroke(
+                                                tr,
+                                                5.0,
+                                                egui::Stroke::new(2.0_f32, p.primary),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        } else if tresp.hovered() {
+                                            ui.painter().rect_stroke(
+                                                tr,
+                                                5.0,
+                                                egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        if tresp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                            && !is_cur
+                                        {
+                                            actions.push(LightboxAction::SelectUrl((*u).to_string()));
+                                        }
+                                    }
+                                });
+                            });
+                    });
+            }
         });
 
     if !open {

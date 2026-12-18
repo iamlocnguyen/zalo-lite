@@ -255,6 +255,16 @@ pub fn render_nav_rail(
                 {
                     action = Some(NavRailAction::OpenMyCloud);
                 }
+                ui.add_space(6.0);
+                let (div_r, _) =
+                    ui.allocate_exact_size(egui::vec2(28.0, 1.0), egui::Sense::hover());
+                let div_col = if p.is_dark {
+                    p.border
+                } else {
+                    egui::Color32::from_white_alpha(64)
+                };
+                ui.painter()
+                    .hline(div_r.left()..=div_r.right(), div_r.center().y, egui::Stroke::new(1.0_f32, div_col));
             });
         });
 

@@ -721,3 +721,202 @@ pub fn resolve_zalo_envelope(session: &ZaloSession, body: &str) -> Result<Value,
         Ok(data_val.clone())
     }
 }
+
+/// Packages a local folder recursively into a temporary standard `.zip` archive (`<= max_bytes`)
+/// using `flate2` deflate compression with sanitized relative entries (`<= 500` files).
+pub fn build_zip_from_folder(folder: &Path, max_bytes: usize) -> Result<std::path::PathBuf, String> {
+    use flate2::{write::DeflateEncoder, Compression, Crc};
+    use std::io::Write;
+
+    if !folder.is_dir() {
+        return Err("Đường dẫn được chọn không phải thư mục.".to_string());
+    }
+    let folder_name = sanitize_file_name(
+        folder
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("folder"),
+    );
+
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut stack: Vec<(std::path::PathBuf, String)> = vec![(folder.to_path_buf(), String::new())];
+    while let Some((dir, rel_prefix)) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("Không đọc được thư mục {}: {e}", dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let raw_name = entry.file_name().to_string_lossy().into_owned();
+            if raw_name == ".git" || raw_name == "node_modules" {
+                continue;
+            }
+            let clean_seg = sanitize_file_name(&raw_name);
+            let rel = if rel_prefix.is_empty() {
+                clean_seg
+            } else {
+                format!("{rel_prefix}/{clean_seg}")
+            };
+            if meta.is_dir() {
+                stack.push((path, rel));
+            } else if meta.is_file() {
+                files.push((rel, path));
+                if files.len() > 500 {
+                    return Err("Thư mục có quá nhiều tệp (> 500 tệp).".to_string());
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err("Thư mục rỗng, không có tệp để gửi.".to_string());
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let stamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let zip_path = std::env::temp_dir().join(format!(
+        "zl_dir_{}_{}_{}.zip",
+        std::process::id(),
+        stamp,
+        folder_name
+    ));
+    let mut out = std::fs::File::create(&zip_path)
+        .map_err(|e| format!("Không tạo được tệp nén tạm: {e}"))?;
+
+    struct CentralEntry {
+        name: Vec<u8>,
+        crc: u32,
+        comp_size: u32,
+        uncomp_size: u32,
+        method: u16,
+        offset: u32,
+    }
+
+    let mut central: Vec<CentralEntry> = Vec::with_capacity(files.len());
+    let mut offset: usize = 0;
+
+    for (rel, path) in files {
+        let raw = std::fs::read(&path)
+            .map_err(|e| format!("Không đọc được tệp {rel}: {e}"))?;
+        if raw.len() > max_bytes.saturating_mul(2) {
+            let _ = std::fs::remove_file(&zip_path);
+            return Err(format!("Tệp {rel} quá lớn để nén gửi qua Zalo."));
+        }
+        let mut crc_h = Crc::new();
+        crc_h.update(&raw);
+        let crc = crc_h.sum();
+
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw)
+            .map_err(|e| format!("Nén tệp {rel} lỗi: {e}"))?;
+        let deflated = enc
+            .finish()
+            .map_err(|e| format!("Hoàn tất nén {rel} lỗi: {e}"))?;
+        let (method, payload) = if deflated.len() < raw.len() {
+            (8u16, deflated)
+        } else {
+            (0u16, raw.clone())
+        };
+
+        let name_bytes = rel.as_bytes().to_vec();
+        let comp_u32 = u32::try_from(payload.len()).map_err(|_| "ZIP quá lớn".to_string())?;
+        let uncomp_u32 = u32::try_from(raw.len()).map_err(|_| "Tệp quá lớn".to_string())?;
+        let off_u32 = u32::try_from(offset).map_err(|_| "ZIP vượt giới hạn 4GB".to_string())?;
+        let name_len = u16::try_from(name_bytes.len()).map_err(|_| "Tên tệp quá dài".to_string())?;
+
+        if offset + 30 + name_bytes.len() + payload.len() > max_bytes {
+            let _ = std::fs::remove_file(&zip_path);
+            return Err(format!(
+                "Thư mục sau nén vượt quá giới hạn {} MB.",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+
+        // Local file header (`PK\x03\x04`)
+        let mut hdr = Vec::with_capacity(30 + name_bytes.len());
+        hdr.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        hdr.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        hdr.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        hdr.extend_from_slice(&method.to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&crc.to_le_bytes());
+        hdr.extend_from_slice(&comp_u32.to_le_bytes());
+        hdr.extend_from_slice(&uncomp_u32.to_le_bytes());
+        hdr.extend_from_slice(&name_len.to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&name_bytes);
+
+        out.write_all(&hdr)
+            .and_then(|_| out.write_all(&payload))
+            .map_err(|e| format!("Ghi ZIP tạm lỗi: {e}"))?;
+        offset += hdr.len() + payload.len();
+
+        central.push(CentralEntry {
+            name: name_bytes,
+            crc,
+            comp_size: comp_u32,
+            uncomp_size: uncomp_u32,
+            method,
+            offset: off_u32,
+        });
+    }
+
+    let cd_start = offset;
+    let mut cd_size = 0usize;
+    for ce in &central {
+        let name_len = ce.name.len() as u16;
+        let mut rec = Vec::with_capacity(46 + ce.name.len());
+        rec.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        rec.extend_from_slice(&20u16.to_le_bytes());
+        rec.extend_from_slice(&20u16.to_le_bytes());
+        rec.extend_from_slice(&0x0800u16.to_le_bytes());
+        rec.extend_from_slice(&ce.method.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&ce.crc.to_le_bytes());
+        rec.extend_from_slice(&ce.comp_size.to_le_bytes());
+        rec.extend_from_slice(&ce.uncomp_size.to_le_bytes());
+        rec.extend_from_slice(&name_len.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&ce.offset.to_le_bytes());
+        rec.extend_from_slice(&ce.name);
+        out.write_all(&rec)
+            .map_err(|e| format!("Ghi thư mục ZIP lỗi: {e}"))?;
+        cd_size += rec.len();
+    }
+
+    if cd_start + cd_size + 22 > max_bytes {
+        let _ = std::fs::remove_file(&zip_path);
+        return Err(format!(
+            "Thư mục sau nén vượt quá giới hạn {} MB.",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+
+    let entries_u16 = central.len() as u16;
+    let mut eocd = Vec::with_capacity(22);
+    eocd.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&entries_u16.to_le_bytes());
+    eocd.extend_from_slice(&entries_u16.to_le_bytes());
+    eocd.extend_from_slice(&(cd_size as u32).to_le_bytes());
+    eocd.extend_from_slice(&(cd_start as u32).to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    out.write_all(&eocd)
+        .and_then(|_| out.flush())
+        .map_err(|e| format!("Hoàn tất ZIP lỗi: {e}"))?;
+
+    Ok(zip_path)
+}

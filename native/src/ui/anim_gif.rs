@@ -1,11 +1,11 @@
-//! Pure Rust bounded GIF87a/GIF89a and Animated WebP frame decoder for animated GIFs and stickers.
-//! Uses zero external crates and enforces strict frame/dimension caps to keep RAM < 200 MB.
+//! Pure Rust GIF87a/GIF89a and Animated WebP frame decoder for animated GIFs and stickers.
+//! Uses zero external crates and preserves smooth frame counts and crisp dimensions.
 use std::io::Cursor;
 
 use image::{imageops::FilterType, AnimationDecoder, ImageBuffer, Rgba};
 
 const MAX_GIF_DIM: u32 = 2048;
-const MAX_GIF_FRAMES: usize = 24;
+const MAX_GIF_FRAMES: usize = 72;
 const MAX_GIF_BYTES: usize = 10 * 1024 * 1024;
 
 /// Single decoded thumbnail frame with display delay in milliseconds.

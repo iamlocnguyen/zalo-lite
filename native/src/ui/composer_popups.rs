@@ -193,35 +193,59 @@ pub enum ComposerPopupAction {
     OpenCreateNote,
     OpenCreateTodo,
     OpenSendLocation,
+    OpenSendFolder,
 }
 
 /// Classic Zalo text emoticon tokens mapped to expressive Unicode emojis for display parity.
+/// Ordered longest-prefix-first for shared prefixes (`:((` before `:(`, `:-)` before `:)`, etc.).
 pub const ZALO_EMOTICONS: &[(&str, &str, &str)] = &[
     ("/-heart", "❤️", "tim"),
+    ("/-broken", "💔", "tan vo"),
     ("/-strong", "👍", "like"),
     ("/-weak", "👎", "dislike"),
     ("/-ok", "👌", "ok"),
+    ("/-thanks", "🙏", "cam on"),
     ("/-rose", "🌹", "hoa hong"),
     ("/-fade", "🥀", "hoa heo"),
     ("/-coffee", "☕", "ca phe"),
     ("/-beer", "🍺", "bia"),
+    ("/-wine", "🍷", "ruou"),
     ("/-clap", "👏", "vo tay"),
     ("/-cake", "🎂", "sinh nhat"),
+    ("/-bday", "🎉", "chuc mung"),
     ("/-bye", "👋", "tam biet"),
     ("/-hi", "🙌", "xin chao"),
+    ("/-hug", "🤗", "om"),
+    ("/-sun", "☀️", "mat troi"),
+    ("/-moon", "🌙", "mat trang"),
+    ("/-flag", "🚩", "co"),
     ("/-v", "✌️", "hi"),
     ("/-punch", "👊", "dam"),
     ("/-share", "🎁", "qua"),
+    ("/-liar", "🤥", "noi doi"),
     ("/-shit", "💩", "shit"),
+    (":-((", "😭", "khoc"),
+    (":((", "😭", "khoc"),
+    (":-))", "😂", "cuoi lon"),
     (":))", "😂", "cuoi lon"),
+    (":-D", "😁", "cuoi tuoi"),
     (":D", "😁", "cuoi tuoi"),
     (":-)", "😊", "cuoi"),
     (":)", "😊", "cuoi"),
+    (":-(", "😔", "buon"),
     (":(", "😔", "buon"),
-    (":-((", "😭", "khoc"),
+    (";-d", "😜", "nhay mat"),
+    (";-D", "😜", "nhay mat"),
+    (";-)", "😉", "nhay mat"),
     (";)", "😉", "nhay mat"),
+    (":-P", "😜", "le luoi"),
     (":P", "😜", "le luoi"),
+    (":-*", "😘", "hon"),
     (":*", "😘", "hon"),
+    (":-O", "😮", "ngac nhien"),
+    (":O", "😮", "ngac nhien"),
+    ("B-)", "😎", "ngau"),
+    (":v", "😆", "cuoi"),
     ("<3", "❤️", "yeu"),
 ];
 
@@ -657,6 +681,10 @@ pub fn render_composer_popover(
                         }
                         if item_btn(ui, "📍  Gửi vị trí") {
                             actions.push(ComposerPopupAction::OpenSendLocation);
+                            close_now = true;
+                        }
+                        if item_btn(ui, "📁  Gửi thư mục (.zip)") {
+                            actions.push(ComposerPopupAction::OpenSendFolder);
                             close_now = true;
                         }
                         return;
@@ -1698,16 +1726,28 @@ pub fn render_inline_autocomplete_popup(
     clicked_idx
 }
 
-/// Renders the multi-attachment staging tray inside the composer (`<= 5` images/files).
+/// Renders the multi-attachment staging tray inside the composer (`<= 5` images/files)
+/// with an interactive `HD` / `Tiêu chuẩn` quality toggle for staged images.
 /// Returns `(remove_id, clear_all)` so the caller updates `staged_attachments` cleanly.
 pub fn render_staging_tray(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     items: &[StagedAttachment],
+    hd_images: &mut bool,
 ) -> (Option<u64>, bool) {
     if items.is_empty() {
         return (None, false);
     }
+    let has_image = items.iter().any(|it| match it {
+        StagedAttachment::Image { .. } => true,
+        StagedAttachment::File { file_name, .. } => {
+            let lower = file_name.to_ascii_lowercase();
+            lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".webp")
+        }
+    });
     let mut remove_id: Option<u64> = None;
     let mut clear_all = false;
     egui::Frame::NONE
@@ -1729,6 +1769,15 @@ pub fn render_staging_tray(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::ghost_button(ui, p, "Xóa tất cả").clicked() {
                         clear_all = true;
+                    }
+                    if has_image {
+                        let lbl = if *hd_images { "HD ✓" } else { "Tiêu chuẩn" };
+                        if theme::pill_tab(ui, p, *hd_images, lbl)
+                            .on_hover_text("Đổi chất lượng gửi ảnh (HD gốc / Tiêu chuẩn nén nhẹ)")
+                            .clicked()
+                        {
+                            *hd_images = !*hd_images;
+                        }
                     }
                 });
             });

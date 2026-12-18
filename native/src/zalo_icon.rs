@@ -129,6 +129,12 @@ pub fn create_zalo_hicon(size: u32) -> *mut c_void {
 #[cfg(windows)]
 pub fn create_zalo_hicon_ex(size: u32, has_unread: bool) -> *mut c_void {
     let rgba = generate_zalo_rgba_badged(size, has_unread);
+    create_hicon_from_rgba(size, &rgba)
+}
+
+/// Converts a square `size x size` RGBA8 pixel buffer into a Win32 `HICON`.
+#[cfg(windows)]
+pub fn create_hicon_from_rgba(size: u32, rgba: &[u8]) -> *mut c_void {
     let mut bgra = Vec::with_capacity(rgba.len());
     for chunk in rgba.chunks_exact(4) {
         bgra.push(chunk[2]); // B
@@ -160,4 +166,82 @@ pub fn create_zalo_hicon_ex(size: u32, has_unread: bool) -> *mut c_void {
         let _ = DeleteObject(hbm_mask);
         hicon
     }
+}
+
+/// Creates a crisp 16x16 red Windows taskbar overlay `HICON` displaying the unread count (`1..99`, `99+`).
+#[cfg(windows)]
+pub fn create_unread_badge_hicon(unread: i32) -> *mut c_void {
+    if unread <= 0 {
+        return std::ptr::null_mut();
+    }
+    let size = 16u32;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for py in 0..size {
+        for px in 0..size {
+            let dx = px as f32 + 0.5 - 8.0;
+            let dy = py as f32 + 0.5 - 8.0;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= 7.8 {
+                let a = (7.8 - dist).clamp(0.0, 1.0);
+                let idx = ((py * size + px) * 4) as usize;
+                // White thin border ring + Zalo red fill (#DC2626)
+                let (r, g, b) = if dist >= 6.4 {
+                    (255u8, 255u8, 255u8)
+                } else {
+                    (0xDCu8, 0x26u8, 0x26u8)
+                };
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = (a * 255.0).round() as u8;
+            }
+        }
+    }
+
+    // 3x5 tiny bitmap font for digits 0-9 and '+'
+    const GLYPHS: &[(char, [u8; 5])] = &[
+        ('0', [0b111, 0b101, 0b101, 0b101, 0b111]),
+        ('1', [0b010, 0b110, 0b010, 0b010, 0b111]),
+        ('2', [0b111, 0b001, 0b111, 0b100, 0b111]),
+        ('3', [0b111, 0b001, 0b111, 0b001, 0b111]),
+        ('4', [0b101, 0b101, 0b111, 0b001, 0b001]),
+        ('5', [0b111, 0b100, 0b111, 0b001, 0b111]),
+        ('6', [0b111, 0b100, 0b111, 0b101, 0b111]),
+        ('7', [0b111, 0b001, 0b001, 0b010, 0b010]),
+        ('8', [0b111, 0b101, 0b111, 0b101, 0b111]),
+        ('9', [0b111, 0b101, 0b111, 0b001, 0b111]),
+        ('+', [0b000, 0b010, 0b111, 0b010, 0b000]),
+    ];
+
+    let label = if unread > 99 {
+        "99+".to_string()
+    } else {
+        unread.to_string()
+    };
+    let chars: Vec<char> = label.chars().collect();
+    let total_w = chars.len() as i32 * 4 - 1;
+    let start_x = 8 - total_w / 2;
+    let start_y = 6;
+    for (ci, ch) in chars.iter().enumerate() {
+        if let Some((_, rows)) = GLYPHS.iter().find(|(g, _)| g == ch) {
+            let gx = start_x + ci as i32 * 4;
+            for (ry, bits) in rows.iter().enumerate() {
+                for rx in 0..3 {
+                    if (bits >> (2 - rx)) & 1 == 1 {
+                        let px = gx + rx;
+                        let py = start_y + ry as i32;
+                        if (0..16).contains(&px) && (0..16).contains(&py) {
+                            let idx = ((py as u32 * size + px as u32) * 4) as usize;
+                            rgba[idx] = 255;
+                            rgba[idx + 1] = 255;
+                            rgba[idx + 2] = 255;
+                            rgba[idx + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    create_hicon_from_rgba(size, &rgba)
 }

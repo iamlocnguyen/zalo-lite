@@ -93,6 +93,8 @@ pub enum SettingsAction {
     SetHiddenPin { old_pin: String, new_pin: String },
     ClearHiddenPin(String),
     ChangeTheme(ThemeMode),
+    SetChatFontScale(f32),
+    ToggleHdImageDefault(bool),
     SelectWallpaper(String),
     PickCustomWallpaper,
     PickDownloadDir,
@@ -1169,6 +1171,44 @@ pub fn render_settings_modal(
                             }
                         });
                     });
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new("Hiển thị & Chất lượng ảnh")
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    theme::card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                p.subtext,
+                                egui::RichText::new("Cỡ chữ tin nhắn:").small(),
+                            );
+                            for (lbl, scale) in [
+                                ("Nhỏ", 0.88_f32),
+                                ("Mặc định", 1.0_f32),
+                                ("Lớn", 1.15_f32),
+                            ] {
+                                let sel = (ui_prefs.chat_font_scale - scale).abs() < 0.04;
+                                if theme::pill_tab(ui, p, sel, lbl).clicked() && !sel {
+                                    actions.push(SettingsAction::SetChatFontScale(scale));
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        let mut hd_def = ui_prefs.hd_image_default;
+                        if theme::toggle_switch(
+                            ui,
+                            p,
+                            &mut hd_def,
+                            "Mặc định gửi ảnh chất lượng cao (HD)",
+                        )
+                        .changed()
+                        {
+                            actions.push(SettingsAction::ToggleHdImageDefault(hd_def));
+                        }
+                    });
                 }
                 SettingsTab::Notifications => {
                     ui.label(
@@ -1404,6 +1444,9 @@ pub fn render_shortcuts_modal(
         .show(ctx, |ui| {
             ui.set_min_width(430.0);
             for (keys, desc) in [
+                ("Ctrl + 1 / 2 / 3", "Chuyển nhanh Tin nhắn / Danh bạ / Việc cần làm"),
+                ("Ctrl + 4", "Mở nhanh Cloud của tôi"),
+                ("Ctrl + ,", "Mở Cài đặt"),
                 ("Ctrl + K", "Tìm kiếm nhanh hội thoại, bạn bè, tin nhắn"),
                 ("Ctrl + F", "Tìm kiếm tin nhắn trong hội thoại đang mở"),
                 ("Ctrl + /", "Mở bảng danh sách phím tắt"),

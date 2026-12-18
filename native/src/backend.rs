@@ -237,6 +237,18 @@ impl ApiClient {
 
     /// Sends a local file path without emitting `UiEvent::IncomingMessage` so UI can reconcile
     /// an optimistic bubble by `client_msg_id`.
+    /// Uploads and sends a disk attachment quietly using `hd` image quality when applicable.
+    pub fn send_attachment_quiet_ex(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        file_path: &Path,
+        hd: bool,
+    ) -> Result<ChatMessage, String> {
+        self.engine
+            .send_attachment_path_quiet_ex(thread_type, thread_id, file_path, hd)
+    }
+
     pub fn send_attachment_quiet(
         &self,
         thread_type: i32,
@@ -495,6 +507,20 @@ impl ApiClient {
     /// Downloads a CDN attachment file up to 25 MB for in-app `"Lưu về máy"`.
     pub fn fetch_file_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
         self.engine.fetch_file_bytes(remote_url)
+    }
+
+    /// Uploads and sends an in-memory image with selectable HD/Standard quality.
+    pub fn send_attachment_bytes_quiet_ex(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        filename: &str,
+        bytes: &[u8],
+        caption: &str,
+        hd: bool,
+    ) -> Result<ChatMessage, String> {
+        self.engine
+            .send_image_bytes_quiet_ex(thread_type, thread_id, filename, bytes, caption, hd)
     }
 
     /// Uploads and sends an in-memory image without emitting `UiEvent::IncomingMessage`, returning
