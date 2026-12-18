@@ -56,6 +56,9 @@ pub trait SwApp {
 
     /// Synchronizes app visibility state if the OS window was shown externally (e.g. Win32 fallback).
     fn ensure_visible_from_os(&mut self) {}
+
+    /// Releases idle backend/SQLite buffers when the UI has been inactive for several seconds.
+    fn on_idle_trim(&mut self) {}
 }
 
 #[derive(Debug)]
@@ -95,7 +98,7 @@ where
         egui_ctx,
         viewport_builder,
         app,
-        renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra),
+        renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false),
         window: None,
         sb_ctx: None,
         surface: None,
@@ -104,9 +107,11 @@ where
         first_frame: true,
         pending_close_requested: false,
         was_hidden: false,
+        was_minimized: false,
         in_render: false,
         render_requested: false,
         next_repaint_at: None,
+        next_idle_trim_at: None,
         queued_egui_events: VecDeque::new(),
         ime_composing: false,
         ime_commit_this_frame: false,
@@ -171,9 +176,11 @@ struct SoftwareHost<A: SwApp> {
     first_frame: bool,
     pending_close_requested: bool,
     was_hidden: bool,
+    was_minimized: bool,
     in_render: bool,
     render_requested: bool,
     next_repaint_at: Option<Instant>,
+    next_idle_trim_at: Option<Instant>,
     queued_egui_events: VecDeque<egui::Event>,
     ime_composing: bool,
     ime_commit_this_frame: bool,
@@ -184,6 +191,17 @@ struct SoftwareHost<A: SwApp> {
 }
 
 impl<A: SwApp> SoftwareHost<A> {
+    /// Applies pending `egui` texture uploads/frees into `EguiSoftwareRender` using a 1x1 dummy target
+    /// so freed `TextureHandle` pixel buffers are released immediately when hidden or minimized.
+    fn flush_texture_delta(&mut self, delta: &egui::TexturesDelta) {
+        if delta.is_empty() {
+            return;
+        }
+        let mut dummy = [[0u8; 4]; 1];
+        let mut target = BufferMutRef::new(&mut dummy, 1, 1);
+        self.renderer.render(&mut target, &[], delta, 1.0);
+    }
+
     fn ensure_surface<'s>(
         surface: &'s mut Option<SoftSurface<Arc<Window>, Arc<Window>>>,
         window: &Option<Arc<Window>>,
@@ -218,14 +236,15 @@ impl<A: SwApp> SoftwareHost<A> {
         }
     }
 
-    /// Requests a Win32 redraw when visible, or runs one immediate host frame when hidden
-    /// (`SW_HIDE`) because Windows suppresses `WM_PAINT` for invisible windows.
+    /// Requests a Win32 redraw when visible, or runs one immediate host frame when hidden/minimized
+    /// because Windows suppresses `WM_PAINT` for invisible or minimized windows.
     fn wake_or_redraw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(win) = self.window.as_ref() else {
             return;
         };
         let visible = win.is_visible().unwrap_or(!self.was_hidden);
-        if self.was_hidden || !visible {
+        let minimized = win.is_minimized().unwrap_or(false);
+        if self.was_hidden || !visible || minimized {
             self.render_egui_frame(event_loop);
         } else {
             win.request_redraw();
@@ -365,10 +384,15 @@ impl<A: SwApp> SoftwareHost<A> {
 
         let is_hidden = self.app.is_hidden_to_tray();
         if is_hidden && !self.was_hidden {
-            // Free the Win32 DIB surface and UI caches immediately when hidden in tray.
+            // Free the Win32 DIB surface, software textures, and UI caches immediately when hidden in tray.
             self.surface = None;
             self.next_repaint_at = None;
+            self.next_idle_trim_at = None;
+            self.flush_texture_delta(&full_output.textures_delta);
             self.app.release_hidden_resources(&self.egui_ctx);
+            let freed = self.egui_ctx.tex_manager().write().take_delta();
+            self.flush_texture_delta(&freed);
+            crate::win_mem::trim_current_process();
             self.was_hidden = true;
             return;
         }
@@ -379,10 +403,29 @@ impl<A: SwApp> SoftwareHost<A> {
         }
         if is_hidden {
             self.next_repaint_at = None;
+            self.next_idle_trim_at = None;
             return;
         }
 
         let minimized = win.is_minimized().unwrap_or(false);
+        if minimized && !self.was_minimized {
+            self.surface = None;
+            self.next_repaint_at = None;
+            self.next_idle_trim_at = None;
+            self.flush_texture_delta(&full_output.textures_delta);
+            self.app.release_hidden_resources(&self.egui_ctx);
+            let freed = self.egui_ctx.tex_manager().write().take_delta();
+            self.flush_texture_delta(&freed);
+            crate::win_mem::trim_current_process();
+            self.was_minimized = true;
+            return;
+        }
+        if !minimized && self.was_minimized {
+            self.was_minimized = false;
+            self.app.on_restored_from_tray(&self.egui_ctx);
+            win.request_redraw();
+        }
+
         let size = win.inner_size();
         if !minimized && size.width > 0 && size.height > 0 {
             let clipped = self
@@ -417,20 +460,18 @@ impl<A: SwApp> SoftwareHost<A> {
                     }
                 }
             }
-        } else if !full_output.textures_delta.is_empty() {
-            // Flush any font/texture delta even when minimized so textures stay synchronized.
-            let mut dummy = [[0u8; 4]; 1];
-            let mut target = BufferMutRef::new(&mut dummy, 1, 1);
-            self.renderer.render(
-                &mut target,
-                &[],
-                &full_output.textures_delta,
-                full_output.pixels_per_point,
-            );
+        } else {
+            if minimized {
+                self.surface = None;
+            }
+            self.flush_texture_delta(&full_output.textures_delta);
         }
 
         if repaint_delay < Duration::from_secs(3600) {
             self.schedule_repaint(repaint_delay);
+        }
+        if !minimized && self.next_idle_trim_at.is_none() {
+            self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(6));
         }
     }
 }
@@ -565,6 +606,16 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
                     }
                     _ => {}
                 }
+                if matches!(
+                    &other,
+                    WindowEvent::KeyboardInput { .. }
+                        | WindowEvent::MouseInput { .. }
+                        | WindowEvent::MouseWheel { .. }
+                        | WindowEvent::CursorMoved { .. }
+                ) && !win.is_minimized().unwrap_or(false)
+                {
+                    self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(6));
+                }
                 let is_paste = self.window_focused
                     && matches!(
                         &other,
@@ -591,7 +642,16 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
                         }
                     }
                     if need_redraw {
-                        win.request_redraw();
+                        if win.is_minimized().unwrap_or(false) {
+                            self.render_egui_frame(event_loop);
+                        } else {
+                            win.request_redraw();
+                        }
+                    } else if matches!(&other, WindowEvent::Resized(_) | WindowEvent::Focused(false))
+                        && win.is_minimized().unwrap_or(false)
+                        && !self.was_minimized
+                    {
+                        self.render_egui_frame(event_loop);
                     }
                 }
             }
@@ -602,15 +662,27 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
         if event_loop.exiting() {
             return;
         }
+        let now = Instant::now();
         if let Some(when) = self.next_repaint_at {
-            let now = Instant::now();
             if now >= when {
                 self.next_repaint_at = None;
                 self.wake_or_redraw(event_loop);
-                event_loop.set_control_flow(ControlFlow::Wait);
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(when));
             }
+        }
+        if let Some(trim_at) = self.next_idle_trim_at {
+            if now >= trim_at {
+                self.next_idle_trim_at = None;
+                self.app.on_idle_trim();
+                crate::win_mem::trim_current_process();
+            }
+        }
+        let earliest = match (self.next_repaint_at, self.next_idle_trim_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        if let Some(when) = earliest {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(when));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }

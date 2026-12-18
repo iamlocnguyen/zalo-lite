@@ -5,8 +5,10 @@ use std::io::Cursor;
 use image::{imageops::FilterType, AnimationDecoder, ImageBuffer, Rgba};
 
 const MAX_GIF_DIM: u32 = 2048;
-const MAX_GIF_FRAMES: usize = 72;
+const MAX_GIF_FRAMES: usize = 24;
 const MAX_GIF_BYTES: usize = 10 * 1024 * 1024;
+/// Caps total uncompressed RGBA frames per decoded animation (~1.5 MB) to keep sticker/GIF RAM minimal.
+const MAX_ANIM_DECODED_BYTES: usize = 1536 * 1024;
 
 /// Single decoded thumbnail frame with display delay in milliseconds.
 pub struct DecodedGif {
@@ -62,6 +64,7 @@ pub fn decode_animated_gif(bytes: &[u8], max_dim: u32) -> Result<Option<DecodedG
     let mut canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
     let mut prev_canvas = vec![0u8; canvas.len()];
     let mut out_frames: Vec<(Vec<u8>, u32)> = Vec::new();
+    let mut decoded_bytes: usize = 0;
 
     let mut gce_delay_ms: u32 = 100;
     let mut gce_trans_idx: Option<u8> = None;
@@ -168,6 +171,7 @@ pub fn decode_animated_gif(bytes: &[u8], max_dim: u32) -> Result<Option<DecodedG
                     } else {
                         canvas.clone()
                     };
+                    decoded_bytes = decoded_bytes.saturating_add(thumb_rgba.len());
                     out_frames.push((thumb_rgba, gce_delay_ms));
 
                     // Apply disposal method for the *next* frame.
@@ -176,7 +180,9 @@ pub fn decode_animated_gif(bytes: &[u8], max_dim: u32) -> Result<Option<DecodedG
                         3 => canvas.copy_from_slice(&prev_canvas),
                         _ => {}
                     }
-                    if out_frames.len() >= MAX_GIF_FRAMES {
+                    if out_frames.len() >= MAX_GIF_FRAMES
+                        || (out_frames.len() >= 2 && decoded_bytes >= MAX_ANIM_DECODED_BYTES)
+                    {
                         break;
                     }
                 }
@@ -473,6 +479,7 @@ pub fn decode_animated_webp(bytes: &[u8], max_dim: u32) -> Result<Option<Decoded
         return Ok(None);
     }
     let mut frames_out: Vec<(Vec<u8>, u32)> = Vec::new();
+    let mut decoded_bytes: usize = 0;
     let mut out_size: Option<[usize; 2]> = None;
     let mut iter = decoder.into_frames();
     while frames_out.len() < MAX_GIF_FRAMES {
@@ -501,7 +508,12 @@ pub fn decode_animated_webp(bytes: &[u8], max_dim: u32) -> Result<Option<Decoded
             out_size = Some([tw, th]);
         }
         if out_size == Some([tw, th]) {
-            frames_out.push((thumb.into_raw(), delay_ms));
+            let raw = thumb.into_raw();
+            decoded_bytes = decoded_bytes.saturating_add(raw.len());
+            frames_out.push((raw, delay_ms));
+            if frames_out.len() >= 2 && decoded_bytes >= MAX_ANIM_DECODED_BYTES {
+                break;
+            }
         }
     }
     if frames_out.len() <= 1 {

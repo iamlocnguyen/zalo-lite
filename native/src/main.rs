@@ -83,14 +83,16 @@ use crate::ui::todo_view::{
 };
 use crate::ui::video_player::{render_video_player_modal, VideoPlayerAction, VideoPlayerState};
 
-const MAX_UI_MESSAGES: usize = 120;
-const MAX_EXPANDED_MESSAGES: usize = 2500;
-const MAX_IMAGE_CACHE: usize = 300;
-const MAX_VISIBLE_IMAGE_PIN: usize = 96;
-const MAX_THUMB_DIM: u32 = 800;
-const MAX_AVATAR_CACHE: usize = 512;
-const AVATAR_THUMB_DIM: u32 = 96;
-const MAX_ANIM_GIFS: usize = 24;
+const MAX_UI_MESSAGES: usize = 40;
+const MAX_EXPANDED_MESSAGES: usize = 300;
+const MAX_IMAGE_CACHE: usize = 20;
+const MAX_VISIBLE_IMAGE_PIN: usize = 24;
+const MAX_THUMB_DIM: u32 = 256;
+const MAX_ANIM_THUMB_DIM: u32 = 180;
+const MAX_IMAGE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_AVATAR_CACHE: usize = 48;
+const AVATAR_THUMB_DIM: u32 = 48;
+const MAX_ANIM_GIFS: usize = 4;
 
 struct AnimGifState {
     frames: Vec<(egui::ColorImage, u32)>,
@@ -398,8 +400,9 @@ fn configure_vietnamese_fonts(ctx: &egui::Context) {
             }
             mono.push("win_vn".to_owned());
             // Why: segoeui.ttf has 0 emoji/symbol glyphs; seguisym.ttf (2.5 MB) covers geometric
-            // symbols and seguiemj.ttf (outline glyf table in ab_glyph) avoids tofu boxes for
-            // Unicode emojis like 🛒/🍀/🤍 while keeping total app RAM well under 200 MB.
+            // symbols, while seguiemj.ttf (12.9 MB) is streamed from disk for COLRv0 emojis and
+            // stripped down to ~1 MB cmap-only outlines for egui::FontData so TextEdit/previews
+            // render all emojis with zero tofu boxes and minimal permanent RAM.
             if let Ok(sym_bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
                 fonts
                     .font_data
@@ -410,12 +413,12 @@ fn configure_vietnamese_fonts(ctx: &egui::Context) {
             #[cfg(windows)]
             {
                 let emj_path = std::path::Path::new(r"C:\Windows\Fonts\seguiemj.ttf");
-                // Parse COLR/CPAL tables from disk without holding a second 12.9 MB font buffer in RAM.
-                ui::color_emoji::install_from_path(ctx, emj_path);
-                if let Ok(emj_bytes) = std::fs::read(emj_path) {
+                if let Some(stripped_emj) =
+                    ui::color_emoji::install_from_path_with_outline_fallback(ctx, emj_path)
+                {
                     fonts
                         .font_data
-                        .insert("win_emj".to_owned(), egui::FontData::from_owned(emj_bytes).into());
+                        .insert("win_emj".to_owned(), egui::FontData::from_owned(stripped_emj).into());
                     prop.push("win_emj".to_owned());
                     mono.push("win_emj".to_owned());
                 }
@@ -492,6 +495,7 @@ struct ZaloLiteApp {
     avatar_loading: HashSet<String>,
     failed_avatar_urls: HashMap<String, (Instant, u32)>,
     avatar_req_tx: Sender<String>,
+    last_ram_trim: Instant,
 
     conversations: Vec<Conversation>,
     conv_search_folded: HashMap<(i32, String), String>,
@@ -743,7 +747,9 @@ impl ZaloLiteApp {
                     if req_gen != worker_gen.load(Ordering::Relaxed) {
                         return None;
                     }
-                    if let Some(decoded) = ui::anim_gif::decode_animated_media(&bytes, MAX_THUMB_DIM) {
+                    if let Some(decoded) =
+                        ui::anim_gif::decode_animated_media(&bytes, MAX_ANIM_THUMB_DIM)
+                    {
                         drop(bytes);
                         if req_gen == worker_gen.load(Ordering::Relaxed) {
                             let _ = worker_tx.send(UiEvent::AnimatedGifLoaded {
@@ -909,6 +915,7 @@ impl ZaloLiteApp {
             avatar_loading: HashSet::new(),
             failed_avatar_urls: HashMap::new(),
             avatar_req_tx,
+            last_ram_trim: Instant::now(),
             conversations: Vec::new(),
             conv_search_folded: HashMap::new(),
             conv_search: String::new(),
@@ -1252,8 +1259,7 @@ impl ZaloLiteApp {
         self.pending_unread_divider_count = 0;
         self.active_msg_menu = None;
         self.msg_menu_anchor = None;
-        self.composer_popup.close();
-        self.composer_popup.stickers.clear();
+        self.composer_popup.release_hidden();
         self.labels.clear();
         self.quick_messages.clear();
         self.labels_auto_loaded = false;
@@ -1461,6 +1467,33 @@ impl ZaloLiteApp {
             }
         }
         urls
+    }
+
+    /// Evicts non-visible LRU inline image textures until both the entry cap and
+    /// `MAX_IMAGE_CACHE_BYTES` byte budget are satisfied without thrashing visible media.
+    fn evict_image_cache_if_needed(&mut self) {
+        let cap = (MAX_IMAGE_CACHE + self.visible_image_urls.len())
+            .min(MAX_IMAGE_CACHE + MAX_VISIBLE_IMAGE_PIN);
+        let mut total_bytes: usize = self.image_cache.values().map(|t| t.byte_size()).sum();
+        let mut scan_left = self.image_lru.len();
+        while (self.image_lru.len() > cap || total_bytes > MAX_IMAGE_CACHE_BYTES) && scan_left > 0 {
+            scan_left -= 1;
+            if let Some(old_key) = self.image_lru.pop_front() {
+                if self.visible_image_urls.contains(&old_key) && self.image_lru.len() < cap {
+                    self.image_lru.push_back(old_key);
+                } else if let Some(removed) = self.image_cache.remove(&old_key) {
+                    total_bytes = total_bytes.saturating_sub(removed.byte_size());
+                }
+            }
+        }
+    }
+
+    /// Trims freed OS pages from the Rust GUI process working set (throttled to avoid overhead).
+    fn trim_ram_if_due(&mut self, min_interval_secs: u64) {
+        if self.last_ram_trim.elapsed() >= Duration::from_secs(min_interval_secs) {
+            self.last_ram_trim = Instant::now();
+            win_mem::trim_current_process();
+        }
     }
 
     /// Syncs current focus/hidden/mute/active-thread state into `SharedNotifyState` for the 24/7
@@ -2028,12 +2061,19 @@ impl ZaloLiteApp {
         self.inline_search_focus_next = false;
         self.inline_search_idx = 0;
 
-        // Bump generation to cancel stale in-flight thumbnail decodes from the previous thread,
-        // while keeping already-decoded `image_cache`, `anim_gifs`, and `group_members` warm in RAM.
+        // Bump generation to cancel stale in-flight thumbnail decodes and release per-thread
+        // animation/waveform/member buffers so switching chats keeps RAM tightly bounded.
         self.thread_gen.fetch_add(1, Ordering::Relaxed);
 
         self.image_loading.clear();
         self.visible_image_urls.clear();
+        self.anim_gifs.clear();
+        self.anim_gifs.shrink_to_fit();
+        self.anim_gif_lru.clear();
+        self.voice_waveforms.clear();
+        self.voice_waveforms.shrink_to_fit();
+        self.group_members.clear();
+        self.evict_image_cache_if_needed();
         if self.voice_recording {
             win_mem::cancel_voice_recording();
             self.voice_recording = false;
@@ -2748,6 +2788,7 @@ impl ZaloLiteApp {
                         self.image_lru.push_back(url.clone());
                     }
                     self.image_cache.insert(url, tex);
+                    self.evict_image_cache_if_needed();
                 }
                 UiEvent::ScreenCaptured(res) => {
                     self.screenshot_capturing = false;
@@ -2895,25 +2936,11 @@ impl ZaloLiteApp {
                     }
                     let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
                     let tex = ctx.load_texture(&url, color_img, egui::TextureOptions::LINEAR);
-                    // Evict only non-visible entries up to `MAX_IMAGE_CACHE` so visible images/stickers
-                    // never thrash when >10 appear on screen at once.
-                    let cap = (MAX_IMAGE_CACHE + self.visible_image_urls.len())
-                        .min(MAX_IMAGE_CACHE + MAX_VISIBLE_IMAGE_PIN);
-                    let mut scan_left = self.image_lru.len();
-                    while self.image_lru.len() >= cap && scan_left > 0 {
-                        scan_left -= 1;
-                        if let Some(old_key) = self.image_lru.pop_front() {
-                            if self.visible_image_urls.contains(&old_key) {
-                                self.image_lru.push_back(old_key);
-                            } else {
-                                self.image_cache.remove(&old_key);
-                            }
-                        }
-                    }
                     if !self.image_cache.contains_key(&url) {
                         self.image_lru.push_back(url.clone());
                     }
                     self.image_cache.insert(url, tex);
+                    self.evict_image_cache_if_needed();
                 }
                 UiEvent::ImageLoadFailed { url } => {
                     self.image_loading.remove(&url);
@@ -3399,6 +3426,9 @@ impl ZaloLiteApp {
                     }
                 }
                 UiEvent::VoiceWaveformReady { msg_id, bars } => {
+                    if self.voice_waveforms.len() >= 48 {
+                        self.voice_waveforms.clear();
+                    }
                     self.voice_waveforms.insert(msg_id, bars);
                 }
                 UiEvent::FolderZippedReady {
@@ -13999,24 +14029,68 @@ impl SwApp for ZaloLiteApp {
         self.hidden_to_tray = false;
     }
 
-    /// Stops transient capture/recording and dismisses ephemeral overlays when hidden to tray,
-    /// keeping decoded images, avatars, emojis, stickers, and messages warm for instant restore.
-    fn release_hidden_resources(&mut self, _ctx: &egui::Context) {
+    fn on_idle_trim(&mut self) {
+        self.evict_image_cache_if_needed();
+        self._backend_proc.shrink_memory();
+        self.last_ram_trim = Instant::now();
+    }
+
+    /// Releases all transient textures, message/drawer/popup buffers, and SQLite page cache
+    /// when minimized or hidden to the System Tray (reloaded seamlessly from SQLite on restore).
+    fn release_hidden_resources(&mut self, ctx: &egui::Context) {
         self.thread_gen.fetch_add(1, Ordering::Relaxed);
+        self.image_cache.clear();
+        self.image_cache.shrink_to_fit();
+        self.image_lru.clear();
+        self.image_lru.shrink_to_fit();
         self.image_loading.clear();
-        self.avatar_loading.clear();
+        self.image_loading.shrink_to_fit();
+        self.anim_gifs.clear();
+        self.anim_gifs.shrink_to_fit();
+        self.anim_gif_lru.clear();
+        self.anim_gif_lru.shrink_to_fit();
+        self.visible_image_urls.clear();
+        self.failed_image_urls.clear();
         if self.voice_recording {
             win_mem::cancel_voice_recording();
             self.voice_recording = false;
             self.voice_rec_started = None;
         }
+        self.avatar_cache.clear();
+        self.avatar_cache.shrink_to_fit();
+        self.avatar_lru.clear();
+        self.avatar_lru.shrink_to_fit();
+        self.avatar_loading.clear();
+        self.avatar_loading.shrink_to_fit();
+        self.failed_avatar_urls.clear();
+        ui::color_emoji::clear_textures(ctx);
+        self.composer_popup.release_hidden();
         self.screenshot_overlay.close_and_release();
         self.active_msg_menu = None;
         self.msg_menu_anchor = None;
+        self.messages.clear();
+        self.messages.shrink_to_fit();
+        self.group_members.clear();
+        self.group_members.shrink_to_fit();
+        self.voice_waveforms.clear();
+        self.voice_waveforms.shrink_to_fit();
+        self.forward_selected.clear();
+        self.forward_selected.shrink_to_fit();
         self.qr_texture = None;
         self.qr_cached_src.clear();
+        self.wallpaper_tex = None;
+        self.wallpaper_cached_key.clear();
+        self.lightbox.close();
+        if self.hidden_to_tray {
+            self.video_player.close();
+        }
+        self.drawer.reset_for_thread("");
         self.in_flight_msg_gen = None;
+        self.highlight_until = None;
         self.toast_target = None;
+        self._backend_proc.shrink_memory();
+        self.last_ram_trim = Instant::now();
+        win_mem::trim_current_process();
     }
 
     /// Reloads conversations and the active chat from SQLite if caches were evicted while hidden,
@@ -14453,6 +14527,13 @@ impl SwApp for ZaloLiteApp {
                     }
                 }
             }
+        }
+
+        // Periodically trim cold OS pages from working set while idle or minimized.
+        if minimized {
+            self.trim_ram_if_due(5);
+        } else {
+            self.trim_ram_if_due(15);
         }
     }
 }
@@ -15577,7 +15658,16 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
             #[cfg(windows)]
             let colr_ok = std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf")
                 .ok()
-                .map(|b| ui::color_emoji::self_check_colr_rasterize(&b).is_ok())
+                .map(|b| {
+                    let colr = ui::color_emoji::self_check_colr_rasterize(&b).is_ok();
+                    let tmp_ctx = egui::Context::default();
+                    let stripped_ok = ui::color_emoji::install_from_path_with_outline_fallback(
+                        &tmp_ctx,
+                        std::path::Path::new(r"C:\Windows\Fonts\seguiemj.ttf"),
+                    )
+                    .is_some_and(|ttf| ttf.starts_with(&[0x00, 0x01, 0x00, 0x00]) && ttf.len() < 3 * 1024 * 1024);
+                    colr && stripped_ok
+                })
                 .unwrap_or(true);
             #[cfg(not(windows))]
             let colr_ok = true;

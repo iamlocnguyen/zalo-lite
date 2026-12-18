@@ -123,6 +123,8 @@ struct IPersistFileVtbl {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
+    fn GetProcessHeap() -> *mut c_void;
+    fn HeapCompact(h_heap: *mut c_void, dw_flags: u32) -> usize;
     fn SetProcessWorkingSetSize(
         process: *mut c_void,
         min_size: usize,
@@ -296,9 +298,13 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// Asks Windows to trim idle pages from the current Rust GUI process working set.
+/// Coalesces freed Windows process heap blocks and trims idle pages from the working set.
 pub fn trim_current_process() {
     unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
         let handle = GetCurrentProcess();
         let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
     }

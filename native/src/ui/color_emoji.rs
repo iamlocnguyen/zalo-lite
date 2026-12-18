@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use egui;
 
-const MAX_EMOJI_TEX_CACHE: usize = 512;
+const MAX_EMOJI_TEX_CACHE: usize = 96;
 const MAX_COMPOUND_DEPTH: usize = 8;
 
 /// Extracts a complete Unicode emoji cluster from the beginning of `s`, if present.
@@ -113,20 +113,27 @@ pub fn install(ctx: &egui::Context, font_bytes: Vec<u8>) {
 
 /// Parses `COLRv0`/`CPAL` metadata from `path` on disk and drops the raw font buffer immediately,
 /// reading individual glyph outlines from disk on cache miss to save ~12+ MB of permanent RAM.
+#[allow(dead_code)]
 pub fn install_from_path(ctx: &egui::Context, path: &Path) {
-    let Ok(font_bytes) = std::fs::read(path) else {
-        return;
-    };
-    if let Some(parsed) = ParsedColrFont::parse_disk(&font_bytes, path.to_path_buf()) {
-        let engine = Arc::new(Mutex::new(ColorEmojiEngine {
-            font: parsed,
-            tex_cache: HashMap::new(),
-            tex_lru: VecDeque::new(),
-        }));
-        ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::new("zalo_color_emoji_engine"), engine);
-        });
-    }
+    let _ = install_from_path_with_outline_fallback(ctx, path);
+}
+
+/// Parses `COLRv0`/`CPAL` metadata from `path` on disk, installs the disk-streamed emoji engine,
+/// and returns a stripped outline-only TTF (`cmap`-reachable glyphs only, without `COLR`/`CPAL`/hinting)
+/// so `egui` (`TextEdit`/sidebar previews) renders emojis with ~1 MB instead of retaining 12.9 MB.
+pub fn install_from_path_with_outline_fallback(ctx: &egui::Context, path: &Path) -> Option<Vec<u8>> {
+    let font_bytes = std::fs::read(path).ok()?;
+    let parsed = ParsedColrFont::parse_disk(&font_bytes, path.to_path_buf())?;
+    let stripped = build_stripped_outline_ttf(&font_bytes, &parsed);
+    let engine = Arc::new(Mutex::new(ColorEmojiEngine {
+        font: parsed,
+        tex_cache: HashMap::new(),
+        tex_lru: VecDeque::new(),
+    }));
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("zalo_color_emoji_engine"), engine);
+    });
+    stripped
 }
 
 /// Releases cached GPU/software emoji textures (e.g. when hiding to System Tray).
@@ -395,36 +402,55 @@ impl ParsedColrFont {
 
     fn rasterize_cluster(&self, cluster: &str, px: u16) -> Option<Vec<u8>> {
         let base_gid = self.resolve_cluster_gid(cluster)?;
-        let &(first_layer, n_layers) = self.colr_base.get(&base_gid)?;
-        if n_layers == 0 {
-            return None;
-        }
-        let start = first_layer as usize;
-        let end = start.saturating_add(n_layers as usize);
-        if end > self.colr_layers.len() {
-            return None;
-        }
-
-        let layers = &self.colr_layers[start..end];
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-
         let mut file_handle = match &self.source {
             GlyphByteSource::Disk(path) => File::open(path).ok(),
             GlyphByteSource::Owned(_) => None,
         };
         let mut scratch = Vec::new();
-        let mut layer_contours = Vec::with_capacity(layers.len());
-        for &(lgid, pal_idx) in layers {
-            let color = if pal_idx == 0xFFFF {
-                [0x08, 0x1B, 0x3A, 0xFF]
-            } else {
-                *self.cpal_colors.get(pal_idx as usize)?
-            };
+        let mut layer_contours: Vec<([u8; 4], Vec<Vec<(f32, f32)>>)> = Vec::new();
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+
+        if let Some(&(first_layer, n_layers)) = self.colr_base.get(&base_gid) {
+            if n_layers == 0 {
+                return None;
+            }
+            let start = first_layer as usize;
+            let end = start.saturating_add(n_layers as usize);
+            if end > self.colr_layers.len() {
+                return None;
+            }
+            let layers = &self.colr_layers[start..end];
+            layer_contours.reserve(layers.len());
+            for &(lgid, pal_idx) in layers {
+                let color = if pal_idx == 0xFFFF {
+                    [0x08, 0x1B, 0x3A, 0xFF]
+                } else {
+                    *self.cpal_colors.get(pal_idx as usize)?
+                };
+                let contours = self.extract_glyph_contours(
+                    lgid,
+                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    0,
+                    &mut file_handle,
+                    &mut scratch,
+                );
+                for c in &contours {
+                    for &(x, y) in c {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+                layer_contours.push((color, contours));
+            }
+        } else {
+            // Monochrome outline fallback for glyphs lacking a COLRv0 entry.
             let contours = self.extract_glyph_contours(
-                lgid,
+                base_gid,
                 [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 0,
                 &mut file_handle,
@@ -438,7 +464,7 @@ impl ParsedColrFont {
                     max_y = max_y.max(y);
                 }
             }
-            layer_contours.push((color, contours));
+            layer_contours.push(([0x1E, 0x29, 0x3B, 0xFF], contours));
         }
 
         if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
@@ -1025,4 +1051,158 @@ fn read_i16(data: &[u8], off: usize) -> Option<i16> {
 fn read_u32(data: &[u8], off: usize) -> Option<u32> {
     data.get(off..off + 4)
         .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Builds a compact outline-only TrueType container keeping only `cmap`-reachable glyphs
+/// (plus compound dependencies) and stripping `COLR`/`CPAL`/hinting tables (~12 MB saved).
+fn build_stripped_outline_ttf(data: &[u8], parsed: &ParsedColrFont) -> Option<Vec<u8>> {
+    if data.len() < 12 || parsed.loca_offsets.len() < 2 {
+        return None;
+    }
+    let num_tables = read_u16(data, 4)? as usize;
+    let mut src_tables: HashMap<[u8; 4], (usize, usize)> = HashMap::new();
+    for i in 0..num_tables {
+        let off = 12 + i * 16;
+        if off + 16 > data.len() {
+            break;
+        }
+        let tag = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+        let t_off = read_u32(data, off + 8)? as usize;
+        let t_len = read_u32(data, off + 12)? as usize;
+        if t_off.saturating_add(t_len) <= data.len() {
+            src_tables.insert(tag, (t_off, t_len));
+        }
+    }
+
+    let num_glyphs = parsed.loca_offsets.len() - 1;
+    let mut keep = vec![false; num_glyphs];
+    let mut stack: Vec<(u16, usize)> = Vec::with_capacity(parsed.cmap.len() + 1);
+    if num_glyphs > 0 {
+        stack.push((0, 0)); // Always retain .notdef (gid 0)
+    }
+    for &gid in parsed.cmap.values() {
+        stack.push((gid, 0));
+    }
+
+    while let Some((gid, depth)) = stack.pop() {
+        let idx = gid as usize;
+        if idx >= num_glyphs || keep[idx] {
+            continue;
+        }
+        keep[idx] = true;
+        if depth >= MAX_COMPOUND_DEPTH {
+            continue;
+        }
+        let Some((s, e)) = parsed.glyph_byte_range(gid) else {
+            continue;
+        };
+        let Some(g_slice) = data.get(s..e) else {
+            continue;
+        };
+        if g_slice.len() >= 10 && read_i16(g_slice, 0).unwrap_or(0) < 0 {
+            collect_compound_component_gids(&g_slice[10..], depth + 1, &mut stack);
+        }
+    }
+
+    let mut new_glyf = Vec::with_capacity(256 * 1024);
+    let mut new_loca = Vec::with_capacity((num_glyphs + 1) * 4);
+    for (idx, &retain) in keep.iter().enumerate() {
+        new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+        if retain {
+            if let Some((s, e)) = parsed.glyph_byte_range(idx as u16) {
+                if let Some(g_slice) = data.get(s..e) {
+                    new_glyf.extend_from_slice(g_slice);
+                    while new_glyf.len() % 4 != 0 {
+                        new_glyf.push(0);
+                    }
+                }
+            }
+        }
+    }
+    new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+
+    let &(head_off, head_len) = src_tables.get(b"head")?;
+    if head_len < 54 {
+        return None;
+    }
+    let mut new_head = data.get(head_off..head_off + head_len)?.to_vec();
+    new_head[8..12].fill(0); // checkSumAdjustment unused by ab_glyph
+    new_head[50..52].copy_from_slice(&1i16.to_be_bytes()); // indexToLocFormat = 1 (u32 offsets)
+
+    let mut out_tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    for tag in [b"OS/2", b"cmap", b"hhea", b"hmtx", b"maxp", b"name", b"post"] {
+        if let Some(&(off, len)) = src_tables.get(tag) {
+            if let Some(slice) = data.get(off..off + len) {
+                out_tables.push((*tag, slice.to_vec()));
+            }
+        }
+    }
+    out_tables.push((*b"head", new_head));
+    out_tables.push((*b"loca", new_loca));
+    out_tables.push((*b"glyf", new_glyf));
+    out_tables.sort_by_key(|(tag, _)| *tag);
+
+    let nt = u16::try_from(out_tables.len()).ok()?;
+    let max_pow2 = (nt as u32).next_power_of_two() >> if nt.is_power_of_two() { 0 } else { 1 };
+    let search_range = (max_pow2 as u16).saturating_mul(16);
+    let entry_selector = (max_pow2.trailing_zeros()) as u16;
+    let range_shift = nt.saturating_mul(16).saturating_sub(search_range);
+
+    let header_len = 12 + out_tables.len() * 16;
+    let total_body: usize = out_tables.iter().map(|(_, b)| (b.len() + 3) & !3).sum();
+    let mut ttf = Vec::with_capacity(header_len + total_body);
+    ttf.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    ttf.extend_from_slice(&nt.to_be_bytes());
+    ttf.extend_from_slice(&search_range.to_be_bytes());
+    ttf.extend_from_slice(&entry_selector.to_be_bytes());
+    ttf.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut cur_off = header_len;
+    for (tag, body) in &out_tables {
+        let len = body.len() as u32;
+        ttf.extend_from_slice(tag);
+        ttf.extend_from_slice(&sfnt_checksum(body).to_be_bytes());
+        ttf.extend_from_slice(&(cur_off as u32).to_be_bytes());
+        ttf.extend_from_slice(&len.to_be_bytes());
+        cur_off += (body.len() + 3) & !3;
+    }
+    for (_, body) in &out_tables {
+        ttf.extend_from_slice(body);
+        while ttf.len() % 4 != 0 {
+            ttf.push(0);
+        }
+    }
+    Some(ttf)
+}
+
+fn collect_compound_component_gids(comp_bytes: &[u8], depth: usize, stack: &mut Vec<(u16, usize)>) {
+    let mut cur = 0usize;
+    let g_end = comp_bytes.len();
+    while cur + 4 <= g_end {
+        let Some(flags) = read_u16(comp_bytes, cur) else { break };
+        let Some(comp_gid) = read_u16(comp_bytes, cur + 2) else { break };
+        cur += 4;
+        stack.push((comp_gid, depth));
+        cur += if (flags & 0x0001) != 0 { 4 } else { 2 };
+        if (flags & 0x0008) != 0 {
+            cur += 2;
+        } else if (flags & 0x0040) != 0 {
+            cur += 4;
+        } else if (flags & 0x0080) != 0 {
+            cur += 8;
+        }
+        if (flags & 0x0020) == 0 || cur > g_end {
+            break;
+        }
+    }
+}
+
+fn sfnt_checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    for chunk in data.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        sum = sum.wrapping_add(u32::from_be_bytes(word));
+    }
+    sum
 }
