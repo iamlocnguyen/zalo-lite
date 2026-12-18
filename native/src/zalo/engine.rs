@@ -2963,10 +2963,17 @@ impl ZaloEngine {
         );
     }
 
-    /// Asks SQLite to release idle page-cache memory (e.g. when hidden to System Tray).
+    /// Asks SQLite to release idle page-cache memory without blocking on WAL checkpoint.
     pub fn shrink_memory(&self) {
         if let Ok(db) = self.store.lock() {
             db.shrink_memory();
+        }
+    }
+
+    /// Checkpoints SQLite WAL and releases page-cache memory when hidden to System Tray.
+    pub fn shrink_memory_deep(&self) {
+        if let Ok(db) = self.store.lock() {
+            db.shrink_memory_deep();
         }
     }
 

@@ -58,9 +58,14 @@ impl BackendProcess {
         self.engine.stop_for_unsupported_version();
     }
 
-    /// Releases idle SQLite page-cache memory when hiding the UI to System Tray.
+    /// Releases idle SQLite page-cache memory without blocking on WAL checkpoint.
     pub fn shrink_memory(&self) {
         self.engine.shrink_memory();
+    }
+
+    /// Checkpoints SQLite WAL and releases page-cache memory when hiding the UI to System Tray.
+    pub fn shrink_memory_deep(&self) {
+        self.engine.shrink_memory_deep();
     }
 
     /// Gracefully stops WebSocket listeners and checkpoints SQLite WAL before process exit.

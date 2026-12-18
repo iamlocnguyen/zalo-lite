@@ -83,16 +83,16 @@ use crate::ui::todo_view::{
 };
 use crate::ui::video_player::{render_video_player_modal, VideoPlayerAction, VideoPlayerState};
 
-const MAX_UI_MESSAGES: usize = 40;
-const MAX_EXPANDED_MESSAGES: usize = 300;
-const MAX_IMAGE_CACHE: usize = 20;
-const MAX_VISIBLE_IMAGE_PIN: usize = 24;
-const MAX_THUMB_DIM: u32 = 256;
-const MAX_ANIM_THUMB_DIM: u32 = 180;
-const MAX_IMAGE_CACHE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_AVATAR_CACHE: usize = 48;
-const AVATAR_THUMB_DIM: u32 = 48;
-const MAX_ANIM_GIFS: usize = 4;
+const MAX_UI_MESSAGES: usize = 60;
+const MAX_EXPANDED_MESSAGES: usize = 500;
+const MAX_IMAGE_CACHE: usize = 40;
+const MAX_VISIBLE_IMAGE_PIN: usize = 32;
+const MAX_THUMB_DIM: u32 = 400;
+const MAX_ANIM_THUMB_DIM: u32 = 220;
+const MAX_IMAGE_CACHE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_AVATAR_CACHE: usize = 96;
+const AVATAR_THUMB_DIM: u32 = 64;
+const MAX_ANIM_GIFS: usize = 6;
 
 struct AnimGifState {
     frames: Vec<(egui::ColorImage, u32)>,
@@ -2061,15 +2061,12 @@ impl ZaloLiteApp {
         self.inline_search_focus_next = false;
         self.inline_search_idx = 0;
 
-        // Bump generation to cancel stale in-flight thumbnail decodes and release per-thread
-        // animation/waveform/member buffers so switching chats keeps RAM tightly bounded.
+        // Bump generation to cancel stale in-flight thumbnail decodes while keeping decoded
+        // `image_cache` and `anim_gifs` warm under LRU caps for instant back-and-forth switching.
         self.thread_gen.fetch_add(1, Ordering::Relaxed);
 
         self.image_loading.clear();
         self.visible_image_urls.clear();
-        self.anim_gifs.clear();
-        self.anim_gifs.shrink_to_fit();
-        self.anim_gif_lru.clear();
         self.voice_waveforms.clear();
         self.voice_waveforms.shrink_to_fit();
         self.group_members.clear();
@@ -14035,8 +14032,34 @@ impl SwApp for ZaloLiteApp {
         self.last_ram_trim = Instant::now();
     }
 
+    /// Releases heavy transient overlays and animations when minimized to the taskbar while
+    /// preserving active messages, avatars, and LRU thumbnails for instant Zalo PC restore.
+    fn release_minimized_resources(&mut self, _ctx: &egui::Context) {
+        self.image_loading.clear();
+        self.avatar_loading.clear();
+        self.anim_gifs.clear();
+        self.anim_gifs.shrink_to_fit();
+        self.anim_gif_lru.clear();
+        self.anim_gif_lru.shrink_to_fit();
+        if self.voice_recording {
+            win_mem::cancel_voice_recording();
+            self.voice_recording = false;
+            self.voice_rec_started = None;
+        }
+        self.composer_popup.close();
+        self.screenshot_overlay.close_and_release();
+        self.active_msg_menu = None;
+        self.msg_menu_anchor = None;
+        self.qr_texture = None;
+        self.qr_cached_src.clear();
+        self.lightbox.close();
+        self.evict_image_cache_if_needed();
+        self._backend_proc.shrink_memory();
+        self.last_ram_trim = Instant::now();
+    }
+
     /// Releases all transient textures, message/drawer/popup buffers, and SQLite page cache
-    /// when minimized or hidden to the System Tray (reloaded seamlessly from SQLite on restore).
+    /// when hidden to the System Tray (reloaded seamlessly from SQLite on restore).
     fn release_hidden_resources(&mut self, ctx: &egui::Context) {
         self.thread_gen.fetch_add(1, Ordering::Relaxed);
         self.image_cache.clear();
@@ -14088,7 +14111,7 @@ impl SwApp for ZaloLiteApp {
         self.in_flight_msg_gen = None;
         self.highlight_until = None;
         self.toast_target = None;
-        self._backend_proc.shrink_memory();
+        self._backend_proc.shrink_memory_deep();
         self.last_ram_trim = Instant::now();
         win_mem::trim_current_process();
     }
@@ -14529,11 +14552,10 @@ impl SwApp for ZaloLiteApp {
             }
         }
 
-        // Periodically trim cold OS pages from working set while idle or minimized.
+        // Periodically trim cold OS pages only while minimized; active sessions rely on
+        // `sw_host`'s 30s idle timer so scrolling never stutters from forced page-outs.
         if minimized {
-            self.trim_ram_if_due(5);
-        } else {
-            self.trim_ram_if_due(15);
+            self.trim_ram_if_due(30);
         }
     }
 }
@@ -15961,25 +15983,6 @@ fn cleanup_legacy_call_dirs(data_dir: &std::path::Path) {
     });
 }
 
-/// Returns `true` when `exe` lives inside a Cargo `target` build directory whose parent holds
-/// `Cargo.toml`, so developer builds run directly from the code directory instead of copying to AppData.
-#[cfg(windows)]
-fn is_repo_target_build(exe: &std::path::Path) -> bool {
-    let mut cur = exe.parent();
-    while let Some(dir) = cur {
-        if dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("target"))
-            && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file())
-        {
-            return true;
-        }
-        cur = dir.parent();
-    }
-    false
-}
-
 /// Ensures `Desktop\Zalo Lite.lnk` points to the active workspace build when launched from a Cargo
 /// `target` directory, or otherwise to the canonical installation executable.
 #[cfg(windows)]
@@ -15988,7 +15991,7 @@ fn ensure_canonical_shortcut_if_applicable() {
         return;
     }
     let target = match std::env::current_exe() {
-        Ok(cur) if is_repo_target_build(&cur) => cur,
+        Ok(cur) if updater::is_repo_target_build(&cur) => cur,
         _ => zalo::dpapi::install_dir().join("ZaloLite.exe"),
     };
     if target.is_file() {
@@ -16051,7 +16054,7 @@ fn maybe_bootstrap_canonical_windows() -> Result<bool, String> {
         .map_err(|e| format!("Không xác định được đường dẫn ứng dụng: {e}"))?;
 
     if is_inside_updates_dir(&current_exe, &install_dir)
-        || is_repo_target_build(&current_exe)
+        || updater::is_repo_target_build(&current_exe)
         || win_mem::same_windows_path(&current_exe, &canonical_exe)
     {
         return Ok(false);

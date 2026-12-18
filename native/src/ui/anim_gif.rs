@@ -5,10 +5,10 @@ use std::io::Cursor;
 use image::{imageops::FilterType, AnimationDecoder, ImageBuffer, Rgba};
 
 const MAX_GIF_DIM: u32 = 2048;
-const MAX_GIF_FRAMES: usize = 24;
+const MAX_GIF_FRAMES: usize = 40;
 const MAX_GIF_BYTES: usize = 10 * 1024 * 1024;
-/// Caps total uncompressed RGBA frames per decoded animation (~1.5 MB) to keep sticker/GIF RAM minimal.
-const MAX_ANIM_DECODED_BYTES: usize = 1536 * 1024;
+/// Caps total uncompressed RGBA frames per decoded animation (~2.5 MB) so stickers/GIFs loop smoothly without bloating RAM.
+const MAX_ANIM_DECODED_BYTES: usize = 2560 * 1024;
 
 /// Single decoded thumbnail frame with display delay in milliseconds.
 pub struct DecodedGif {

@@ -145,18 +145,13 @@ pub struct ComposerPopupState {
 }
 
 impl ComposerPopupState {
-    /// Closes any active popup and releases transient sticker/GIF lists without discarding
-    /// recently used emoji/sticker history.
+    /// Closes any active popup and releases heavy transient store/GIF lists while keeping the
+    /// active sticker pack cache warm for instant reopening during the session.
     pub fn close(&mut self) {
         self.active = ComposerPopup::None;
         self.sticker_loading = false;
         self.gif_loading = false;
         self.sticker_store_open = false;
-        self.selected_category_id = None;
-        self.stickers.clear();
-        self.stickers.shrink_to_fit();
-        self.category_cache.clear();
-        self.category_cache.shrink_to_fit();
         self.sticker_store_packs.clear();
         self.sticker_store_packs.shrink_to_fit();
         self.gifs.clear();
@@ -166,6 +161,11 @@ impl ComposerPopupState {
     /// Releases all transient popup caches when hiding to System Tray or logging out.
     pub fn release_hidden(&mut self) {
         self.close();
+        self.selected_category_id = None;
+        self.stickers.clear();
+        self.stickers.shrink_to_fit();
+        self.category_cache.clear();
+        self.category_cache.shrink_to_fit();
         self.sticker_categories.clear();
         self.sticker_categories.shrink_to_fit();
         self.categories_loading = false;

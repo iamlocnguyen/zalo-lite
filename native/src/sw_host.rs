@@ -51,6 +51,10 @@ pub trait SwApp {
     /// Releases transient UI caches and trims memory when entering the System Tray.
     fn release_hidden_resources(&mut self, ctx: &egui::Context);
 
+    /// Releases heavy transient overlays and trims memory when minimized to the taskbar,
+    /// keeping active messages and avatars warm for instant restore like Zalo PC.
+    fn release_minimized_resources(&mut self, _ctx: &egui::Context) {}
+
     /// Reloads visible state from SQLite when restored from the System Tray.
     fn on_restored_from_tray(&mut self, ctx: &egui::Context);
 
@@ -98,7 +102,7 @@ where
         egui_ctx,
         viewport_builder,
         app,
-        renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false),
+        renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra),
         window: None,
         sb_ctx: None,
         surface: None,
@@ -413,7 +417,7 @@ impl<A: SwApp> SoftwareHost<A> {
             self.next_repaint_at = None;
             self.next_idle_trim_at = None;
             self.flush_texture_delta(&full_output.textures_delta);
-            self.app.release_hidden_resources(&self.egui_ctx);
+            self.app.release_minimized_resources(&self.egui_ctx);
             let freed = self.egui_ctx.tex_manager().write().take_delta();
             self.flush_texture_delta(&freed);
             crate::win_mem::trim_current_process();
@@ -422,7 +426,6 @@ impl<A: SwApp> SoftwareHost<A> {
         }
         if !minimized && self.was_minimized {
             self.was_minimized = false;
-            self.app.on_restored_from_tray(&self.egui_ctx);
             win.request_redraw();
         }
 
@@ -471,7 +474,7 @@ impl<A: SwApp> SoftwareHost<A> {
             self.schedule_repaint(repaint_delay);
         }
         if !minimized && self.next_idle_trim_at.is_none() {
-            self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(6));
+            self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(30));
         }
     }
 }
@@ -614,7 +617,7 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
                         | WindowEvent::CursorMoved { .. }
                 ) && !win.is_minimized().unwrap_or(false)
                 {
-                    self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(6));
+                    self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(30));
                 }
                 let is_paste = self.window_focused
                     && matches!(

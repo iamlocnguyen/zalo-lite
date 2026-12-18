@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use egui;
 
-const MAX_EMOJI_TEX_CACHE: usize = 96;
+const MAX_EMOJI_TEX_CACHE: usize = 160;
 const MAX_COMPOUND_DEPTH: usize = 8;
 
 /// Extracts a complete Unicode emoji cluster from the beginning of `s`, if present.

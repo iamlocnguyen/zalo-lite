@@ -113,9 +113,9 @@ impl ChatStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
-            PRAGMA cache_size = -512;
+            PRAGMA cache_size = -1500;
             PRAGMA mmap_size = 0;
-            PRAGMA temp_store = FILE;
+            PRAGMA temp_store = MEMORY;
             PRAGMA wal_autocheckpoint = 100;
 
             CREATE TABLE IF NOT EXISTS conversations (
@@ -3037,8 +3037,13 @@ impl ChatStore {
         Ok(())
     }
 
-    /// Checkpoints WAL and releases freeable SQLite page cache memory while idle or hidden.
+    /// Releases freeable SQLite page cache memory while idle or minimized without blocking on WAL I/O.
     pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
+    /// Checkpoints WAL and releases freeable SQLite page cache memory when hiding to System Tray.
+    pub fn shrink_memory_deep(&self) {
         let _ = self
             .conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");

@@ -358,10 +358,38 @@ pub fn is_valid_official_asset_url(raw_url: &str, expected_version: &str) -> boo
     validate_asset_url_with_policy(raw_url, &clean_ver, &OriginPolicy::GitHubOfficial).is_ok()
 }
 
-/// Returns `true` when mandatory auto-update checks are active (all release builds, plus debug
-/// builds when `ZALO_LITE_UPDATE_MANIFEST_URL` is explicitly configured for local testing).
+/// Returns `true` when `exe` lives inside a Cargo `target` build directory whose parent holds
+/// `Cargo.toml`, so local workspace builds always follow local source code instead of copying to
+/// AppData or overwriting themselves with a fixed GitHub release version.
+pub fn is_repo_target_build(exe: &Path) -> bool {
+    let mut cur = exe.parent();
+    while let Some(dir) = cur {
+        if dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+            && dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file())
+        {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+/// Returns `true` when mandatory auto-update checks are active (distributed release builds outside
+/// a Cargo workspace `target` directory, plus any build when `ZALO_LITE_UPDATE_MANIFEST_URL` is
+/// explicitly configured for local testing).
 pub fn is_auto_update_enforced() -> bool {
-    !cfg!(debug_assertions) || std::env::var_os(ENV_MANIFEST_OVERRIDE).is_some()
+    if std::env::var_os(ENV_MANIFEST_OVERRIDE).is_some() {
+        return true;
+    }
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    !std::env::current_exe()
+        .ok()
+        .is_some_and(|p| is_repo_target_build(&p))
 }
 
 /// Clears anti-loop apply attempt counters when the user explicitly clicks "Thử lại".
