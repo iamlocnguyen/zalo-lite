@@ -135,28 +135,6 @@ pub fn send_text_message_with_urgency(
     Ok((msg_id, client_id.to_string()))
 }
 
-/// Uploads an image buffer (`jpg`/`png`/`webp`, ≤ 25 MB) at HD quality and sends it as a photo message.
-pub fn upload_and_send_image(
-    agent: &ureq::Agent,
-    session: &ZaloSession,
-    thread_type: i32,
-    thread_id: &str,
-    raw_file_name: &str,
-    bytes: &[u8],
-    caption: &str,
-) -> Result<(String, String, String, String), String> {
-    upload_and_send_image_ex(
-        agent,
-        session,
-        thread_type,
-        thread_id,
-        raw_file_name,
-        bytes,
-        caption,
-        true,
-    )
-}
-
 /// Uploads an image buffer with selectable quality (`hd = true` keeps original bytes;
 /// `hd = false` downscales large photos to 1280px JPEG 82% for fast Standard sending).
 #[allow(clippy::too_many_arguments)]
@@ -1059,17 +1037,6 @@ pub fn set_mute_remote_duration(
     Ok(())
 }
 
-/// Mutes or unmutes a conversation remotely (`setMute`).
-pub fn set_mute_remote(
-    agent: &ureq::Agent,
-    session: &ZaloSession,
-    thread_type: i32,
-    thread_id: &str,
-    muted: bool,
-) -> Result<(), String> {
-    set_mute_remote_duration(agent, session, thread_type, thread_id, if muted { -1 } else { 0 })
-}
-
 /// Marks a conversation as unread remotely (`addUnreadMark`).
 pub fn add_unread_mark_remote(
     agent: &ureq::Agent,
@@ -1648,18 +1615,6 @@ pub fn send_link_with_preview(
     };
     let _ = call_zalo_api(agent, session, "POST", &url, &[("nretry", "0")], Some(&Value::Object(params)))?;
     Ok(())
-}
-
-/// Sends a link message (`sendLink`).
-pub fn send_link(
-    agent: &ureq::Agent,
-    session: &ZaloSession,
-    thread_type: i32,
-    thread_id: &str,
-    link: &str,
-    msg: &str,
-) -> Result<(), String> {
-    send_link_with_preview(agent, session, thread_type, thread_id, link, msg, link, "", "")
 }
 
 /// Calls Zalo's `/api/message/renewlink` (`commandId: 12094`) to refresh expired CDN URLs

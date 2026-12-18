@@ -39,6 +39,7 @@ pub struct Conversation {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub avatar_url: String,
     #[serde(default)]
     pub last_message_preview: String,
@@ -137,6 +138,7 @@ pub struct QuoteInfo {
     #[serde(default)]
     pub msg_id: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub sender_id: String,
     #[serde(default)]
     pub sender_name: String,
@@ -245,7 +247,7 @@ pub struct AttachmentItem {
 }
 
 /// Local UI delivery state for optimistic outbound messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DeliveryStatus {
     #[default]
     Sent,
@@ -264,6 +266,7 @@ pub struct ChatMessage {
     #[serde(default)]
     pub msg_id: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub sender_id: String,
     #[serde(default)]
     pub sender_name: String,
@@ -334,6 +337,7 @@ pub struct GroupMember {
     #[serde(default)]
     pub display_name: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub avatar_url: String,
 }
 
@@ -358,6 +362,7 @@ pub struct SearchResult {
     #[serde(default)]
     pub msg_id: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub sender_id: String,
     #[serde(default)]
     pub sender_name: String,
@@ -517,6 +522,7 @@ pub struct SentFriendRequest {
     #[serde(default)]
     pub message: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub time: i64,
 }
 
@@ -541,6 +547,7 @@ pub struct FriendRecommItem {
     #[serde(default)]
     pub message: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub time: i64,
 }
 
@@ -670,10 +677,12 @@ pub struct PrivacySettings {
     #[serde(default)]
     pub receive_message: i32,
     #[serde(default)]
+    #[allow(dead_code)]
     pub accept_call: i32,
     #[serde(default)]
     pub quick_message: i32,
     #[serde(default)]
+    #[allow(dead_code)]
     pub archived_chat: i32,
 }
 
@@ -794,7 +803,6 @@ pub enum UiEvent {
         group_id: String,
         members: Vec<GroupMember>,
     },
-    SearchResults(Vec<SearchResult>),
     Stickers(Vec<StickerItem>),
     StickerCategories(Vec<StickerCategory>),
     StickerStoreLoaded(Vec<StickerCategory>),

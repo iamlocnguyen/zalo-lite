@@ -88,7 +88,9 @@ pub struct SyncSessionSettings<'a> {
 /// Partition-level error returned by the phone when a batch fails to upload.
 #[derive(Debug, Clone)]
 pub struct SyncPartitionError {
+    #[allow(dead_code)]
     pub partition: String,
+    #[allow(dead_code)]
     pub code: i64,
 }
 

@@ -1,6 +1,8 @@
 //! Zalo PC-faithful chat feed presentation, bubble grouping, scroll-anchor pagination,
 //! borderless stickers, clickable quotes, unread divider, and unified hover/context menus.
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, TimeZone};
@@ -58,6 +60,10 @@ pub struct ChatScrollState {
     pub new_while_scrolled_up: i32,
     pub last_auto_load_at: Option<Instant>,
     pub unread_divider_msg_id: Option<String>,
+    /// Cached `(row_fingerprint, measured_total_height)` keyed by message ID for offscreen culling.
+    pub row_heights: HashMap<String, (u64, f32)>,
+    /// Layout context key `(thread_type, thread_id, row_avail_w_bits, font_scale_bits)` invalidating `row_heights`.
+    pub cached_layout_key: Option<(i32, String, u32, u32)>,
 }
 
 impl ChatScrollState {
@@ -68,6 +74,8 @@ impl ChatScrollState {
         self.new_while_scrolled_up = 0;
         self.last_auto_load_at = None;
         self.unread_divider_msg_id = None;
+        self.row_heights.clear();
+        self.cached_layout_key = None;
     }
 }
 
@@ -416,6 +424,69 @@ pub fn format_day_smart(ts_ms: i64) -> String {
         return format!("{wd}, {}", dt.format("%d/%m/%Y"));
     }
     dt.format("%d/%m/%Y").to_string()
+}
+
+/// Returns a compact local-calendar day key (`num_days_from_ce`) with zero allocations.
+fn local_day_key(ts_ms: i64) -> Option<i32> {
+    if ts_ms <= 0 {
+        return None;
+    }
+    Local
+        .timestamp_millis_opt(ts_ms)
+        .single()
+        .map(|dt| dt.date_naive().num_days_from_ce())
+}
+
+/// Computes a fast visual fingerprint for a feed row so offscreen messages with unchanged
+/// layout inputs can skip `egui` text/emoji shaping and reuse their exact measured height.
+#[allow(clippy::too_many_arguments)]
+fn msg_row_fingerprint(
+    m: &ChatMessage,
+    meta: MessageGroupMeta,
+    show_unread_divider: bool,
+    show_day_divider: bool,
+    is_latest_self: bool,
+    is_highlighted: bool,
+    is_batch_selected: bool,
+    multi_select_mode: bool,
+    has_primary_img_tex: bool,
+    has_quote_thumb_tex: bool,
+    is_voice_active: bool,
+    has_search_highlight: bool,
+    poll_state: Option<(bool, i64)>,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    m.msg_id.hash(&mut h);
+    m.kind.hash(&mut h);
+    m.deleted.hash(&mut h);
+    m.delivery.hash(&mut h);
+    m.text.len().hash(&mut h);
+    m.url.hash(&mut h);
+    m.attachments.len().hash(&mut h);
+    m.quote.as_ref().map(|q| (&q.msg_id, q.text.len())).hash(&mut h);
+    m.reactions.len().hash(&mut h);
+    for r in &m.reactions {
+        r.icon.hash(&mut h);
+        r.count.hash(&mut h);
+    }
+    (meta.pos as u8).hash(&mut h);
+    meta.is_borderless_sticker.hash(&mut h);
+    meta.show_avatar.hash(&mut h);
+    meta.show_sender_name.hash(&mut h);
+    meta.show_timestamp.hash(&mut h);
+    meta.bottom_spacing.to_bits().hash(&mut h);
+    show_unread_divider.hash(&mut h);
+    show_day_divider.hash(&mut h);
+    is_latest_self.hash(&mut h);
+    is_highlighted.hash(&mut h);
+    is_batch_selected.hash(&mut h);
+    multi_select_mode.hash(&mut h);
+    has_primary_img_tex.hash(&mut h);
+    has_quote_thumb_tex.hash(&mut h);
+    is_voice_active.hash(&mut h);
+    has_search_highlight.hash(&mut h);
+    poll_state.hash(&mut h);
+    h.finish()
 }
 
 fn same_calendar_day(ts_a: i64, ts_b: i64) -> bool {
@@ -1176,7 +1247,11 @@ pub fn render_chat_feed(
         .iter()
         .find(|c| c.thread_type == feed.thread_type && c.thread_id == feed.thread_id);
 
-    let mention_tokens: Vec<String> = if feed.thread_type == 1 {
+    let mut mention_tokens_cache: Option<Vec<String>> = None;
+    let build_mention_tokens = || -> Vec<String> {
+        if feed.thread_type != 1 {
+            return Vec::new();
+        }
         let mut toks = vec!["@All".to_string()];
         if let Some(gms) = feed.group_members {
             for gm in gms.iter().take(60) {
@@ -1187,8 +1262,6 @@ pub fn render_chat_feed(
             }
         }
         toks
-    } else {
-        Vec::new()
     };
     let react_picker_id = egui::Id::new("zalo_react_picker_msg");
     let mut active_react_picker: Option<String> =
@@ -1331,6 +1404,17 @@ pub fn render_chat_feed(
         .stick_to_bottom(!feed.is_viewing_history_window && ui_state.scroll_state.at_bottom)
         .show(ui, |ui| {
             let row_avail_w = ui.available_width().min((feed_w - 8.0).max(200.0));
+            let layout_key = (
+                feed.thread_type,
+                feed.thread_id.to_string(),
+                row_avail_w.to_bits(),
+                font_scale.to_bits(),
+            );
+            if ui_state.scroll_state.cached_layout_key.as_ref() != Some(&layout_key) {
+                ui_state.scroll_state.row_heights.clear();
+                ui_state.scroll_state.cached_layout_key = Some(layout_key);
+            }
+            let scroll_clip = ui.clip_rect();
             if feed.has_more_history {
                 ui.vertical_centered(|ui| {
                     ui.add_enabled_ui(!feed.loading_older_history, |ui| {
@@ -1453,44 +1537,23 @@ pub fn render_chat_feed(
                 });
             }
 
-            let mut last_day = String::new();
+            let mut last_day_key: Option<i32> = None;
             let msg_count = feed.messages.len();
 
             for (idx, meta) in group_meta.iter().enumerate().take(msg_count) {
                 let m = &feed.messages[idx];
                 let meta = *meta;
 
-                // Unread messages divider right above the first unread incoming message.
-                if ui_state.scroll_state.unread_divider_msg_id.as_deref() == Some(m.msg_id.as_str()) {
-                    ui.add_space(6.0);
-                    render_centered_divider(ui, p, row_avail_w, "Tin nhắn chưa đọc", true);
-                    ui.add_space(6.0);
+                let show_unread_divider =
+                    ui_state.scroll_state.unread_divider_msg_id.as_deref() == Some(m.msg_id.as_str());
+                let cur_day_key = local_day_key(m.ts);
+                let show_day_divider = cur_day_key.is_some() && cur_day_key != last_day_key;
+                if cur_day_key.is_some() {
+                    last_day_key = cur_day_key;
                 }
 
-                let day_label = format_day_smart(m.ts);
-                if !day_label.is_empty() && day_label != last_day {
-                    last_day = day_label.clone();
-                    ui.add_space(6.0);
-                    render_centered_divider(ui, p, row_avail_w, &day_label, false);
-                    ui.add_space(8.0);
-                }
-
-                if m.kind == "system" && !m.deleted {
-                    ui.add_space(4.0);
-                    let sys_txt = if m.text.trim().is_empty() {
-                        "Thông báo hệ thống"
-                    } else {
-                        m.text.trim()
-                    };
-                    render_system_event_pill(ui, p, row_avail_w, sys_txt);
-                    ui.add_space(6.0);
-                    continue;
-                }
-
-                if m.thread_type == 1 && m.kind == "poll" && !m.deleted {
-                    ui.add_space(6.0);
-                    let matched_poll = feed
-                        .board_items
+                let matched_poll = if m.thread_type == 1 && m.kind == "poll" && !m.deleted {
+                    feed.board_items
                         .iter()
                         .find(|b| {
                             b.board_type == 3
@@ -1523,15 +1586,126 @@ pub fn render_chat_feed(
                                         (b_ms - m.ts).abs() < 300_000
                                     })
                             }
-                        });
+                        })
+                } else {
+                    None
+                };
+
+                let img_url = primary_image_url(m);
+                let is_highlighted = feed.highlight_msg_id == Some(m.msg_id.as_str());
+                let is_batch_selected =
+                    feed.multi_select_mode && feed.selected_msg_ids.contains(&m.msg_id);
+                let is_latest_self = latest_self_sent_id == Some(m.msg_id.as_str());
+                let has_primary_img_tex =
+                    !img_url.is_empty() && feed.image_cache.contains_key(img_url);
+                let has_quote_thumb_tex = m
+                    .quote
+                    .as_ref()
+                    .is_some_and(|q| !q.thumb.is_empty() && feed.image_cache.contains_key(&q.thumb));
+                let is_voice_active = feed.playing_voice_msg_id == Some(m.msg_id.as_str())
+                    || feed.loading_voice_msg_id == Some(m.msg_id.as_str());
+                let poll_state = matched_poll.map(|b| {
+                    (
+                        b.closed,
+                        b.options.iter().map(|o| o.votes).sum::<i64>(),
+                    )
+                });
+                let row_key = if !m.msg_id.is_empty() {
+                    m.msg_id.as_str()
+                } else {
+                    m.client_msg_id.as_deref().unwrap_or("")
+                };
+                let fp = msg_row_fingerprint(
+                    m,
+                    meta,
+                    show_unread_divider,
+                    show_day_divider,
+                    is_latest_self,
+                    is_highlighted,
+                    is_batch_selected,
+                    feed.multi_select_mode,
+                    has_primary_img_tex,
+                    has_quote_thumb_tex,
+                    is_voice_active,
+                    feed.search_highlight.is_some(),
+                    poll_state,
+                );
+
+                let must_render_row = row_key.is_empty()
+                    || feed.scroll_to_msg_id == Some(m.msg_id.as_str())
+                    || pending_anchor.as_ref().is_some_and(|a| a.msg_id == m.msg_id)
+                    || ui_state.active_msg_menu.as_deref() == Some(m.msg_id.as_str())
+                    || active_react_picker.as_deref() == Some(m.msg_id.as_str())
+                    || is_highlighted;
+                if !must_render_row {
+                    if let Some(&(cached_fp, cached_h)) =
+                        ui_state.scroll_state.row_heights.get(row_key)
+                    {
+                        if cached_fp == fp && cached_h > 0.0 {
+                            let cur_y = ui.cursor().top();
+                            if cur_y + cached_h < scroll_clip.top() - 220.0
+                                || cur_y > scroll_clip.bottom() + 220.0
+                            {
+                                ui.allocate_space(egui::vec2(row_avail_w, cached_h));
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                let row_start_y = ui.cursor().top();
+
+                // Unread messages divider right above the first unread incoming message.
+                if show_unread_divider {
+                    ui.add_space(6.0);
+                    render_centered_divider(ui, p, row_avail_w, "Tin nhắn chưa đọc", true);
+                    ui.add_space(6.0);
+                }
+
+                if show_day_divider {
+                    let day_label = format_day_smart(m.ts);
+                    if !day_label.is_empty() {
+                        ui.add_space(6.0);
+                        render_centered_divider(ui, p, row_avail_w, &day_label, false);
+                        ui.add_space(8.0);
+                    }
+                }
+
+                if m.kind == "system" && !m.deleted {
+                    ui.add_space(4.0);
+                    let sys_txt = if m.text.trim().is_empty() {
+                        "Thông báo hệ thống"
+                    } else {
+                        m.text.trim()
+                    };
+                    render_system_event_pill(ui, p, row_avail_w, sys_txt);
+                    ui.add_space(6.0);
+                    if !row_key.is_empty() {
+                        let measured_h = (ui.cursor().top() - row_start_y).max(0.0);
+                        ui_state
+                            .scroll_state
+                            .row_heights
+                            .insert(row_key.to_string(), (fp, measured_h));
+                    }
+                    continue;
+                }
+
+                if m.thread_type == 1 && m.kind == "poll" && !m.deleted {
+                    ui.add_space(6.0);
                     render_inline_poll_card(ui, p, row_avail_w, m, matched_poll, &mut actions);
                     ui.add_space(8.0);
+                    if !row_key.is_empty() {
+                        let measured_h = (ui.cursor().top() - row_start_y).max(0.0);
+                        ui_state
+                            .scroll_state
+                            .row_heights
+                            .insert(row_key.to_string(), (fp, measured_h));
+                    }
                     continue;
                 }
 
                 let standalone_img = is_standalone_image(m);
                 let borderless_media = meta.is_borderless_sticker || standalone_img;
-                let img_url = primary_image_url(m);
                 let inner_max = (max_bubble_w - 26.0).max(120.0);
                 let self_content_w = if m.is_self {
                     compute_self_content_width(
@@ -1539,7 +1713,7 @@ pub fn render_chat_feed(
                         p,
                         m,
                         meta,
-                        latest_self_sent_id == Some(m.msg_id.as_str()),
+                        is_latest_self,
                         img_url,
                         inner_max,
                         font_scale,
@@ -1553,8 +1727,6 @@ pub fn render_chat_feed(
                 let mut bubble_image_url: Option<String> = None;
                 let selectable_for_batch =
                     !m.deleted && m.delivery == DeliveryStatus::Sent && !m.msg_id.is_empty();
-                let is_batch_selected =
-                    feed.multi_select_mode && feed.selected_msg_ids.contains(&m.msg_id);
                 let select_gutter = if feed.multi_select_mode { 28.0 } else { 0.0 };
 
                 let row_resp = ui.horizontal_top(|ui| {
@@ -1665,7 +1837,6 @@ pub fn render_chat_feed(
                         ui.add_space(theme::AVATAR_M);
                     }
 
-                    let is_highlighted = feed.highlight_msg_id == Some(m.msg_id.as_str());
                     let highlight_mix = if is_highlighted {
                         let rem = feed
                             .highlight_until
@@ -1878,12 +2049,19 @@ pub fn render_chat_feed(
                                         && m.kind != "link"
                                         && !is_rich_special
                                     {
+                                        let m_tokens: &[String] =
+                                            if feed.thread_type == 1 && m.text.contains('@') {
+                                                mention_tokens_cache
+                                                    .get_or_insert_with(&build_mention_tokens)
+                                            } else {
+                                                &[]
+                                            };
                                         render_message_text_with_links(
                                             ui,
                                             p,
                                             &m.text,
                                             feed.search_highlight,
-                                            &mention_tokens,
+                                            m_tokens,
                                             &mut actions,
                                         );
                                     } else if m.kind == "link" && !m.url.is_empty() {
@@ -1892,7 +2070,7 @@ pub fn render_chat_feed(
                                             p,
                                             &m.url,
                                             feed.search_highlight,
-                                            &mention_tokens,
+                                            &[],
                                             &mut actions,
                                         );
                                     }
@@ -3109,6 +3287,13 @@ pub fn render_chat_feed(
                 }
 
                 ui.add_space(meta.bottom_spacing);
+                if !row_key.is_empty() {
+                    let measured_h = (ui.cursor().top() - row_start_y).max(0.0);
+                    ui_state
+                        .scroll_state
+                        .row_heights
+                        .insert(row_key.to_string(), (fp, measured_h));
+                }
             }
 
             ctx.data_mut(|d| {
@@ -4463,13 +4648,8 @@ fn render_typing_indicator_pill(
     feed_clip: egui::Rect,
     thread_name: &str,
 ) {
-    let phase = ((ctx.input(|i| i.time) * 3.0) as usize) % 3;
-    let dots = match phase {
-        0 => ".",
-        1 => "..",
-        _ => "...",
-    };
-    let pos = egui::pos2(feed_clip.left() - 12.0, (feed_clip.bottom() - 14.0).max(feed_clip.top()));
+    let t = ctx.input(|i| i.time);
+    let pos = egui::pos2(feed_clip.left() + 10.0, (feed_clip.bottom() - 26.0).max(feed_clip.top()));
     egui::Area::new(egui::Id::new("zalo_bottom_typing_pill"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
@@ -4477,26 +4657,38 @@ fn render_typing_indicator_pill(
             egui::Frame::NONE
                 .fill(p.surface)
                 .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
-                .corner_radius(egui::CornerRadius {
-                    nw: 0,
-                    ne: 6,
-                    sw: 0,
-                    se: 0,
-                })
-                .inner_margin(egui::Margin::symmetric(12, 3))
+                .shadow(theme::bubble_shadow(p))
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::symmetric(10, 4))
                 .show(ui, |ui| {
-                    let who = if thread_name.trim().is_empty() {
-                        "Đối phương"
-                    } else {
-                        thread_name
-                    };
-                    ui.colored_label(
-                        p.subtext,
-                        egui::RichText::new(format!("{who} đang soạn tin{dots}")).size(11.5),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dots_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(20.0, 12.0), egui::Sense::hover());
+                        for idx in 0..3usize {
+                            let wave = ((t * 5.2 - idx as f64 * 0.85).sin() * 0.5 + 0.5) as f32;
+                            let cy = dots_rect.center().y + 1.0 - wave * 2.8;
+                            let cx = dots_rect.left() + 3.5 + idx as f32 * 6.5;
+                            let alpha = 0.45 + wave * 0.55;
+                            ui.painter().circle_filled(
+                                egui::pos2(cx, cy),
+                                2.1,
+                                p.primary.gamma_multiply(alpha),
+                            );
+                        }
+                        let who = if thread_name.trim().is_empty() {
+                            "Đối phương".to_string()
+                        } else {
+                            crate::truncate_chars(thread_name.trim(), 22)
+                        };
+                        ui.colored_label(
+                            p.subtext,
+                            egui::RichText::new(format!("{who} đang soạn tin")).size(11.5),
+                        );
+                    });
                 });
         });
-    ctx.request_repaint_after(Duration::from_millis(250));
+    ctx.request_repaint_after(Duration::from_millis(90));
 }
 
 /// Resolves reaction user IDs into a comma-separated display string (up to 6 names + `+N`).

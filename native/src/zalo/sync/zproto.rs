@@ -182,6 +182,7 @@ struct ZProtoInner {
 pub struct ZProtoWasm {
     inner: Mutex<ZProtoInner>,
     pub wasm_version: String,
+    #[allow(dead_code)]
     pub sha256_hex: String,
 }
 

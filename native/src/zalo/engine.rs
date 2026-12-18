@@ -1123,19 +1123,6 @@ impl ZaloEngine {
         Ok(msg)
     }
 
-    /// Uploads and sends image bytes without emitting `UiEvent::IncomingMessage`, returning the
-    /// persisted [`ChatMessage`] for optimistic `SendMediaDone` reconciliation.
-    pub fn send_image_bytes_quiet(
-        &self,
-        thread_type: i32,
-        thread_id: &str,
-        file_name: &str,
-        bytes: &[u8],
-        caption: &str,
-    ) -> Result<ChatMessage, String> {
-        self.send_image_bytes_inner(thread_type, thread_id, file_name, bytes, caption, true, false)
-    }
-
     /// Uploads and sends image bytes with selectable HD/Standard quality (`hd`).
     pub fn send_image_bytes_quiet_ex(
         &self,
@@ -1224,17 +1211,6 @@ impl ZaloEngine {
             });
         }
         Ok(msg)
-    }
-
-    /// Sends a local file path without emitting `UiEvent::IncomingMessage`, returning the
-    /// persisted [`ChatMessage`] for optimistic `SendMediaDone` reconciliation.
-    pub fn send_attachment_path_quiet(
-        &self,
-        thread_type: i32,
-        thread_id: &str,
-        file_path: &Path,
-    ) -> Result<ChatMessage, String> {
-        self.send_attachment_path_inner(thread_type, thread_id, file_path, true, false)
     }
 
     /// Sends a local image or file path with selectable HD/Standard quality (`hd`).
@@ -1405,17 +1381,6 @@ impl ZaloEngine {
         Ok(fetched)
     }
 
-    pub fn search_messages(
-        &self,
-        query: &str,
-        thread_type: Option<i32>,
-        thread_id: Option<&str>,
-    ) -> Result<Vec<SearchResult>, String> {
-        let uid = self.current_uid()?;
-        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        db.search_messages(&uid, query, thread_type, thread_id, 50)
-    }
-
     pub fn search_messages_filtered(
         &self,
         query: &str,
@@ -1506,6 +1471,12 @@ impl ZaloEngine {
             let db = self.store.lock().ok()?;
             db.find_message_by_media_url(&sess.uid, failed_url).ok().flatten()?
         };
+        if !matches!(meta.kind.as_str(), "image" | "video" | "voice" | "file")
+            || meta.msg_id.trim().is_empty()
+            || meta.msg_id == "0"
+        {
+            return None;
+        }
         let attempt_key = format!("{}:{}", sess.uid, meta.msg_id);
         {
             let mut tried = self.renewed_media_attempted.write().ok()?;
@@ -1522,10 +1493,13 @@ impl ZaloEngine {
         ) {
             Ok(urls) => urls,
             Err(err) => {
-                sync::session::ws_log_sync_err(&format!(
-                    "[media] renewlink skipped msg_id={}: {err}",
-                    meta.msg_id
-                ));
+                // Skip noisy logging when Zalo rejects legacy/unrenewable attachment metadata (114).
+                if !err.contains("(114)") {
+                    sync::session::ws_log_sync_err(&format!(
+                        "[media] renewlink skipped msg_id={}: {err}",
+                        meta.msg_id
+                    ));
+                }
                 return None;
             }
         };
@@ -2216,11 +2190,6 @@ impl ZaloEngine {
         )
     }
 
-    pub fn create_poll(&self, group_id: &str, question: &str, options: &[String]) -> Result<(), String> {
-        let sess = self.require_session()?;
-        board::create_poll(&self.http, &sess, group_id, question, options)
-    }
-
     pub fn get_poll_detail(&self, poll_id: i64) -> Result<BoardItem, String> {
         let sess = self.require_session()?;
         board::get_poll_detail(&self.http, &sess, poll_id)
@@ -2256,8 +2225,20 @@ impl ZaloEngine {
         board::unpin_board_item(&self.http, &sess, group_id, topic_id)
     }
 
+    /// Fetches 1-on-1 pinned items, skipping personal Cloud and Official Account threads
+    /// that do not support the `/api/board/oneone/list` shard.
     pub fn get_one_on_one_pins(&self, peer_id: &str) -> Result<Vec<BoardItem>, String> {
         let sess = self.require_session()?;
+        if sess.is_self_alias(peer_id) {
+            return Ok(Vec::new());
+        }
+        if let Ok(db) = self.store.lock() {
+            if let Ok(Some(conv)) = db.get_conversation_meta(&sess.uid, 0, peer_id) {
+                if conv.is_official_account() {
+                    return Ok(Vec::new());
+                }
+            }
+        }
         board::get_one_on_one_pins(&self.http, &sess, peer_id)
     }
 

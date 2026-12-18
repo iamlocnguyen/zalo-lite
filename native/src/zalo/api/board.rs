@@ -29,15 +29,21 @@ fn call_board_get_graceful(
             } else {
                 first_err
             };
-            crate::append_error_log(
-                "board",
-                &format!("{tag}(-1) target={target_id}: {final_err}"),
-            );
-            if final_err.contains("error (-1)") {
-                Ok(Value::Null)
-            } else {
-                Err(final_err)
+            if !final_err.contains("error (-1)") {
+                crate::append_error_log(
+                    "board",
+                    &format!("{tag}(-1) target={target_id}: {final_err}"),
+                );
+                return Err(final_err);
             }
+            // Group board `-1` is logged once for diagnostics; 1-on-1 peers without a board shard are normal.
+            if try_wrap_object_data {
+                crate::append_error_log(
+                    "board",
+                    &format!("{tag}(-1) target={target_id}: {final_err}"),
+                );
+            }
+            Ok(Value::Null)
         }
         Err(e) => Err(e),
     }
@@ -226,17 +232,6 @@ pub fn create_poll_ex(
     });
     let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
     Ok(())
-}
-
-/// Creates a group poll (`createPoll`) using default Zalo multi-choice options.
-pub fn create_poll(
-    agent: &ureq::Agent,
-    session: &ZaloSession,
-    group_id: &str,
-    question: &str,
-    options: &[String],
-) -> Result<(), String> {
-    create_poll_ex(agent, session, group_id, question, options, true, true, false, false)
 }
 
 /// Fetches detailed state and option counts for a single poll (`getPollDetail`).

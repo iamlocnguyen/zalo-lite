@@ -250,6 +250,7 @@ pub struct ZaloSession {
     pub ws_urls: Vec<String>,
     pub service_map: Value,
     pub ping_interval_ms: u64,
+    #[allow(dead_code)]
     pub phonebook_ver: i64,
     pub chunk_size_file: usize,
     pub max_file_size_mb: usize,

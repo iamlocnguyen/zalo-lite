@@ -2,6 +2,8 @@
 //! Each submodule owns only its narrow UI state and emits typed action enums
 //! back to `ZaloLiteApp`, avoiding borrow-checker friction and blocking I/O in frames.
 pub mod anim_gif;
+pub mod app_modals;
+pub mod auth_screen;
 pub mod chat_feed;
 pub mod color_emoji;
 pub mod composer_popups;
@@ -14,6 +16,7 @@ pub mod nav_rail;
 pub mod profile_modal;
 pub mod screenshot_overlay;
 pub mod settings_modal;
+pub mod sidebar;
 pub mod theme;
 pub mod todo_view;
 pub mod video_player;

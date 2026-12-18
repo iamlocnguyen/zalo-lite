@@ -254,16 +254,6 @@ impl ApiClient {
             .send_attachment_path_quiet_ex(thread_type, thread_id, file_path, hd)
     }
 
-    pub fn send_attachment_quiet(
-        &self,
-        thread_type: i32,
-        thread_id: &str,
-        file_path: &Path,
-    ) -> Result<ChatMessage, String> {
-        self.engine
-            .send_attachment_path_quiet(thread_type, thread_id, file_path)
-    }
-
     pub fn add_reaction(
         &self,
         thread_type: i32,
@@ -289,18 +279,6 @@ impl ApiClient {
     /// Forces a network refresh of group members from Zalo and updates the SQLite cache.
     pub fn refresh_group_members(&self, group_id: &str) -> Result<Vec<GroupMember>, String> {
         self.engine.refresh_group_members(group_id)
-    }
-
-    pub fn search_messages(
-        &self,
-        query: &str,
-        thread_scope: Option<(i32, &str)>,
-    ) -> Result<Vec<SearchResult>, String> {
-        let (tt, tid) = match thread_scope {
-            Some((t, id)) => (Some(t), Some(id)),
-            None => (None, None),
-        };
-        self.engine.search_messages(query, tt, tid)
     }
 
     pub fn find_user_by_phone(&self, phone: &str) -> Result<FoundUser, String> {
@@ -447,10 +425,6 @@ impl ApiClient {
         )
     }
 
-    pub fn create_poll(&self, group_id: &str, question: &str, options: &[String]) -> Result<(), String> {
-        self.engine.create_poll(group_id, question, options)
-    }
-
     pub fn get_poll_detail(&self, poll_id: i64) -> Result<BoardItem, String> {
         self.engine.get_poll_detail(poll_id)
     }
@@ -526,20 +500,6 @@ impl ApiClient {
     ) -> Result<ChatMessage, String> {
         self.engine
             .send_image_bytes_quiet_ex(thread_type, thread_id, filename, bytes, caption, hd)
-    }
-
-    /// Uploads and sends an in-memory image without emitting `UiEvent::IncomingMessage`, returning
-    /// the saved [`ChatMessage`] for optimistic bubble reconciliation.
-    pub fn send_attachment_bytes_quiet(
-        &self,
-        thread_type: i32,
-        thread_id: &str,
-        filename: &str,
-        bytes: &[u8],
-        caption: &str,
-    ) -> Result<ChatMessage, String> {
-        self.engine
-            .send_image_bytes_quiet(thread_type, thread_id, filename, bytes, caption)
     }
 
     pub fn mark_seen_remote(&self, thread_type: i32, thread_id: &str) -> Result<(), String> {

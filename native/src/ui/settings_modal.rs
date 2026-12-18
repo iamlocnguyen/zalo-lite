@@ -1,5 +1,7 @@
 //! Tabbed Settings, Own Profile, My QR Code, Privacy Controls, and Quick Messages (`/`) modal.
 //! Releases the My QR `TextureHandle` immediately on close to keep RAM strictly under 200 MB.
+use std::collections::HashMap;
+
 use crate::models::{
     BlockedUserItem, OwnProfile, OwnProfileUpdate, PrivacySettings, QuickMessageItem,
     SavedAccountSummary,
@@ -117,6 +119,7 @@ pub enum SettingsAction {
     CheckForUpdates,
     ApplyReadyUpdate,
     OpenReleasesPage(String),
+    RequestAvatar(String),
     Logout,
     QuitApp,
 }
@@ -331,6 +334,7 @@ pub fn render_settings_modal(
     profile_modal_open: bool,
     saved_accounts: &[SavedAccountSummary],
     has_active_thread: bool,
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
 ) -> Vec<SettingsAction> {
     let mut actions = Vec::new();
     if !state.open {
@@ -375,6 +379,7 @@ pub fn render_settings_modal(
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(theme::modal_window_frame(ctx, p))
         .default_width(648.0)
         .show(ctx, |ui| {
             // 168px rail + 12px frame margin + 10px spacer + 16px item_spacing + 420px content = 626px.
@@ -603,7 +608,27 @@ pub fn render_settings_modal(
                                 .max_height(150.0)
                                 .show(ui, |ui| {
                                     for bu in &state.blocked_users {
+                                        let av_tex = if bu.avatar_url.is_empty() {
+                                            None
+                                        } else {
+                                            if !avatar_cache.contains_key(&bu.avatar_url) {
+                                                actions.push(SettingsAction::RequestAvatar(
+                                                    bu.avatar_url.clone(),
+                                                ));
+                                            }
+                                            avatar_cache.get(&bu.avatar_url)
+                                        };
                                         ui.horizontal(|ui| {
+                                            theme::draw_avatar_ex(
+                                                ui,
+                                                p,
+                                                &bu.display_name,
+                                                28.0,
+                                                false,
+                                                false,
+                                                av_tex,
+                                                None,
+                                            );
                                             ui.label(
                                                 egui::RichText::new(&bu.display_name)
                                                     .color(p.text),
@@ -1434,13 +1459,7 @@ pub fn render_shortcuts_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(
-            egui::Frame::window(&ctx.style())
-                .fill(p.surface)
-                .stroke(egui::Stroke::new(1.0_f32, p.border))
-                .corner_radius(10.0)
-                .inner_margin(egui::Margin::same(16)),
-        )
+        .frame(theme::modal_window_frame(ctx, p))
         .show(ctx, |ui| {
             ui.set_min_width(430.0);
             for (keys, desc) in [

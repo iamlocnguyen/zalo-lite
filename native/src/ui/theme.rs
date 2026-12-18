@@ -767,6 +767,15 @@ pub fn card_frame(p: &ThemePalette) -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(12, 9))
 }
 
+/// Consistent Zalo PC modal window frame (`10px` radius, hairline border, `16px` padding).
+pub fn modal_window_frame(ctx: &egui::Context, p: &ThemePalette) -> egui::Frame {
+    egui::Frame::window(&ctx.style())
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::same(16))
+}
+
 /// Official Zalo PC `--shadow-bubble` elevation used on chat bubbles.
 pub fn bubble_shadow(p: &ThemePalette) -> egui::Shadow {
     egui::Shadow {

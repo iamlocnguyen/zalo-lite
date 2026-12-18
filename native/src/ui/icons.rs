@@ -21,6 +21,7 @@ pub enum Icon {
     Card,
     Link,
     Reply,
+    #[allow(dead_code)]
     Heart,
     ThumbUp,
     Pin,
@@ -41,6 +42,7 @@ pub enum Icon {
     Tag,
     Edit,
     Image,
+    #[allow(dead_code)]
     Folder,
     Video,
     Mic,
