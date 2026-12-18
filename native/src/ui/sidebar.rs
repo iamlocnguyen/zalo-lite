@@ -1055,6 +1055,7 @@ pub fn render_sidebar(
                 |ui| {
                     ui.set_max_width(sidebar_inner_w);
                     let now_ms = chrono::Utc::now().timestamp_millis();
+                    let today = chrono::Local::now().date_naive();
                     let row_w = (sidebar_inner_w - 10.0).max(180.0);
                     let has_hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
                     let dropped_file_paths: Vec<std::path::PathBuf> = ctx.input(|i| {
@@ -1122,8 +1123,8 @@ pub fn render_sidebar(
                                                         ui.colored_label(
                                                             if unread > 0 { p.primary } else { p.muted },
                                                             egui::RichText::new(
-                                                                chat_feed::format_sidebar_ts_relative(
-                                                                    latest_ts, now_ms,
+                                                                chat_feed::format_sidebar_ts_relative_with_today(
+                                                                    latest_ts, now_ms, today,
                                                                 ),
                                                             )
                                                             .size(11.0),
@@ -1467,9 +1468,10 @@ pub fn render_sidebar(
                                                     egui::Layout::top_down(egui::Align::Min),
                                                     |ui| {
                                                         ui.set_max_width(text_col_w);
-                                                        let ts_txt = chat_feed::format_sidebar_ts_relative(
+                                                        let ts_txt = chat_feed::format_sidebar_ts_relative_with_today(
                                                             c.last_message_ts,
                                                             now_ms,
+                                                            today,
                                                         );
                                                         ui.allocate_ui_with_layout(
                                                             egui::vec2(text_col_w, 22.0),
@@ -1478,15 +1480,18 @@ pub fn render_sidebar(
                                                             ),
                                                             |ui| {
                                                                 if hovered {
-                                                                    ui.scope(|ui| {
-                                                                        ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                                                                        ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                                                                        ui.menu_button(
-                                                                            egui::RichText::new("•••").size(12.0).color(p.subtext),
-                                                                            |ui| {
-                                                                                render_menu(ui, actions);
-                                                                            },
-                                                                        );
+                                                                    let more_btn = icons::icon_button(
+                                                                        ui,
+                                                                        p,
+                                                                        Icon::More,
+                                                                        13.5,
+                                                                        egui::vec2(24.0, 20.0),
+                                                                        p.subtext,
+                                                                        false,
+                                                                        "Tùy chọn hội thoại",
+                                                                    );
+                                                                    egui::Popup::menu(&more_btn).show(|ui| {
+                                                                        render_menu(ui, actions);
                                                                     });
                                                                 } else {
                                                                     ui.colored_label(
@@ -1601,13 +1606,19 @@ pub fn render_sidebar(
                                                                         ui.set_max_width(
                                                                             ui.available_width(),
                                                                         );
-                                                                        let is_row_typing = sctx
-                                                                            .typing_threads
-                                                                            .get(&(c.thread_type, c.thread_id.clone()))
-                                                                            .is_some_and(|u| now_typing < *u);
-                                                                        let draft_preview = if !is_active {
+                                                                        let is_row_typing = !sctx.typing_threads.is_empty()
+                                                                            && sctx.typing_threads.iter().any(|((tt, tid), u)| {
+                                                                                *tt == c.thread_type
+                                                                                    && tid == &c.thread_id
+                                                                                    && now_typing < *u
+                                                                            });
+                                                                        let draft_preview = if !is_active && !sctx.composer_drafts.is_empty() {
                                                                             sctx.composer_drafts
-                                                                                .get(&(c.thread_type, c.thread_id.clone()))
+                                                                                .iter()
+                                                                                .find(|((tt, tid), _)| {
+                                                                                    *tt == c.thread_type && tid == &c.thread_id
+                                                                                })
+                                                                                .map(|(_, d)| d)
                                                                                 .and_then(|d| {
                                                                                     let t = d.text.trim();
                                                                                     if !t.is_empty() {
@@ -1938,8 +1949,9 @@ pub fn render_sidebar(
                                                                     ui.colored_label(
                                                                         p.muted,
                                                                         egui::RichText::new(
-                                                                            chat_feed::format_sidebar_ts(
+                                                                            chat_feed::format_sidebar_ts_with_today(
                                                                                 r.ts,
+                                                                                today,
                                                                             ),
                                                                         )
                                                                         .size(10.5),

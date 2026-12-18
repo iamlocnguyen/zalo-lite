@@ -90,25 +90,20 @@ pub fn render_custom_titlebar(
             // Title text matching Zalo PC (`Zalo` or `Zalo - AccountName`)
             let title_x = right_start + 12.0;
             if !is_logged_in {
-                let badge_c = egui::pos2(title_x + 7.0, bar_rect.center().y);
-                ui.painter().circle_filled(badge_c, 7.0, p.nav_blue);
+                let badge_c = egui::pos2(title_x + 9.0, bar_rect.center().y);
+                icons::paint_zalo_badge(ui.painter(), badge_c, 18.0);
                 ui.painter().text(
-                    badge_c,
-                    egui::Align2::CENTER_CENTER,
-                    "Z",
-                    egui::FontId::proportional(9.5),
-                    egui::Color32::WHITE,
-                );
-                ui.painter().text(
-                    egui::pos2(title_x + 20.0, bar_rect.center().y),
+                    egui::pos2(title_x + 24.0, bar_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "Zalo",
                     egui::FontId::proportional(13.0),
                     p.text,
                 );
             } else {
+                let badge_c = egui::pos2(title_x + 8.0, bar_rect.center().y);
+                icons::paint_zalo_badge(ui.painter(), badge_c, 16.0);
                 ui.painter().text(
-                    egui::pos2(title_x, bar_rect.center().y),
+                    egui::pos2(title_x + 22.0, bar_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     account_title,
                     egui::FontId::proportional(13.0),
@@ -296,7 +291,7 @@ pub fn render_auth_screen(
                                 if auth_tab == 1 {
                                     ui.colored_label(
                                         p.text,
-                                        egui::RichText::new("Đăng nhập bằng số điện thoại & mật khẩu")
+                                        egui::RichText::new("Đăng nhập nhanh với Zalo trên điện thoại")
                                             .strong()
                                             .size(14.0),
                                     );
@@ -305,7 +300,7 @@ pub fn render_auth_screen(
                                         ui.colored_label(
                                             p.subtext,
                                             egui::RichText::new(
-                                                "Cổng đăng nhập bằng mật khẩu của Zalo Web (id.zalo.me) yêu cầu xác minh reCAPTCHA Enterprise và trình duyệt WebView. Để giữ ứng dụng thuần Rust an toàn và không vượt xác thực chống bot, hãy dùng mã QR trên điện thoại Zalo.",
+                                                "Để bảo mật tài khoản và xác thực tức thì trên máy tính, hãy mở ứng dụng Zalo trên điện thoại và quét mã QR ở tab bên cạnh.",
                                             )
                                             .small(),
                                         );
@@ -314,7 +309,7 @@ pub fn render_auth_screen(
                                     if theme::primary_button(
                                         ui,
                                         p,
-                                        "Chuyển sang quét mã QR (Khuyên dùng)",
+                                        "Quay lại quét mã QR",
                                     )
                                     .clicked()
                                     {
@@ -553,12 +548,14 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().circle_filled(r.center(), 31.0, p.nav_blue);
-                                icons::paint_icon(
+                                icons::paint_icon_ex(
                                     ui.painter(),
                                     r.center(),
                                     28.0,
                                     s_icon,
                                     egui::Color32::WHITE,
+                                    true,
+                                    p.nav_blue,
                                 );
                                 ui.add_space(14.0);
                                 ui.label(

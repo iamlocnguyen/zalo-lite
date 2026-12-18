@@ -1452,6 +1452,16 @@ impl ZaloEngine {
         api::fetch_zalo_cdn_image_cached(&self.http, sess.as_ref(), &self.media_dir, remote_url)
     }
 
+    /// Reads a pre-sized RGBA thumbnail (`THB1`/`THBP`) from `<media_dir>/thumbs/` if present.
+    pub fn try_read_cached_thumb(&self, remote_url: &str, max_dim: u32) -> Option<([usize; 2], Vec<u8>)> {
+        api::try_read_cached_rgba_thumb(&self.media_dir, remote_url, max_dim)
+    }
+
+    /// Stores a downscaled RGBA thumbnail into `<media_dir>/thumbs/` for fast future loads.
+    pub fn store_cached_thumb(&self, remote_url: &str, max_dim: u32, size: [usize; 2], rgba: &[u8]) {
+        api::store_cached_rgba_thumb(&self.media_dir, remote_url, max_dim, size, rgba);
+    }
+
     /// Downloads an attachment file up to 25 MB from an allowed Zalo CDN URL.
     pub fn fetch_file_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
         let sess = self.session.read().ok().and_then(|g| g.clone());

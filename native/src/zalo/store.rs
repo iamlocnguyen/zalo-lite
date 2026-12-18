@@ -527,6 +527,10 @@ impl ChatStore {
             [],
         );
 
+        let _ = self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS ix_conversations_pinned_sort
+                ON conversations(account_id, pinned DESC, last_message_ts DESC, name ASC);",
+        );
         self.fts_enabled = self
             .conn
             .execute_batch(
@@ -1579,31 +1583,31 @@ fn lookup_sender_display_name(
     sender_id: &str,
 ) -> String {
     if thread_type == 1 {
-        if let Ok(Some(n)) = conn
-            .query_row(
-                "SELECT display_name FROM group_members
-                 WHERE account_id = ?1 AND group_id = ?2 AND user_id = ?3 LIMIT 1",
-                params![account_id, thread_id, sender_id],
-                |r| r.get::<_, String>(0),
-            )
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT display_name FROM group_members
+             WHERE account_id = ?1 AND group_id = ?2 AND user_id = ?3 LIMIT 1",
+        ) {
+            if let Ok(Some(n)) = stmt
+                .query_row(params![account_id, thread_id, sender_id], |r| r.get::<_, String>(0))
+                .optional()
+            {
+                if !n.trim().is_empty() {
+                    return n;
+                }
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT name FROM conversations
+         WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2 LIMIT 1",
+    ) {
+        if let Ok(Some(n)) = stmt
+            .query_row(params![account_id, sender_id], |r| r.get::<_, String>(0))
             .optional()
         {
             if !n.trim().is_empty() {
                 return n;
             }
-        }
-    }
-    if let Ok(Some(n)) = conn
-        .query_row(
-            "SELECT name FROM conversations
-             WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2 LIMIT 1",
-            params![account_id, sender_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-    {
-        if !n.trim().is_empty() {
-            return n;
         }
     }
     String::new()
@@ -1844,7 +1848,7 @@ impl ChatStore {
         let like = format!("%{q}%");
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
                         last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
                         is_friend, resolve_status,
@@ -1892,7 +1896,7 @@ impl ChatStore {
         }
         // Enrich group rows with cached member counts and up to 4 member avatars for Zalo PC collage rendering.
         let mut group_stats: HashMap<String, (i32, Vec<String>)> = HashMap::new();
-        if let Ok(mut g_stmt) = self.conn.prepare(
+        if let Ok(mut g_stmt) = self.conn.prepare_cached(
             "SELECT group_id, COUNT(*), group_concat(NULLIF(avatar_url, ''), '|')
              FROM group_members
              WHERE account_id = ?1
@@ -2031,7 +2035,7 @@ impl ChatStore {
         if let Some(cursor) = before_ts {
             let mut stmt = self
                 .conn
-                .prepare(
+                .prepare_cached(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
                             kind, text, url, thumb, file_name, deleted, quote_json, attachments_json,
                             msg_type, raw_json
@@ -2053,7 +2057,7 @@ impl ChatStore {
         } else {
             let mut stmt = self
                 .conn
-                .prepare(
+                .prepare_cached(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
                             kind, text, url, thumb, file_name, deleted, quote_json, attachments_json,
                             msg_type, raw_json
@@ -2122,7 +2126,7 @@ impl ChatStore {
         {
             let mut stmt = self
                 .conn
-                .prepare(
+                .prepare_cached(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
                             kind, text, url, thumb, file_name, deleted, quote_json, attachments_json,
                             msg_type, raw_json
@@ -2152,7 +2156,7 @@ impl ChatStore {
         {
             let mut stmt = self
                 .conn
-                .prepare(
+                .prepare_cached(
                     "SELECT thread_type, thread_id, msg_id, sender_id, sender_name, ts, is_self,
                             kind, text, url, thumb, file_name, deleted, quote_json, attachments_json,
                             msg_type, raw_json
@@ -2459,25 +2463,29 @@ impl ChatStore {
 
     /// Resets unread count to 0.
     pub fn mark_conversation_read(&self, account_id: &str, thread_type: i32, thread_id: &str) -> Result<(), String> {
-        self.conn
-            .execute(
+        let mut stmt = self
+            .conn
+            .prepare_cached(
                 "UPDATE conversations SET unread_count = 0
                  WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
-                params![account_id, thread_type, thread_id],
             )
+            .map_err(|e| format!("Prepare mark_conversation_read failed: {e}"))?;
+        stmt.execute(params![account_id, thread_type, thread_id])
             .map_err(|e| format!("mark_conversation_read failed: {e}"))?;
         Ok(())
     }
 
     /// Clears `unread_count` to `0` only if currently non-zero, returning `true` when updated.
     pub fn clear_unread_if_needed(&self, account_id: &str, thread_type: i32, thread_id: &str) -> Result<bool, String> {
-        let changed = self
+        let mut stmt = self
             .conn
-            .execute(
+            .prepare_cached(
                 "UPDATE conversations SET unread_count = 0
                  WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND unread_count != 0",
-                params![account_id, thread_type, thread_id],
             )
+            .map_err(|e| format!("Prepare clear_unread_if_needed failed: {e}"))?;
+        let changed = stmt
+            .execute(params![account_id, thread_type, thread_id])
             .map_err(|e| format!("clear_unread_if_needed failed: {e}"))?;
         Ok(changed > 0)
     }
@@ -2915,7 +2923,10 @@ impl ChatStore {
              ORDER BY ts DESC
              LIMIT ?4"
         );
-        let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("Prepare get_shared_media failed: {e}"))?;
+        let mut stmt = self
+            .conn
+            .prepare_cached(&sql)
+            .map_err(|e| format!("Prepare get_shared_media failed: {e}"))?;
         let rows = stmt
             .query_map(params![account_id, thread_type, thread_id, lim], |row| {
                 Ok(SharedMediaItem {

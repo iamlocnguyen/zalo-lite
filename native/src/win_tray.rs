@@ -225,6 +225,14 @@ extern "system" {
 }
 
 const MB_ICONASTERISK: u32 = 0x0000_0040;
+const SND_ASYNC: u32 = 0x0001;
+const SND_NODEFAULT: u32 = 0x0002;
+const SND_MEMORY: u32 = 0x0004;
+
+#[link(name = "winmm")]
+extern "system" {
+    fn PlaySoundW(psz_sound: *const u8, hmod: *mut c_void, fdw_sound: u32) -> i32;
+}
 
 #[link(name = "shell32")]
 extern "system" {
@@ -757,7 +765,7 @@ pub fn notify_global(
         drop(tgt);
         unsafe {
             if play_sound {
-                let _ = MessageBeep(MB_ICONASTERISK);
+                play_soft_notif_chime();
             }
             flash_main_window_hwnd(hwnd_raw as *mut c_void);
             let _ = PostMessageW(hwnd_raw as *mut c_void, WM_NOTIFY_PAYLOAD, 0, 0);
@@ -794,7 +802,7 @@ pub fn notify_global_rich(
         let hwnd_raw = TRAY_HWND.load(Ordering::Relaxed);
         unsafe {
             if play_sound {
-                let _ = MessageBeep(MB_ICONASTERISK);
+                play_soft_notif_chime();
             }
             if hwnd_raw != 0 {
                 flash_main_window_hwnd(hwnd_raw as *mut c_void);
@@ -1337,5 +1345,72 @@ fn write_wide_buf(dst: &mut [u16], src: &str) {
     let max_len = dst.len().saturating_sub(1);
     for (i, unit) in src.encode_utf16().take(max_len).enumerate() {
         dst[i] = unit;
+    }
+}
+
+/// Synthesizes a soft 220ms two-note Zalo-like notification chime as a 22.05 kHz 16-bit mono WAV.
+fn build_soft_chime_wav() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 22_050;
+    const TOTAL_SAMPLES: usize = (SAMPLE_RATE as usize * 220) / 1000;
+    let data_bytes = (TOTAL_SAMPLES * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let split = (SAMPLE_RATE as usize * 85) / 1000;
+    for i in 0..TOTAL_SAMPLES {
+        let (t, freq) = if i < split {
+            (i as f32 / SAMPLE_RATE as f32, 880.0_f32)
+        } else {
+            ((i - split) as f32 / SAMPLE_RATE as f32, 1318.5_f32)
+        };
+        let attack = (t / 0.008).min(1.0);
+        let decay = (-t * 18.0).exp();
+        let env = attack * decay * 0.28;
+        let tone = (2.0 * std::f32::consts::PI * freq * t).sin()
+            + 0.25 * (4.0 * std::f32::consts::PI * freq * t).sin();
+        let sample = (tone * env * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+/// Plays the cached in-memory notification chime asynchronously, falling back to `MessageBeep`.
+unsafe fn play_soft_notif_chime() {
+    static CHIME_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    let wav = CHIME_WAV.get_or_init(build_soft_chime_wav);
+    if PlaySoundW(
+        wav.as_ptr(),
+        std::ptr::null_mut(),
+        SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+    ) == 0
+    {
+        let _ = MessageBeep(MB_ICONASTERISK);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_soft_chime_wav;
+
+    #[test]
+    fn soft_chime_wav_has_valid_riff_header() {
+        let wav = build_soft_chime_wav();
+        assert!(wav.len() > 44);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
     }
 }

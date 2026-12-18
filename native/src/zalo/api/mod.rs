@@ -29,9 +29,12 @@ const MAX_PREVIEW_IMG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CDN_REDIRECT_HOPS: usize = 5;
 const MEDIA_CACHE_MAX_FILES: usize = 1500;
 const MEDIA_CACHE_MAX_BYTES: u64 = 96 * 1024 * 1024;
+const THUMB_CACHE_MAX_FILES: usize = 1500;
+const THUMB_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const ALLOWED_CDN_DOMAINS: [&str; 4] = ["zdn.vn", "zadn.vn", "zaloapp.com", "zalo.me"];
 const ALLOWED_COOKIE_DOMAINS: [&str; 1] = ["zalo.me"];
 static MEDIA_CACHE_WRITES: AtomicU64 = AtomicU64::new(0);
+static THUMB_CACHE_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Sanitizes an untrusted filename by stripping path components, `..`, and control characters.
 pub fn sanitize_file_name(raw: &str) -> String {
@@ -399,15 +402,15 @@ fn sha256_hex(input: &str) -> String {
     out
 }
 
-fn prune_media_cache_if_needed(media_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(media_dir) else {
+fn prune_cache_dir_if_needed(dir: &Path, ext: &str, max_files: usize, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut items: Vec<(std::path::PathBuf, u64, SystemTime)> = Vec::new();
     let mut total_bytes = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("img") {
+        if path.extension().and_then(|s| s.to_str()) != Some(ext) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -418,13 +421,13 @@ fn prune_media_cache_if_needed(media_dir: &Path) {
         total_bytes = total_bytes.saturating_add(len);
         items.push((path, len, mtime));
     }
-    if items.len() <= MEDIA_CACHE_MAX_FILES && total_bytes <= MEDIA_CACHE_MAX_BYTES {
+    if items.len() <= max_files && total_bytes <= max_bytes {
         return;
     }
     // Evict oldest files first until both file count and byte budget sit comfortably below caps.
     items.sort_by_key(|(_, _, mtime)| *mtime);
-    let target_files = (MEDIA_CACHE_MAX_FILES * 4) / 5;
-    let target_bytes = (MEDIA_CACHE_MAX_BYTES * 4) / 5;
+    let target_files = (max_files * 4) / 5;
+    let target_bytes = (max_bytes * 4) / 5;
     let mut cur_files = items.len();
     for (path, len, _) in items {
         if cur_files <= target_files && total_bytes <= target_bytes {
@@ -434,6 +437,106 @@ fn prune_media_cache_if_needed(media_dir: &Path) {
             cur_files = cur_files.saturating_sub(1);
             total_bytes = total_bytes.saturating_sub(len);
         }
+    }
+}
+
+/// Attempts to load a pre-sized RGBA thumbnail (`THB1` raw for small avatars, `THBP` fast PNG
+/// for larger thumbnails) from `<media_dir>/thumbs/`, skipping full-resolution JPEG/WebP decoding.
+pub fn try_read_cached_rgba_thumb(
+    media_dir: &Path,
+    remote_url: &str,
+    max_dim: u32,
+) -> Option<([usize; 2], Vec<u8>)> {
+    if remote_url.is_empty() || max_dim == 0 {
+        return None;
+    }
+    let norm = jxl_to_jpg_url(remote_url);
+    let key = sha256_hex(&format!("{max_dim}:{norm}"));
+    let path = media_dir.join("thumbs").join(format!("{key}.thb"));
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.starts_with(b"THB1") && bytes.len() >= 12 {
+        let w = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let h = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        let expected = w.checked_mul(h)?.checked_mul(4)?;
+        if w > 0
+            && h > 0
+            && w <= max_dim as usize
+            && h <= max_dim as usize
+            && bytes.len() == 12 + expected
+        {
+            return Some(([w, h], bytes[12..].to_vec()));
+        }
+    } else if bytes.starts_with(b"THBP") && bytes.len() > 12 {
+        if let Ok(img) = image::load_from_memory_with_format(&bytes[4..], image::ImageFormat::Png) {
+            let w = img.width() as usize;
+            let h = img.height() as usize;
+            if w > 0 && h > 0 && w <= max_dim as usize && h <= max_dim as usize {
+                return Some(([w, h], img.to_rgba8().into_raw()));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    None
+}
+
+/// Persists a downscaled RGBA thumbnail under `<media_dir>/thumbs/` (`THB1` raw for `<= 96px`
+/// zero-CPU avatar hits; `THBP` fast PNG for larger inline image thumbnails) with bounded pruning.
+pub fn store_cached_rgba_thumb(
+    media_dir: &Path,
+    remote_url: &str,
+    max_dim: u32,
+    size: [usize; 2],
+    rgba: &[u8],
+) {
+    let [w, h] = size;
+    if remote_url.is_empty()
+        || max_dim == 0
+        || w == 0
+        || h == 0
+        || w > max_dim as usize
+        || h > max_dim as usize
+        || rgba.len() != w.saturating_mul(h).saturating_mul(4)
+    {
+        return;
+    }
+    let thumbs_dir = media_dir.join("thumbs");
+    if std::fs::create_dir_all(&thumbs_dir).is_err() {
+        return;
+    }
+    let norm = jxl_to_jpg_url(remote_url);
+    let key = sha256_hex(&format!("{max_dim}:{norm}"));
+    let target = thumbs_dir.join(format!("{key}.thb"));
+    let part = thumbs_dir.join(format!("{key}.{}.part", std::process::id()));
+
+    let write_ok = if w <= 96 && h <= 96 {
+        let mut buf = Vec::with_capacity(12 + rgba.len());
+        buf.extend_from_slice(b"THB1");
+        buf.extend_from_slice(&(w as u32).to_le_bytes());
+        buf.extend_from_slice(&(h as u32).to_le_bytes());
+        buf.extend_from_slice(rgba);
+        std::fs::write(&part, &buf).is_ok()
+    } else {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::ImageEncoder;
+        let mut buf = Vec::with_capacity(16 * 1024);
+        buf.extend_from_slice(b"THBP");
+        let enc = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Sub);
+        enc.write_image(rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8)
+            .is_ok()
+            && std::fs::write(&part, &buf).is_ok()
+    };
+
+    if write_ok {
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+        if std::fs::rename(&part, &target).is_err() {
+            let _ = std::fs::remove_file(&part);
+        } else if THUMB_CACHE_WRITES.fetch_add(1, Ordering::Relaxed) % 64 == 63 {
+            prune_cache_dir_if_needed(&thumbs_dir, "thb", THUMB_CACHE_MAX_FILES, THUMB_CACHE_MAX_BYTES);
+        }
+    } else {
+        let _ = std::fs::remove_file(&part);
     }
 }
 
@@ -504,7 +607,7 @@ pub fn fetch_zalo_cdn_image_cached(
             if std::fs::rename(&part_path, &cache_path).is_err() {
                 let _ = std::fs::remove_file(&part_path);
             } else if MEDIA_CACHE_WRITES.fetch_add(1, Ordering::Relaxed) % 64 == 63 {
-                prune_media_cache_if_needed(media_dir);
+                prune_cache_dir_if_needed(media_dir, "img", MEDIA_CACHE_MAX_FILES, MEDIA_CACHE_MAX_BYTES);
             }
         }
     }

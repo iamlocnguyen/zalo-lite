@@ -301,10 +301,10 @@ impl ZaloLiteApp {
                                     }
                                 }
                             }
-                            if self
-                                .typing_threads
-                                .get(&(active_tt, active_tid.clone()))
-                                .is_some_and(|until| Instant::now() < *until)
+                            if !self.typing_threads.is_empty()
+                                && self.typing_threads.iter().any(|((tt, tid), until)| {
+                                    *tt == active_tt && tid == &active_tid && Instant::now() < *until
+                                })
                             {
                                 ui.colored_label(
                                     p.primary,

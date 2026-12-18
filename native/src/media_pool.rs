@@ -135,69 +135,82 @@ impl MediaWorkerPool {
                     }
                     let mut active_url = target_url.clone();
                     let mut sent_anim = false;
-                    let loaded = (|| -> Option<([usize; 2], Vec<u8>)> {
-                        let mut bytes = worker_api.fetch_preview_image_bytes(&active_url).ok();
-                        if bytes.is_none() && req_gen == worker_gen.load(Ordering::Relaxed) {
-                            if let Some((msg_id, new_url, new_thumb)) =
-                                worker_api.renew_message_media_by_url(&target_url)
-                            {
-                                let replacement =
-                                    if !new_thumb.is_empty() && target_url != new_url {
-                                        new_thumb.clone()
-                                    } else if !new_url.is_empty() {
-                                        new_url.clone()
-                                    } else {
-                                        new_thumb.clone()
-                                    };
-                                if !replacement.is_empty() && replacement != target_url {
-                                    let _ = worker_tx.send(UiEvent::MediaLinkRenewed {
-                                        msg_id,
-                                        old_url: target_url.clone(),
-                                        new_url,
-                                        new_thumb,
-                                    });
-                                    active_url = replacement;
-                                    bytes = worker_api.fetch_preview_image_bytes(&active_url).ok();
+                    let loaded = if let Some(cached) =
+                        worker_api.try_read_cached_thumb(&active_url, max_thumb_dim)
+                    {
+                        Some(cached)
+                    } else {
+                        (|| -> Option<([usize; 2], Vec<u8>)> {
+                            let mut bytes = worker_api.fetch_preview_image_bytes(&active_url).ok();
+                            if bytes.is_none() && req_gen == worker_gen.load(Ordering::Relaxed) {
+                                if let Some((msg_id, new_url, new_thumb)) =
+                                    worker_api.renew_message_media_by_url(&target_url)
+                                {
+                                    let replacement =
+                                        if !new_thumb.is_empty() && target_url != new_url {
+                                            new_thumb.clone()
+                                        } else if !new_url.is_empty() {
+                                            new_url.clone()
+                                        } else {
+                                            new_thumb.clone()
+                                        };
+                                    if !replacement.is_empty() && replacement != target_url {
+                                        let _ = worker_tx.send(UiEvent::MediaLinkRenewed {
+                                            msg_id,
+                                            old_url: target_url.clone(),
+                                            new_url,
+                                            new_thumb,
+                                        });
+                                        active_url = replacement;
+                                        if let Some(cached) = worker_api
+                                            .try_read_cached_thumb(&active_url, max_thumb_dim)
+                                        {
+                                            return Some(cached);
+                                        }
+                                        bytes = worker_api.fetch_preview_image_bytes(&active_url).ok();
+                                    }
                                 }
                             }
-                        }
-                        let bytes = bytes?;
-                        if req_gen != worker_gen.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        // Serialize full-resolution decode so parallel network fetches never spike RAM.
-                        let _decode_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-                        if req_gen != worker_gen.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        if let Some(decoded) =
-                            ui::anim_gif::decode_animated_media(&bytes, max_anim_thumb_dim)
-                        {
-                            drop(bytes);
-                            drop(_decode_guard);
-                            if req_gen == worker_gen.load(Ordering::Relaxed) {
-                                let _ = worker_tx.send(UiEvent::AnimatedGifLoaded {
-                                    gen: req_gen,
-                                    url: active_url.clone(),
-                                    size: decoded.size,
-                                    frames: decoded.frames,
-                                });
+                            let bytes = bytes?;
+                            if req_gen != worker_gen.load(Ordering::Relaxed) {
+                                return None;
                             }
-                            sent_anim = true;
-                            return None;
-                        }
-                        let img = image::load_from_memory(&bytes).ok()?;
-                        drop(bytes);
-                        let thumb = if img.width() > max_thumb_dim || img.height() > max_thumb_dim {
-                            img.thumbnail(max_thumb_dim, max_thumb_dim)
-                        } else {
-                            img
-                        };
-                        let rgba = thumb.to_rgba8();
-                        drop(_decode_guard);
-                        let size = [rgba.width() as usize, rgba.height() as usize];
-                        Some((size, rgba.into_raw()))
-                    })();
+                            // Serialize full-resolution decode so parallel network fetches never spike RAM.
+                            let _decode_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+                            if req_gen != worker_gen.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            if let Some(decoded) =
+                                ui::anim_gif::decode_animated_media(&bytes, max_anim_thumb_dim)
+                            {
+                                drop(bytes);
+                                drop(_decode_guard);
+                                if req_gen == worker_gen.load(Ordering::Relaxed) {
+                                    let _ = worker_tx.send(UiEvent::AnimatedGifLoaded {
+                                        gen: req_gen,
+                                        url: active_url.clone(),
+                                        size: decoded.size,
+                                        frames: decoded.frames,
+                                    });
+                                }
+                                sent_anim = true;
+                                return None;
+                            }
+                            let img = image::load_from_memory(&bytes).ok()?;
+                            drop(bytes);
+                            let thumb = if img.width() > max_thumb_dim || img.height() > max_thumb_dim {
+                                img.thumbnail(max_thumb_dim, max_thumb_dim)
+                            } else {
+                                img
+                            };
+                            let rgba = thumb.to_rgba8();
+                            drop(_decode_guard);
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let raw = rgba.into_raw();
+                            worker_api.store_cached_thumb(&active_url, max_thumb_dim, size, &raw);
+                            Some((size, raw))
+                        })()
+                    };
 
                     if req_gen != worker_gen.load(Ordering::Relaxed) {
                         continue;
@@ -232,22 +245,30 @@ impl MediaWorkerPool {
             let av_ctx = egui_ctx.clone();
             thread::spawn(move || {
                 while let Some(target_url) = q.pop_latest() {
-                    let loaded = (|| -> Option<([usize; 2], Vec<u8>)> {
-                        let bytes = av_api.fetch_image_bytes(&target_url).ok()?;
-                        let _decode_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-                        let img = image::load_from_memory(&bytes).ok()?;
-                        drop(bytes);
-                        let thumb =
-                            if img.width() > avatar_thumb_dim || img.height() > avatar_thumb_dim {
-                                img.thumbnail(avatar_thumb_dim, avatar_thumb_dim)
-                            } else {
-                                img
-                            };
-                        let rgba = thumb.to_rgba8();
-                        drop(_decode_guard);
-                        let size = [rgba.width() as usize, rgba.height() as usize];
-                        Some((size, rgba.into_raw()))
-                    })();
+                    let loaded = if let Some(cached) =
+                        av_api.try_read_cached_thumb(&target_url, avatar_thumb_dim)
+                    {
+                        Some(cached)
+                    } else {
+                        (|| -> Option<([usize; 2], Vec<u8>)> {
+                            let bytes = av_api.fetch_image_bytes(&target_url).ok()?;
+                            let _decode_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+                            let img = image::load_from_memory(&bytes).ok()?;
+                            drop(bytes);
+                            let thumb =
+                                if img.width() > avatar_thumb_dim || img.height() > avatar_thumb_dim {
+                                    img.thumbnail(avatar_thumb_dim, avatar_thumb_dim)
+                                } else {
+                                    img
+                                };
+                            let rgba = thumb.to_rgba8();
+                            drop(_decode_guard);
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let raw = rgba.into_raw();
+                            av_api.store_cached_thumb(&target_url, avatar_thumb_dim, size, &raw);
+                            Some((size, raw))
+                        })()
+                    };
                     match loaded {
                         Some((size, rgba)) => {
                             let _ = av_tx.send(UiEvent::AvatarLoaded {

@@ -483,6 +483,16 @@ impl ApiClient {
         self.engine.fetch_image_bytes(remote_url)
     }
 
+    /// Reads a pre-sized RGBA thumbnail from the local thumbnail disk cache if available.
+    pub fn try_read_cached_thumb(&self, remote_url: &str, max_dim: u32) -> Option<([usize; 2], Vec<u8>)> {
+        self.engine.try_read_cached_thumb(remote_url, max_dim)
+    }
+
+    /// Persists a downscaled RGBA thumbnail to the local thumbnail disk cache.
+    pub fn store_cached_thumb(&self, remote_url: &str, max_dim: u32, size: [usize; 2], rgba: &[u8]) {
+        self.engine.store_cached_thumb(remote_url, max_dim, size, rgba);
+    }
+
     /// Downloads a CDN attachment file up to 25 MB for in-app `"Lưu về máy"`.
     pub fn fetch_file_bytes(&self, remote_url: &str) -> Result<Vec<u8>, String> {
         self.engine.fetch_file_bytes(remote_url)

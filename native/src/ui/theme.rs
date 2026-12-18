@@ -323,11 +323,11 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     nav_rail_active: egui::Color32::from_black_alpha(64),
     nav_rail_hover: egui::Color32::from_black_alpha(38),
     auth_bg: egui::Color32::from_rgb(0xE5, 0xF1, 0xFF),
-    bg_canvas: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0), // --layer-background-CSC
+    bg_canvas: egui::Color32::from_rgb(0xE8, 0xEC, 0xF2), // --layer-background-CSC
     sidebar: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
     surface: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
     elevated: egui::Color32::from_rgb(0xF1, 0xF2, 0xF4),
-    input_bg: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0),
+    input_bg: egui::Color32::from_rgb(0xEA, 0xED, 0xF0),
     row_active: egui::Color32::from_rgb(0xE5, 0xF1, 0xFF),
     row_hover: egui::Color32::from_rgb(0xF1, 0xF2, 0xF4),
     border: egui::Color32::from_rgb(0xD4, 0xD7, 0xDE),
@@ -338,10 +338,10 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     primary: egui::Color32::from_rgb(0x00, 0x68, 0xFF),
     primary_soft: egui::Color32::from_rgb(0xE5, 0xF1, 0xFF),
     selection_bg: egui::Color32::from_rgb(0xC7, 0xE0, 0xFF),
-    self_bubble: egui::Color32::from_rgb(0xE5, 0xF1, 0xFF),
-    self_border: egui::Color32::from_rgb(0xC7, 0xE0, 0xFF),
+    self_bubble: egui::Color32::from_rgb(0xDB, 0xEB, 0xFF),
+    self_border: egui::Color32::from_rgb(0xC2, 0xDC, 0xFF),
     peer_bubble: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    peer_border: egui::Color32::from_rgb(0xD9, 0xE2, 0xED),
+    peer_border: egui::Color32::from_rgb(0xDC, 0xE2, 0xEC),
     date_pill_bg: egui::Color32::from_black_alpha(51), // rgba(0, 0, 0, 0.2)
     date_pill_text: egui::Color32::WHITE,
     self_quote_bg: egui::Color32::from_rgb(0xC7, 0xE0, 0xFF),

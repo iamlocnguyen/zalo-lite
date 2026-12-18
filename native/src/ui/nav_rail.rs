@@ -1,4 +1,4 @@
-//! Official Zalo PC 26.12.10 far-left Navigation Rail (70px, `#005AE0` Light / `#121416` Dark).
+//! Official Zalo PC 26.12.10 far-left Navigation Rail (64px, `#005AE0` Light / `#121416` Dark).
 //! Uses pure `Painter` vector icons (0 GPU textures, 0 extra RAM) for Chat, Contacts,
 //! My Cloud, Quick Messages, and Settings, plus 48px user avatar with online status dot.
 use egui;
@@ -477,7 +477,20 @@ fn rail_icon_button(
     } else {
         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 225)
     };
-    icons::paint_icon(ui.painter(), tile_rect.center(), 23.0, icon, icon_color);
+    let cutout_color = if p.is_dark {
+        p.nav_rail_active
+    } else {
+        egui::Color32::from_rgb(0x00, 0x45, 0xAD)
+    };
+    icons::paint_icon_ex(
+        ui.painter(),
+        tile_rect.center(),
+        23.0,
+        icon,
+        icon_color,
+        selected,
+        cutout_color,
+    );
 
     if let Some(b) = badge {
         let b_w = if b.len() >= 3 { 24.0 } else { 18.0 };
@@ -486,6 +499,12 @@ fn rail_icon_button(
             egui::vec2(b_w, 16.0),
         );
         ui.painter().rect_filled(b_rect, 8.0, p.badge);
+        ui.painter().rect_stroke(
+            b_rect,
+            8.0,
+            egui::Stroke::new(1.5_f32, p.nav_rail_bg),
+            egui::StrokeKind::Outside,
+        );
         ui.painter().text(
             b_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -494,5 +513,6 @@ fn rail_icon_button(
             egui::Color32::WHITE,
         );
     }
-    resp.on_hover_text(tooltip)
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }

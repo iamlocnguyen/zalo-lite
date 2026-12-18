@@ -230,11 +230,7 @@ impl ZaloLiteApp {
                                         for m in members {
                                             if m.user_id != own_id {
                                                 let av = self
-                                                    .conversations
-                                                    .iter()
-                                                    .find(|c| {
-                                                        c.thread_type == 0 && c.thread_id == m.user_id
-                                                    })
+                                                    .find_conv(0, &m.user_id)
                                                     .map(|c| c.avatar_url.clone())
                                                     .unwrap_or_default();
                                                 raw.push((
@@ -896,6 +892,15 @@ impl ZaloLiteApp {
                                 }
                             }
                         }
+                        let (sep_r, _) = ui.allocate_exact_size(
+                            egui::vec2(7.0, 18.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().vline(
+                            sep_r.center().x,
+                            sep_r.top() + 2.0..=sep_r.bottom() - 2.0,
+                            egui::Stroke::new(1.0_f32, p.border_soft),
+                        );
                         if icons::icon_button(
                             ui,
                             &p,
@@ -952,26 +957,6 @@ impl ZaloLiteApp {
                         .clicked()
                         {
                             self.composer_urgency = (self.composer_urgency + 1) % 3;
-                        }
-                        if icons::icon_button(
-                            ui,
-                            &p,
-                            Icon::QuickMsg,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
-                            p.subtext,
-                            false,
-                            "Quản lý Tin nhắn nhanh (gõ / trong ô chat)",
-                        )
-                        .clicked()
-                        {
-                            self.settings_modal.open = true;
-                            self.settings_modal.tab = SettingsTab::QuickMessages;
-                            self.spawn_task(ctx, |api, tx| {
-                                if let Ok(items) = api.get_quick_messages() {
-                                    let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
-                                }
-                            });
                         }
                         if icons::icon_button(
                             ui,
@@ -1330,14 +1315,17 @@ impl ZaloLiteApp {
                                                 p.nav_blue
                                             };
                                             ui.painter().rect_filled(send_rect, 6.0, send_bg);
-                                            icons::paint_icon(
+                                            icons::paint_icon_ex(
                                                 ui.painter(),
                                                 send_rect.center(),
                                                 15.5,
                                                 Icon::Send,
                                                 egui::Color32::WHITE,
+                                                true,
+                                                send_bg,
                                             );
                                             if send_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .on_hover_text("Gửi tin nhắn (Enter)")
                                                 .clicked()
                                             {
@@ -1351,14 +1339,20 @@ impl ZaloLiteApp {
                                                     p.row_hover,
                                                 );
                                             }
-                                            icons::paint_icon(
+                                            icons::paint_icon_ex(
                                                 ui.painter(),
                                                 send_rect.center(),
-                                                17.0,
+                                                17.5,
                                                 Icon::ThumbUp,
                                                 p.primary,
+                                                true,
+                                                p.surface,
                                             );
-                                            if send_resp.on_hover_text("Gửi nhanh 👍").clicked() {
+                                            if send_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Gửi nhanh 👍")
+                                                .clicked()
+                                            {
                                                 send_quick_like = true;
                                             }
                                         }

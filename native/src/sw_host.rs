@@ -2,7 +2,9 @@
 //! `egui_software_backend`). Eliminates GPU/OpenGL driver DLL overhead (~70+ MB commit) while
 //! preserving full System Tray hide/restore, `ViewportCommand` routing, Vietnamese IME, and
 //! zero-CPU idle sleeping.
+use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -124,6 +126,9 @@ where
         sb_ctx: None,
         surface: None,
         last_surface_size: None,
+        last_shapes_fp: None,
+        last_ppp: 0.0,
+        app_requested_redraw: false,
         egui_state: None,
         vp_info: ViewportInfo::default(),
         first_frame: true,
@@ -195,6 +200,9 @@ struct SoftwareHost<A: SwApp> {
     sb_ctx: Option<SoftContext<Arc<Window>>>,
     surface: Option<SoftSurface<Arc<Window>, Arc<Window>>>,
     last_surface_size: Option<(u32, u32)>,
+    last_shapes_fp: Option<(u64, u64, usize)>,
+    last_ppp: f32,
+    app_requested_redraw: bool,
     egui_state: Option<egui_winit::State>,
     vp_info: ViewportInfo,
     first_frame: bool,
@@ -246,11 +254,18 @@ impl<A: SwApp> SoftwareHost<A> {
         Ok(surface.as_mut().expect("surface initialized"))
     }
 
-    fn schedule_repaint(&mut self, delay: Duration) {
+    fn request_win_redraw(&mut self) {
         if let Some(win) = self.window.as_ref() {
+            self.app_requested_redraw = true;
+            win.request_redraw();
+        }
+    }
+
+    fn schedule_repaint(&mut self, delay: Duration) {
+        if self.window.is_some() {
             if delay.is_zero() {
                 self.next_repaint_at = None;
-                win.request_redraw();
+                self.request_win_redraw();
             } else if delay < Duration::from_secs(3600) {
                 let target = Instant::now() + delay;
                 self.next_repaint_at = Some(match self.next_repaint_at {
@@ -270,35 +285,33 @@ impl<A: SwApp> SoftwareHost<A> {
         let visible = win.is_visible().unwrap_or(!self.was_hidden);
         let minimized = win.is_minimized().unwrap_or(false);
         if self.was_hidden || !visible || minimized {
-            self.render_egui_frame(event_loop);
+            self.render_egui_frame(event_loop, false);
         } else {
-            win.request_redraw();
+            self.request_win_redraw();
         }
     }
 
     /// Runs one `egui` frame with re-entrancy protection so nested repaint requests never
     /// invoke `egui_ctx.run()` recursively.
-    fn render_egui_frame(&mut self, event_loop: &ActiveEventLoop) {
+    fn render_egui_frame(&mut self, event_loop: &ActiveEventLoop, is_os_expose: bool) {
         if self.in_render {
             self.render_requested = true;
             return;
         }
         self.in_render = true;
-        self.render_egui_frame_inner(event_loop);
+        self.render_egui_frame_inner(event_loop, is_os_expose);
         self.in_render = false;
 
         if self.render_requested {
             self.render_requested = false;
             // Re-schedule automatically only while visible; hidden tray mode wakes strictly on events.
             if !self.was_hidden {
-                if let Some(win) = self.window.as_ref() {
-                    win.request_redraw();
-                }
+                self.request_win_redraw();
             }
         }
     }
 
-    fn render_egui_frame_inner(&mut self, event_loop: &ActiveEventLoop) {
+    fn render_egui_frame_inner(&mut self, event_loop: &ActiveEventLoop, is_os_expose: bool) {
         let Some(win) = self.window.as_ref().map(Arc::clone) else {
             return;
         };
@@ -399,6 +412,7 @@ impl<A: SwApp> SoftwareHost<A> {
                         } else if crate::win_clip::clipboard_has_image_no_text() {
                             self.pending_image_paste = true;
                         }
+                        self.app_requested_redraw = true;
                         win.request_redraw();
                     }
                     _ => {}
@@ -418,6 +432,8 @@ impl<A: SwApp> SoftwareHost<A> {
             win.set_visible(false);
             self.surface = None;
             self.last_surface_size = None;
+            self.last_shapes_fp = None;
+            self.last_ppp = 0.0;
             event_loop.exit();
             return;
         }
@@ -427,6 +443,8 @@ impl<A: SwApp> SoftwareHost<A> {
             // Free the Win32 DIB surface, software textures, and UI caches immediately when hidden in tray.
             self.surface = None;
             self.last_surface_size = None;
+            self.last_shapes_fp = None;
+            self.last_ppp = 0.0;
             self.next_repaint_at = None;
             self.next_idle_trim_at = None;
             self.flush_texture_delta(&full_output.textures_delta);
@@ -440,7 +458,7 @@ impl<A: SwApp> SoftwareHost<A> {
         if !is_hidden && self.was_hidden {
             self.was_hidden = false;
             self.app.on_restored_from_tray(&self.egui_ctx);
-            win.request_redraw();
+            self.request_win_redraw();
         }
         if is_hidden {
             self.next_repaint_at = None;
@@ -452,6 +470,8 @@ impl<A: SwApp> SoftwareHost<A> {
         if minimized && !self.was_minimized {
             self.surface = None;
             self.last_surface_size = None;
+            self.last_shapes_fp = None;
+            self.last_ppp = 0.0;
             self.next_repaint_at = None;
             self.next_idle_trim_at = None;
             self.flush_texture_delta(&full_output.textures_delta);
@@ -464,20 +484,57 @@ impl<A: SwApp> SoftwareHost<A> {
         }
         if !minimized && self.was_minimized {
             self.was_minimized = false;
-            win.request_redraw();
+            self.request_win_redraw();
         }
 
         let size = win.inner_size();
         if !minimized && size.width > 0 && size.height > 0 {
-            let clipped = self
-                .egui_ctx
-                .tessellate(full_output.shapes, full_output.pixels_per_point);
             if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+                let dims = (w.get(), h.get());
+                let next_fp = compute_shapes_fingerprint(
+                    &full_output.shapes,
+                    full_output.pixels_per_point,
+                );
+                let shapes_unchanged = self.surface.is_some()
+                    && self.last_surface_size == Some(dims)
+                    && full_output.textures_delta.is_empty()
+                    && (self.last_ppp - full_output.pixels_per_point).abs() < f32::EPSILON
+                    && self.last_shapes_fp.is_some()
+                    && self.last_shapes_fp == next_fp;
+
+                if shapes_unchanged {
+                    // Why: mouse moves, focus flips, and idle timers often emit identical shapes;
+                    // skip tessellation + full-buffer zeroing + software rasterization unless an
+                    // OS expose requires re-presenting the existing DIB (age == 1).
+                    let mut presented_cached = !is_os_expose;
+                    if is_os_expose {
+                        if let Some(surface) = self.surface.as_mut() {
+                            if let Ok(buf) = surface.buffer_mut() {
+                                if buf.age() == 1 && buf.present().is_ok() {
+                                    presented_cached = true;
+                                }
+                            }
+                        }
+                    }
+                    if presented_cached {
+                        if repaint_delay < Duration::from_secs(3600) {
+                            self.schedule_repaint(repaint_delay);
+                        }
+                        if self.next_idle_trim_at.is_none() {
+                            self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(30));
+                        }
+                        return;
+                    }
+                }
+
+                // Consume `full_output.shapes` directly into tessellation (zero deep Vec<ClippedShape> clone).
+                let clipped = self
+                    .egui_ctx
+                    .tessellate(full_output.shapes, full_output.pixels_per_point);
                 if let Ok(surface) = Self::ensure_surface(&mut self.surface, &self.window, &self.sb_ctx) {
                     // Why: `softbuffer::Surface::resize` reallocates/re-binds the backing DIB on
                     // Windows even when dimensions are unchanged; skip it when size matches to cut
                     // per-frame CPU overhead during scrolling and hover interactions.
-                    let dims = (w.get(), h.get());
                     let resized_ok = if self.last_surface_size == Some(dims) {
                         true
                     } else if surface.resize(w, h).is_ok() {
@@ -508,7 +565,10 @@ impl<A: SwApp> SoftwareHost<A> {
                                 &full_output.textures_delta,
                                 full_output.pixels_per_point,
                             );
-                            let _ = buf.present();
+                            if buf.present().is_ok() {
+                                self.last_shapes_fp = next_fp;
+                                self.last_ppp = full_output.pixels_per_point;
+                            }
                         }
                     }
                 }
@@ -517,6 +577,8 @@ impl<A: SwApp> SoftwareHost<A> {
             if minimized {
                 self.surface = None;
                 self.last_surface_size = None;
+                self.last_shapes_fp = None;
+                self.last_ppp = 0.0;
             }
             self.flush_texture_delta(&full_output.textures_delta);
         }
@@ -579,6 +641,7 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
             win.theme(),
             Some(8192),
         );
+        self.app_requested_redraw = true;
         win.request_redraw();
 
         self.window = Some(win);
@@ -624,7 +687,8 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
 
         match event {
             WindowEvent::RedrawRequested => {
-                self.render_egui_frame(event_loop);
+                let is_os_expose = !std::mem::take(&mut self.app_requested_redraw);
+                self.render_egui_frame(event_loop, is_os_expose);
             }
             WindowEvent::CloseRequested => {
                 self.pending_close_requested = true;
@@ -699,15 +763,15 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
                     }
                     if need_redraw {
                         if win.is_minimized().unwrap_or(false) {
-                            self.render_egui_frame(event_loop);
+                            self.render_egui_frame(event_loop, false);
                         } else {
-                            win.request_redraw();
+                            self.request_win_redraw();
                         }
                     } else if matches!(&other, WindowEvent::Resized(_) | WindowEvent::Focused(false))
                         && win.is_minimized().unwrap_or(false)
                         && !self.was_minimized
                     {
-                        self.render_egui_frame(event_loop);
+                        self.render_egui_frame(event_loop, false);
                     }
                 }
             }
@@ -743,4 +807,239 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
+}
+
+/// Computes a zero-allocation dual-64-bit structural fingerprint over `shapes` and `ppp`
+/// so idle/hover frames skip `Vec<ClippedShape>` cloning and full-buffer software rasterization.
+/// Returns `None` when a shape contains a dynamic callback (`Shape::Callback` or UV color callback).
+fn compute_shapes_fingerprint(
+    shapes: &[egui::epaint::ClippedShape],
+    ppp: f32,
+) -> Option<(u64, u64, usize)> {
+    struct DualHash {
+        h1: DefaultHasher,
+        h2: u64,
+    }
+    impl DualHash {
+        #[inline]
+        fn new() -> Self {
+            Self {
+                h1: DefaultHasher::new(),
+                h2: 0xcbf2_9ce4_8422_2325,
+            }
+        }
+        #[inline]
+        fn push_u64(&mut self, v: u64) {
+            v.hash(&mut self.h1);
+            self.h2 ^= v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.h2 = self.h2.rotate_left(13).wrapping_mul(0x100_0000_01b3);
+        }
+        #[inline]
+        fn push_f32(&mut self, f: f32) {
+            self.push_u64(u64::from(f.to_bits()));
+        }
+        #[inline]
+        fn push_pos2(&mut self, p: egui::Pos2) {
+            self.push_f32(p.x);
+            self.push_f32(p.y);
+        }
+        #[inline]
+        fn push_rect(&mut self, r: egui::Rect) {
+            self.push_pos2(r.min);
+            self.push_pos2(r.max);
+        }
+        #[inline]
+        fn push_color(&mut self, c: egui::Color32) {
+            self.push_u64(u64::from(u32::from_le_bytes(c.to_array())));
+        }
+        #[inline]
+        fn push_stroke(&mut self, s: egui::Stroke) {
+            self.push_f32(s.width);
+            self.push_color(s.color);
+        }
+        #[inline]
+        fn push_bytes(&mut self, bytes: &[u8]) {
+            bytes.hash(&mut self.h1);
+            for &b in bytes {
+                self.h2 ^= u64::from(b);
+                self.h2 = self.h2.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+
+    fn feed_path_stroke(dh: &mut DualHash, ps: &egui::epaint::PathStroke) -> bool {
+        dh.push_f32(ps.width);
+        dh.push_u64(match ps.kind {
+            egui::StrokeKind::Inside => 1,
+            egui::StrokeKind::Middle => 2,
+            egui::StrokeKind::Outside => 3,
+        });
+        match &ps.color {
+            egui::epaint::ColorMode::Solid(c) => {
+                dh.push_u64(1);
+                dh.push_color(*c);
+                true
+            }
+            egui::epaint::ColorMode::UV(_) => false,
+        }
+    }
+
+    fn feed_shape(dh: &mut DualHash, shape: &egui::epaint::Shape) -> bool {
+        use egui::epaint::Shape;
+        match shape {
+            Shape::Noop => {
+                dh.push_u64(0);
+                true
+            }
+            Shape::Vec(v) => {
+                dh.push_u64(1);
+                dh.push_u64(v.len() as u64);
+                for inner in v {
+                    if !feed_shape(dh, inner) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Shape::Circle(c) => {
+                dh.push_u64(2);
+                dh.push_pos2(c.center);
+                dh.push_f32(c.radius);
+                dh.push_color(c.fill);
+                dh.push_stroke(c.stroke);
+                true
+            }
+            Shape::Ellipse(e) => {
+                dh.push_u64(3);
+                dh.push_pos2(e.center);
+                dh.push_f32(e.radius.x);
+                dh.push_f32(e.radius.y);
+                dh.push_color(e.fill);
+                dh.push_stroke(e.stroke);
+                true
+            }
+            Shape::LineSegment { points, stroke } => {
+                dh.push_u64(4);
+                dh.push_pos2(points[0]);
+                dh.push_pos2(points[1]);
+                dh.push_stroke(*stroke);
+                true
+            }
+            Shape::Path(p) => {
+                dh.push_u64(5);
+                dh.push_u64(p.points.len() as u64);
+                for pt in &p.points {
+                    dh.push_pos2(*pt);
+                }
+                dh.push_u64(u64::from(p.closed));
+                dh.push_color(p.fill);
+                feed_path_stroke(dh, &p.stroke)
+            }
+            Shape::Rect(r) => {
+                if r.brush.is_some() {
+                    return false;
+                }
+                dh.push_u64(6);
+                dh.push_rect(r.rect);
+                dh.push_u64(u64::from(u32::from_le_bytes([
+                    r.corner_radius.nw,
+                    r.corner_radius.ne,
+                    r.corner_radius.sw,
+                    r.corner_radius.se,
+                ])));
+                dh.push_color(r.fill);
+                dh.push_stroke(r.stroke);
+                dh.push_u64(match r.stroke_kind {
+                    egui::StrokeKind::Inside => 1,
+                    egui::StrokeKind::Middle => 2,
+                    egui::StrokeKind::Outside => 3,
+                });
+                dh.push_u64(match r.round_to_pixels {
+                    None => 0,
+                    Some(false) => 1,
+                    Some(true) => 2,
+                });
+                dh.push_f32(r.blur_width);
+                true
+            }
+            Shape::Text(t) => {
+                dh.push_u64(7);
+                dh.push_pos2(t.pos);
+                dh.push_stroke(t.underline);
+                dh.push_color(t.fallback_color);
+                dh.push_u64(
+                    t.override_text_color
+                        .map_or(0, |c| 1_u64 << 32 | u64::from(u32::from_le_bytes(c.to_array()))),
+                );
+                dh.push_f32(t.opacity_factor);
+                dh.push_f32(t.angle);
+                dh.push_rect(t.galley.rect);
+                dh.push_f32(t.galley.job.wrap.max_width);
+                dh.push_u64(t.galley.job.sections.len() as u64);
+                for sec in &t.galley.job.sections {
+                    dh.push_u64(sec.byte_range.start as u64);
+                    dh.push_u64(sec.byte_range.end as u64);
+                    dh.push_color(sec.format.color);
+                    dh.push_color(sec.format.background);
+                    dh.push_f32(sec.format.font_id.size);
+                }
+                dh.push_bytes(t.galley.job.text.as_bytes());
+                true
+            }
+            Shape::Mesh(m) => {
+                dh.push_u64(8);
+                match m.texture_id {
+                    egui::TextureId::Managed(id) => {
+                        dh.push_u64(1);
+                        dh.push_u64(id);
+                    }
+                    egui::TextureId::User(id) => {
+                        dh.push_u64(2);
+                        dh.push_u64(id);
+                    }
+                }
+                dh.push_u64(m.vertices.len() as u64);
+                dh.push_u64(m.indices.len() as u64);
+                for v in &m.vertices {
+                    dh.push_pos2(v.pos);
+                    dh.push_pos2(v.uv);
+                    dh.push_color(v.color);
+                }
+                for &idx in &m.indices {
+                    dh.push_u64(u64::from(idx));
+                }
+                true
+            }
+            Shape::QuadraticBezier(q) => {
+                dh.push_u64(9);
+                for pt in q.points {
+                    dh.push_pos2(pt);
+                }
+                dh.push_u64(u64::from(q.closed));
+                dh.push_color(q.fill);
+                feed_path_stroke(dh, &q.stroke)
+            }
+            Shape::CubicBezier(c) => {
+                dh.push_u64(10);
+                for pt in c.points {
+                    dh.push_pos2(pt);
+                }
+                dh.push_u64(u64::from(c.closed));
+                dh.push_color(c.fill);
+                feed_path_stroke(dh, &c.stroke)
+            }
+            Shape::Callback(_) => false,
+        }
+    }
+
+    let mut dh = DualHash::new();
+    dh.push_f32(ppp);
+    dh.push_u64(shapes.len() as u64);
+    for cs in shapes {
+        dh.push_rect(cs.clip_rect);
+        if !feed_shape(&mut dh, &cs.shape) {
+            return None;
+        }
+    }
+    Some((dh.h1.finish(), dh.h2, shapes.len()))
 }

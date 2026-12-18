@@ -74,6 +74,8 @@ pub struct ChatScrollState {
     pub cached_mention_fingerprint: u64,
     /// Cached `@All` + `@member` highlight tokens avoiding per-frame String allocations in group chats.
     pub cached_mention_tokens: Vec<String>,
+    /// Cached `user_id -> index` map into `group_members` for O(1) sender/avatar lookups.
+    pub cached_member_index: HashMap<String, usize>,
 }
 
 impl ChatScrollState {
@@ -91,6 +93,7 @@ impl ChatScrollState {
         self.cached_day_keys.clear();
         self.cached_mention_fingerprint = 0;
         self.cached_mention_tokens.clear();
+        self.cached_member_index.clear();
     }
 
     /// Recomputes cached grouping metadata and local calendar day keys only when `messages` change.
@@ -121,6 +124,7 @@ impl ChatScrollState {
         if thread_type != 1 {
             self.cached_mention_fingerprint = 0;
             self.cached_mention_tokens.clear();
+            self.cached_member_index.clear();
             return &[];
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -130,18 +134,26 @@ impl ChatScrollState {
             for gm in gms.iter().take(60) {
                 gm.user_id.hash(&mut h);
                 gm.display_name.hash(&mut h);
+                gm.avatar_url.hash(&mut h);
             }
         }
         let fp = h.finish().max(1);
         if self.cached_mention_fingerprint != fp {
             self.cached_mention_fingerprint = fp;
             self.cached_mention_tokens.clear();
+            self.cached_member_index.clear();
             self.cached_mention_tokens.push("@All".to_string());
             if let Some(gms) = group_members {
-                for gm in gms.iter().take(60) {
-                    let n = gm.display_name.trim();
-                    if !n.is_empty() {
-                        self.cached_mention_tokens.push(format!("@{n}"));
+                self.cached_member_index.reserve(gms.len());
+                for (idx, gm) in gms.iter().enumerate() {
+                    if !gm.user_id.is_empty() {
+                        self.cached_member_index.entry(gm.user_id.clone()).or_insert(idx);
+                    }
+                    if idx < 60 {
+                        let n = gm.display_name.trim();
+                        if !n.is_empty() {
+                            self.cached_mention_tokens.push(format!("@{n}"));
+                        }
                     }
                 }
             }
@@ -177,7 +189,9 @@ pub struct ChatFeedContext<'a> {
     pub peer_avatar_url: &'a str,
     pub own_uid: &'a str,
     pub is_personal_cloud: bool,
+    pub active_conv: Option<&'a Conversation>,
     pub conversations: &'a [Conversation],
+    pub peer_conv_index: &'a HashMap<String, usize>,
     pub messages: &'a [ChatMessage],
     pub group_members: Option<&'a Vec<GroupMember>>,
     pub image_cache: &'a HashMap<String, egui::TextureHandle>,
@@ -429,13 +443,17 @@ pub fn format_full_ts(ts_ms: i64) -> String {
 
 /// Formats smart Vietnamese sidebar timestamps (`HH:mm`, `"Hôm qua"`, `T2..CN`, or `dd/MM`).
 pub fn format_sidebar_ts(ts_ms: i64) -> String {
+    format_sidebar_ts_with_today(ts_ms, Local::now().date_naive())
+}
+
+/// Formats smart Vietnamese sidebar timestamps using a precomputed `today` date (zero `Local::now()` syscall).
+pub fn format_sidebar_ts_with_today(ts_ms: i64, today: chrono::NaiveDate) -> String {
     if ts_ms <= 0 {
         return String::new();
     }
     let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
         return String::new();
     };
-    let today = Local::now().date_naive();
     let d = dt.date_naive();
     if d == today {
         return dt.format("%H:%M").to_string();
@@ -461,6 +479,15 @@ pub fn format_sidebar_ts(ts_ms: i64) -> String {
 
 /// Formats relative Zalo PC sidebar timestamps (`"Vài giây"`, `"X phút"`, `"X giờ"`, `"Hôm qua"`, `T2..CN`, `dd/MM`).
 pub fn format_sidebar_ts_relative(ts_ms: i64, now_ms: i64) -> String {
+    format_sidebar_ts_relative_with_today(ts_ms, now_ms, Local::now().date_naive())
+}
+
+/// Formats relative Zalo PC sidebar timestamps using a precomputed `today` date.
+pub fn format_sidebar_ts_relative_with_today(
+    ts_ms: i64,
+    now_ms: i64,
+    today: chrono::NaiveDate,
+) -> String {
     if ts_ms <= 0 {
         return String::new();
     }
@@ -474,7 +501,7 @@ pub fn format_sidebar_ts_relative(ts_ms: i64, now_ms: i64) -> String {
     if diff_s < 86_400 && same_calendar_day(ts_ms, now_ms) {
         return format!("{} giờ", diff_s / 3600);
     }
-    format_sidebar_ts(ts_ms)
+    format_sidebar_ts_with_today(ts_ms, today)
 }
 
 /// Formats `HH:MM` inside chat bubbles.
@@ -491,13 +518,17 @@ pub fn format_hhmm(ts_ms: i64) -> String {
 
 /// Formats date divider pills (`"Hôm nay"`, `"Hôm qua"`, `"Thứ ..., dd/MM/yyyy"`, or `"dd/MM/yyyy"`).
 pub fn format_day_smart(ts_ms: i64) -> String {
+    format_day_smart_with_today(ts_ms, Local::now().date_naive())
+}
+
+/// Formats date divider pills using a precomputed `today` date (zero `Local::now()` syscall per divider).
+pub fn format_day_smart_with_today(ts_ms: i64, today: chrono::NaiveDate) -> String {
     if ts_ms <= 0 {
         return String::new();
     }
     let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
         return String::new();
     };
-    let today = Local::now().date_naive();
     let d = dt.date_naive();
     if d == today {
         return "Hôm nay".to_string();
@@ -1187,27 +1218,46 @@ fn is_renderable_image_ref(s: &str) -> bool {
     s.starts_with("https://") || s.starts_with("local://")
 }
 
-/// Collects `(kind, url, thumb, file_name)` attachment slots uniformly for both single- and multi-attachment messages.
-fn collect_message_slots(m: &ChatMessage) -> Vec<(&str, &str, &str, &str)> {
+enum MessageSlots<'a> {
+    Single([(&'a str, &'a str, &'a str, &'a str); 1]),
+    Multi(Vec<(&'a str, &'a str, &'a str, &'a str)>),
+    Empty,
+}
+
+impl<'a> std::ops::Deref for MessageSlots<'a> {
+    type Target = [(&'a str, &'a str, &'a str, &'a str)];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Single(s) => s,
+            Self::Multi(v) => v,
+            Self::Empty => &[],
+        }
+    }
+}
+
+/// Collects `(kind, url, thumb, file_name)` attachment slots with zero heap allocation for single-slot messages.
+fn collect_message_slots(m: &ChatMessage) -> MessageSlots<'_> {
     if m.attachments.len() > 1 {
-        m.attachments
-            .iter()
-            .map(|a| {
-                (
-                    a.kind.as_str(),
-                    a.url.as_str(),
-                    a.thumb.as_str(),
-                    a.file_name.as_str(),
-                )
-            })
-            .collect()
+        MessageSlots::Multi(
+            m.attachments
+                .iter()
+                .map(|a| {
+                    (
+                        a.kind.as_str(),
+                        a.url.as_str(),
+                        a.thumb.as_str(),
+                        a.file_name.as_str(),
+                    )
+                })
+                .collect(),
+        )
     } else {
-        vec![(
+        MessageSlots::Single([(
             m.kind.as_str(),
             m.url.as_str(),
             m.thumb.as_str(),
             m.file_name.as_str(),
-        )]
+        )])
     }
 }
 
@@ -1340,10 +1390,8 @@ pub fn render_chat_feed(
     let mut top_visible_candidate: Option<(String, f32)> = None;
     let mut anchored_new_rel_top: Option<f32> = None;
 
-    let active_conv = feed
-        .conversations
-        .iter()
-        .find(|c| c.thread_type == feed.thread_type && c.thread_id == feed.thread_id);
+    let today = Local::now().date_naive();
+    let active_conv = feed.active_conv;
 
     let react_picker_id = egui::Id::new("zalo_react_picker_msg");
     let mut active_react_picker: Option<String> =
@@ -1759,7 +1807,7 @@ pub fn render_chat_feed(
                 }
 
                 if show_day_divider {
-                    let day_label = format_day_smart(m.ts);
+                    let day_label = format_day_smart_with_today(m.ts, today);
                     if !day_label.is_empty() {
                         ui.add_space(6.0);
                         render_centered_divider(ui, p, row_avail_w, &day_label, false);
@@ -1872,7 +1920,9 @@ pub fn render_chat_feed(
                                 &m.sender_id,
                                 &m.sender_name,
                                 feed.group_members.map(Vec::as_slice),
+                                &ui_state.scroll_state.cached_member_index,
                                 feed.conversations,
+                                feed.peer_conv_index,
                             )
                         } else {
                             m.sender_name.as_str()
@@ -1888,7 +1938,9 @@ pub fn render_chat_feed(
                             resolve_group_member_avatar(
                                 &m.sender_id,
                                 feed.group_members.map(Vec::as_slice),
+                                &ui_state.scroll_state.cached_member_index,
                                 feed.conversations,
+                                feed.peer_conv_index,
                             )
                         } else {
                             feed.peer_avatar_url
@@ -1919,15 +1971,17 @@ pub fn render_chat_feed(
                                 );
                             })
                             .response;
-                        if !m.sender_id.is_empty() && !feed.is_personal_cloud {
-                            if av_resp
+                        if !m.sender_id.is_empty()
+                            && !feed.is_personal_cloud
+                            && av_resp
                                 .interact(egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!("Xem hồ sơ {who}"))
+                                .on_hover_ui(|ui| {
+                                    ui.label(format!("Xem hồ sơ {who}"));
+                                })
                                 .clicked()
-                            {
-                                actions.push(ChatFeedAction::ViewUserProfile(m.sender_id.clone()));
-                            }
+                        {
+                            actions.push(ChatFeedAction::ViewUserProfile(m.sender_id.clone()));
                         }
                     } else {
                         ui.add_space(theme::AVATAR_M);
@@ -2003,7 +2057,9 @@ pub fn render_chat_feed(
                                         &m.sender_id,
                                         &m.sender_name,
                                         feed.group_members.map(Vec::as_slice),
+                                        &ui_state.scroll_state.cached_member_index,
                                         feed.conversations,
+                                        feed.peer_conv_index,
                                     )
                                 } else {
                                     ""
@@ -2176,6 +2232,7 @@ pub fn render_chat_feed(
                                             p,
                                             card,
                                             feed.conversations,
+                                            feed.peer_conv_index,
                                             feed.avatar_cache,
                                             &mut queued_avatars,
                                             &mut actions,
@@ -2224,13 +2281,17 @@ pub fn render_chat_feed(
 
                                     // Render 1 or more attachments inside the bubble (2/3-col grid for >= 2 photos).
                                     let slots = if is_rich_special {
-                                        Vec::new()
+                                        MessageSlots::Empty
                                     } else {
                                         collect_message_slots(m)
                                     };
                                     let (grid_cols, _grid_w, grid_cells) =
                                         compute_image_grid_cells(&slots, inner_max);
                                     let rendered_image_grid = grid_cells.len() >= 2;
+                                    let standalone_album = rendered_image_grid
+                                        && m.text.is_empty()
+                                        && m.quote.is_none()
+                                        && !m.deleted;
 
                                     if rendered_image_grid {
                                         ui.add_space(4.0);
@@ -2239,11 +2300,12 @@ pub fn render_chat_feed(
                                                 bubble_image_url = Some(first_cell.url.clone());
                                             }
                                         }
+                                        let mut last_cell_rect: Option<egui::Rect> = None;
                                         for row_cells in grid_cells.chunks(grid_cols) {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = GRID_GAP;
                                                 for cell in row_cells {
-                                                    render_album_cell(
+                                                    if let Some(cr) = render_album_cell(
                                                         ui,
                                                         p,
                                                         cell,
@@ -2251,14 +2313,42 @@ pub fn render_chat_feed(
                                                         feed.failed_image_urls,
                                                         ui_state.visible_image_urls,
                                                         &mut actions,
-                                                    );
+                                                    ) {
+                                                        last_cell_rect = Some(cr);
+                                                    }
                                                 }
                                             });
                                             ui.add_space(GRID_GAP);
                                         }
+                                        if standalone_album && meta.show_timestamp && m.ts > 0 {
+                                            if let Some(lrect) = last_cell_rect {
+                                                if lrect.width() >= 64.0 {
+                                                    let ts_str = format_hhmm(m.ts);
+                                                    let ts_rect = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            lrect.right() - 44.0,
+                                                            lrect.bottom() - 23.0,
+                                                        ),
+                                                        egui::vec2(38.0, 17.0),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        ts_rect,
+                                                        8.5,
+                                                        egui::Color32::from_black_alpha(145),
+                                                    );
+                                                    ui.painter().text(
+                                                        ts_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        ts_str,
+                                                        egui::FontId::proportional(10.0),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
 
-                                    for &(att_kind, att_url, att_thumb, att_name) in &slots {
+                                    for &(att_kind, att_url, att_thumb, att_name) in slots.iter() {
                                         if rendered_image_grid && att_kind == "image" {
                                             continue;
                                         }
@@ -2554,8 +2644,9 @@ pub fn render_chat_feed(
                                         }
                                     }
 
-                                    let show_bottom_meta = (meta.show_timestamp && !standalone_img)
-                                        || (standalone_img && m.is_self && m.delivery != DeliveryStatus::Sent);
+                                    let hide_meta_for_overlay = standalone_img || standalone_album;
+                                    let show_bottom_meta = (meta.show_timestamp && !hide_meta_for_overlay)
+                                        || (hide_meta_for_overlay && m.is_self && m.delivery != DeliveryStatus::Sent);
                                     if show_bottom_meta {
                                         ui.add_space(if standalone_img { 4.0 } else { 2.0 });
                                         ui.horizontal(|ui| {
@@ -2570,14 +2661,18 @@ pub fn render_chat_feed(
                                                             egui::Color32::from_rgb(225, 230, 240),
                                                             egui::RichText::new(format_hhmm(m.ts)).size(10.5),
                                                         )
-                                                        .on_hover_text(format_full_ts(m.ts));
+                                                        .on_hover_ui(|ui| {
+                                                            ui.label(format_full_ts(m.ts));
+                                                        });
                                                     });
                                             } else {
                                                 ui.colored_label(
                                                     p.muted,
                                                     egui::RichText::new(format_hhmm(m.ts)).size(10.5),
                                                 )
-                                                .on_hover_text(format_full_ts(m.ts));
+                                                .on_hover_ui(|ui| {
+                                                    ui.label(format_full_ts(m.ts));
+                                                });
                                             }
                                             if m.is_self {
                                                 match m.delivery {
@@ -2652,7 +2747,9 @@ pub fn render_chat_feed(
                         .response;
 
                     let bubble_resp = if !m.deleted && !meta.show_timestamp && m.ts > 0 {
-                        bubble_resp.on_hover_text(format!("Gửi lúc {}", format_full_ts(m.ts)))
+                        bubble_resp.on_hover_ui(|ui| {
+                            ui.label(format!("Gửi lúc {}", format_full_ts(m.ts)));
+                        })
                     } else {
                         bubble_resp
                     };
@@ -2698,20 +2795,6 @@ pub fn render_chat_feed(
                     let mut reaction_row = |ui: &mut egui::Ui| {
                         for r in &m.reactions {
                             let (icon, name) = reaction_label(&r.icon);
-                            let who_list = resolve_reaction_user_names(
-                                &r.user_ids,
-                                feed.own_uid,
-                                feed.group_members.map(Vec::as_slice),
-                                feed.conversations,
-                            );
-                            let tip = if who_list.is_empty() {
-                                format!("{name} ({})\nNhấn để xem chi tiết • Chuột phải để thả/gỡ", r.count)
-                            } else {
-                                format!(
-                                    "{name} ({}): {}\nNhấn để xem chi tiết • Chuột phải để thả/gỡ",
-                                    r.count, who_list
-                                )
-                            };
                             let pill_resp = egui::Frame::NONE
                                 .fill(p.reaction_bg)
                                 .stroke(egui::Stroke::new(1.0_f32, p.reaction_border))
@@ -2741,7 +2824,27 @@ pub fn render_chat_feed(
                                 .response
                                 .interact(egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(tip);
+                                .on_hover_ui(|ui| {
+                                    let who_list = resolve_reaction_user_names(
+                                        &r.user_ids,
+                                        feed.own_uid,
+                                        feed.group_members.map(Vec::as_slice),
+                                        &ui_state.scroll_state.cached_member_index,
+                                        feed.conversations,
+                                        feed.peer_conv_index,
+                                    );
+                                    if who_list.is_empty() {
+                                        ui.label(format!(
+                                            "{name} ({})\nNhấn để xem chi tiết • Chuột phải để thả/gỡ",
+                                            r.count
+                                        ));
+                                    } else {
+                                        ui.label(format!(
+                                            "{name} ({}): {}\nNhấn để xem chi tiết • Chuột phải để thả/gỡ",
+                                            r.count, who_list
+                                        ));
+                                    }
+                                });
                             if pill_resp.clicked() && !m.msg_id.is_empty() {
                                 actions.push(ChatFeedAction::OpenReactionDetail(m.msg_id.clone()));
                             } else if pill_resp.secondary_clicked() && !m.msg_id.is_empty() {
@@ -2794,14 +2897,20 @@ pub fn render_chat_feed(
                                 } else {
                                     for uid in seen_uids.iter().take(3) {
                                         let av_url = feed
-                                            .conversations
-                                            .iter()
-                                            .find(|cv| cv.thread_type == 0 && cv.thread_id == *uid)
+                                            .peer_conv_index
+                                            .get(uid)
+                                            .and_then(|&idx| feed.conversations.get(idx))
                                             .map(|cv| cv.avatar_url.clone())
                                             .unwrap_or_default();
                                         let disp = feed
                                             .group_members
-                                            .and_then(|gms| gms.iter().find(|gm| gm.user_id == *uid))
+                                            .and_then(|gms| {
+                                                ui_state
+                                                    .scroll_state
+                                                    .cached_member_index
+                                                    .get(uid)
+                                                    .and_then(|&idx| gms.get(idx))
+                                            })
                                             .map(|gm| gm.display_name.clone())
                                             .filter(|n| !n.trim().is_empty())
                                             .unwrap_or_else(|| uid.clone());
@@ -2851,13 +2960,15 @@ pub fn render_chat_feed(
                                         .response
                                         .interact(egui::Sense::click())
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(if feed.thread_type == 1 {
-                                            format!(
-                                                "Đã xem bởi {} thành viên — Nhấn để xem danh sách",
-                                                seen_uids.len().max(seen_avatars.len())
-                                            )
-                                        } else {
-                                            format!("Đã xem bởi {}", feed.thread_name)
+                                        .on_hover_ui(|ui| {
+                                            if feed.thread_type == 1 {
+                                                ui.label(format!(
+                                                    "Đã xem bởi {} thành viên — Nhấn để xem danh sách",
+                                                    seen_uids.len().max(seen_avatars.len())
+                                                ));
+                                            } else {
+                                                ui.label(format!("Đã xem bởi {}", feed.thread_name));
+                                            }
                                         });
                                     if seen_resp.clicked() {
                                         let uids = if feed.thread_type == 1 {
@@ -3174,7 +3285,12 @@ pub fn render_chat_feed(
                                                             ui.painter().circle_filled(
                                                                 er.center(),
                                                                 13.0,
-                                                                p.row_hover,
+                                                                p.primary_soft,
+                                                            );
+                                                            ui.painter().circle_stroke(
+                                                                er.center(),
+                                                                13.0,
+                                                                egui::Stroke::new(1.0_f32, p.self_border),
                                                             );
                                                         }
                                                         crate::ui::color_emoji::paint_emoji_at(
@@ -3774,7 +3890,7 @@ fn compute_self_content_width(
     if grid_cells.len() >= 2 {
         cw = cw.max(grid_w + 2.0);
     }
-    for &(att_kind, att_url, att_thumb, att_name) in &slots {
+    for &(att_kind, att_url, att_thumb, att_name) in slots.iter() {
         if grid_cells.len() >= 2 && att_kind == "image" {
             continue;
         }
@@ -3822,6 +3938,7 @@ fn compute_self_content_width(
 
 /// Renders one square center-cropped cell in a multi-image album grid, preserving fixed dimensions
 /// during loading/failure and drawing a `+N` overlay on the 9th cell when >9 images exist.
+/// Returns the rendered cell `Rect` when an image texture is painted so the grid can place overlays.
 fn render_album_cell(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -3830,7 +3947,7 @@ fn render_album_cell(
     failed_image_urls: &HashMap<String, (Instant, u32)>,
     visible_image_urls: &mut HashSet<String>,
     actions: &mut Vec<ChatFeedAction>,
-) {
+) -> Option<egui::Rect> {
     if cell.thumb.starts_with("https://") {
         visible_image_urls.insert(cell.thumb.clone());
     }
@@ -3867,6 +3984,7 @@ fn render_album_cell(
         if resp.clicked() && cell.url.starts_with("https://") {
             actions.push(ChatFeedAction::OpenLightbox(cell.url.clone()));
         }
+        return Some(resp.rect);
     } else if cell.thumb.starts_with("https://") && is_image_failed_cooling(failed_image_urls, &cell.thumb) {
         let (rect, resp) = ui.allocate_exact_size(cell.size, egui::Sense::click());
         ui.painter().rect_filled(rect, 6.0, p.elevated);
@@ -3889,6 +4007,7 @@ fn render_album_cell(
         }
         render_media_skeleton(ui, p, cell.size, "Ảnh...");
     }
+    None
 }
 
 /// Renders a centered Zalo PC-style Inline Poll Card inside the chat feed.
@@ -4229,6 +4348,7 @@ fn render_contact_card_bubble(
     p: &ThemePalette,
     card: &ContactCardInfo,
     conversations: &[Conversation],
+    peer_conv_index: &HashMap<String, usize>,
     avatar_cache: &HashMap<String, egui::TextureHandle>,
     queued_avatars: &mut HashSet<String>,
     actions: &mut Vec<ChatFeedAction>,
@@ -4246,9 +4366,10 @@ fn render_contact_card_bubble(
         None
     };
     let is_friend = !card.user_id.is_empty()
-        && conversations
-            .iter()
-            .any(|c| c.thread_type == 0 && c.thread_id == card.user_id && c.is_friend == Some(true));
+        && peer_conv_index
+            .get(&card.user_id)
+            .and_then(|&idx| conversations.get(idx))
+            .is_some_and(|c| c.is_friend == Some(true));
 
     ui.add_space(2.0);
     egui::Frame::NONE
@@ -4820,7 +4941,9 @@ fn resolve_reaction_user_names(
     user_ids: &[String],
     own_uid: &str,
     members: Option<&[GroupMember]>,
+    member_index: &HashMap<String, usize>,
     conversations: &[Conversation],
+    peer_conv_index: &HashMap<String, usize>,
 ) -> String {
     if user_ids.is_empty() {
         return String::new();
@@ -4830,7 +4953,14 @@ fn resolve_reaction_user_names(
         if !own_uid.is_empty() && uid == own_uid {
             names.push("Bạn".to_string());
         } else {
-            let n = resolve_group_sender_name(uid, "", members, conversations);
+            let n = resolve_group_sender_name(
+                uid,
+                "",
+                members,
+                member_index,
+                conversations,
+                peer_conv_index,
+            );
             if !n.is_empty() {
                 names.push(n.to_string());
             } else {
@@ -4854,25 +4984,28 @@ fn resolve_group_sender_name<'a>(
     sender_id: &str,
     msg_sender_name: &'a str,
     group_members: Option<&'a [GroupMember]>,
+    member_index: &HashMap<String, usize>,
     conversations: &'a [Conversation],
+    peer_conv_index: &HashMap<String, usize>,
 ) -> &'a str {
     if !msg_sender_name.trim().is_empty() {
         return msg_sender_name;
     }
     if !sender_id.is_empty() {
         if let Some(gms) = group_members {
-            if let Some(gm) = gms
-                .iter()
-                .find(|g| g.user_id == sender_id && !g.display_name.trim().is_empty())
-            {
-                return gm.display_name.as_str();
+            if let Some(gm) = member_index.get(sender_id).and_then(|&idx| gms.get(idx)) {
+                if !gm.display_name.trim().is_empty() {
+                    return gm.display_name.as_str();
+                }
             }
         }
-        if let Some(c) = conversations
-            .iter()
-            .find(|c| c.thread_type == 0 && c.thread_id == sender_id && !c.name.trim().is_empty())
+        if let Some(c) = peer_conv_index
+            .get(sender_id)
+            .and_then(|&idx| conversations.get(idx))
         {
-            return c.name.as_str();
+            if !c.name.trim().is_empty() {
+                return c.name.as_str();
+            }
         }
     }
     ""
@@ -4881,22 +5014,24 @@ fn resolve_group_sender_name<'a>(
 fn resolve_group_member_avatar<'a>(
     sender_id: &str,
     group_members: Option<&'a [GroupMember]>,
+    member_index: &HashMap<String, usize>,
     conversations: &'a [Conversation],
+    peer_conv_index: &HashMap<String, usize>,
 ) -> &'a str {
     if sender_id.is_empty() {
         return "";
     }
     if let Some(gms) = group_members {
-        if let Some(gm) = gms
-            .iter()
-            .find(|g| g.user_id == sender_id && !g.avatar_url.is_empty())
-        {
-            return gm.avatar_url.as_str();
+        if let Some(gm) = member_index.get(sender_id).and_then(|&idx| gms.get(idx)) {
+            if !gm.avatar_url.is_empty() {
+                return gm.avatar_url.as_str();
+            }
         }
     }
-    conversations
-        .iter()
-        .find(|c| c.thread_type == 0 && c.thread_id == sender_id && !c.avatar_url.is_empty())
+    peer_conv_index
+        .get(sender_id)
+        .and_then(|&idx| conversations.get(idx))
+        .filter(|c| !c.avatar_url.is_empty())
         .map(|c| c.avatar_url.as_str())
         .unwrap_or("")
 }
