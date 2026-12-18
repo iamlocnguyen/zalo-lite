@@ -2725,6 +2725,9 @@ impl ChatStore {
         let sid = sender_id.unwrap_or("").trim();
         let min_ts = from_ts.unwrap_or(0);
         let max_ts = to_ts.unwrap_or(i64::MAX);
+        if min_ts > max_ts {
+            return Ok(Vec::new());
+        }
         let kf = kind_filter.unwrap_or("").trim();
         let fts_match = if self.fts_enabled && !q_folded.is_empty() {
             sanitize_fts_query(&q_folded)
@@ -3185,6 +3188,58 @@ impl ChatStore {
             )
             .map_err(|e| format!("Xóa công việc thất bại: {e}"))?;
         Ok(())
+    }
+
+    /// Aggregates per-conversation local SQLite storage usage (message/image/file/video counts
+    /// and estimated payload bytes) sorted from largest to smallest for `Cài đặt → Dữ liệu`.
+    pub fn list_conversation_storage_stats(
+        &self,
+        account_id: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::models::ConversationStorageStat>, String> {
+        let lim = limit.clamp(1, 200);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT m.thread_type, m.thread_id,
+                        COALESCE(NULLIF(TRIM(c.name), ''), m.thread_id) AS conv_name,
+                        COALESCE(c.avatar_url, ''),
+                        COUNT(*) AS total_msgs,
+                        SUM(CASE WHEN m.kind = 'image' THEN 1 ELSE 0 END) AS img_cnt,
+                        SUM(CASE WHEN m.kind = 'file' THEN 1 ELSE 0 END) AS file_cnt,
+                        SUM(CASE WHEN m.kind = 'video' THEN 1 ELSE 0 END) AS vid_cnt,
+                        SUM(LENGTH(COALESCE(m.text, '')) + LENGTH(COALESCE(m.raw_json, '')) + LENGTH(COALESCE(m.attachments_json, '')) + 128) AS est_bytes
+                 FROM messages m
+                 LEFT JOIN conversations c
+                   ON c.account_id = m.account_id
+                  AND c.thread_type = m.thread_type
+                  AND c.thread_id = m.thread_id
+                 WHERE m.account_id = ?1 AND m.deleted = 0
+                 GROUP BY m.thread_type, m.thread_id
+                 ORDER BY est_bytes DESC, total_msgs DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("Lỗi thống kê dữ liệu hội thoại: {e}"))?;
+        let rows = stmt
+            .query_map(params![account_id, lim], |row| {
+                Ok(crate::models::ConversationStorageStat {
+                    thread_type: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    name: row.get(2)?,
+                    avatar_url: row.get(3)?,
+                    total_messages: row.get(4)?,
+                    image_count: row.get(5)?,
+                    file_count: row.get(6)?,
+                    video_count: row.get(7)?,
+                    estimated_bytes: row.get(8)?,
+                })
+            })
+            .map_err(|e| format!("Lỗi đọc thống kê dữ liệu hội thoại: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows.flatten() {
+            out.push(item);
+        }
+        Ok(out)
     }
 
     /// Creates a consistent SQLite hot backup snapshot of `chat.db` at `dest_path` using `VACUUM INTO`.

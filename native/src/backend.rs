@@ -826,6 +826,22 @@ impl ApiClient {
     pub fn download_video_to_cache(&self, remote_url: &str) -> Result<PathBuf, String> {
         self.engine.download_video_to_cache(remote_url)
     }
+
+    pub fn list_conversation_storage_stats(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<crate::models::ConversationStorageStat>, String> {
+        self.engine.list_conversation_storage_stats(limit)
+    }
+
+    pub fn clear_conversation_local_history(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+    ) -> Result<(), String> {
+        self.engine
+            .clear_conversation_local_history(thread_type, thread_id)
+    }
 }
 
 /// Attaches the `egui` UI channel to the in-process `ZaloEngine` and starts session restore + WSS.

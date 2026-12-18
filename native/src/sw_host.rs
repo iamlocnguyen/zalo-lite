@@ -17,6 +17,23 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+/// Returns the elapsed seconds since the last keyboard or mouse input event seen by the host.
+/// Used by the App Lock Screen idle timer without polling OS input hooks.
+pub fn last_user_activity_idle_secs(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| {
+        d.get_temp::<u64>(egui::Id::new("sw_host_idle_secs"))
+            .unwrap_or(0)
+    })
+}
+
+/// Resets the host idle-activity timestamp (e.g. immediately after unlocking the App Lock Screen).
+pub fn reset_user_activity_timer(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("sw_host_reset_idle"), true);
+        d.insert_temp(egui::Id::new("sw_host_idle_secs"), 0u64);
+    });
+}
+
 /// Returns `true` while Windows IME/TSF has an active preedit composition or committed
 /// text in the current frame so `Enter` does not accidentally submit chat messages.
 pub fn is_ime_busy(ctx: &egui::Context) -> bool {
@@ -106,6 +123,7 @@ where
         window: None,
         sb_ctx: None,
         surface: None,
+        last_surface_size: None,
         egui_state: None,
         vp_info: ViewportInfo::default(),
         first_frame: true,
@@ -116,6 +134,7 @@ where
         render_requested: false,
         next_repaint_at: None,
         next_idle_trim_at: None,
+        last_user_activity_at: Instant::now(),
         queued_egui_events: VecDeque::new(),
         ime_composing: false,
         ime_commit_this_frame: false,
@@ -175,6 +194,7 @@ struct SoftwareHost<A: SwApp> {
     window: Option<Arc<Window>>,
     sb_ctx: Option<SoftContext<Arc<Window>>>,
     surface: Option<SoftSurface<Arc<Window>, Arc<Window>>>,
+    last_surface_size: Option<(u32, u32)>,
     egui_state: Option<egui_winit::State>,
     vp_info: ViewportInfo,
     first_frame: bool,
@@ -185,6 +205,7 @@ struct SoftwareHost<A: SwApp> {
     render_requested: bool,
     next_repaint_at: Option<Instant>,
     next_idle_trim_at: Option<Instant>,
+    last_user_activity_at: Instant,
     queued_egui_events: VecDeque<egui::Event>,
     ime_composing: bool,
     ime_commit_this_frame: bool,
@@ -306,9 +327,23 @@ impl<A: SwApp> SoftwareHost<A> {
 
         let ime_busy = self.ime_composing || self.ime_commit_this_frame;
         let image_paste = std::mem::take(&mut self.pending_image_paste);
+        let reset_idle = self.egui_ctx.data_mut(|d| {
+            let r = d
+                .get_temp::<bool>(egui::Id::new("sw_host_reset_idle"))
+                .unwrap_or(false);
+            if r {
+                d.insert_temp(egui::Id::new("sw_host_reset_idle"), false);
+            }
+            r
+        });
+        if reset_idle {
+            self.last_user_activity_at = Instant::now();
+        }
+        let idle_secs = self.last_user_activity_at.elapsed().as_secs();
         self.egui_ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("sw_host_ime_busy"), ime_busy);
             d.insert_temp(egui::Id::new("sw_host_paste_action"), image_paste);
+            d.insert_temp(egui::Id::new("sw_host_idle_secs"), idle_secs);
         });
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
@@ -382,6 +417,7 @@ impl<A: SwApp> SoftwareHost<A> {
             );
             win.set_visible(false);
             self.surface = None;
+            self.last_surface_size = None;
             event_loop.exit();
             return;
         }
@@ -390,6 +426,7 @@ impl<A: SwApp> SoftwareHost<A> {
         if is_hidden && !self.was_hidden {
             // Free the Win32 DIB surface, software textures, and UI caches immediately when hidden in tray.
             self.surface = None;
+            self.last_surface_size = None;
             self.next_repaint_at = None;
             self.next_idle_trim_at = None;
             self.flush_texture_delta(&full_output.textures_delta);
@@ -414,6 +451,7 @@ impl<A: SwApp> SoftwareHost<A> {
         let minimized = win.is_minimized().unwrap_or(false);
         if minimized && !self.was_minimized {
             self.surface = None;
+            self.last_surface_size = None;
             self.next_repaint_at = None;
             self.next_idle_trim_at = None;
             self.flush_texture_delta(&full_output.textures_delta);
@@ -436,7 +474,19 @@ impl<A: SwApp> SoftwareHost<A> {
                 .tessellate(full_output.shapes, full_output.pixels_per_point);
             if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
                 if let Ok(surface) = Self::ensure_surface(&mut self.surface, &self.window, &self.sb_ctx) {
-                    if surface.resize(w, h).is_ok() {
+                    // Why: `softbuffer::Surface::resize` reallocates/re-binds the backing DIB on
+                    // Windows even when dimensions are unchanged; skip it when size matches to cut
+                    // per-frame CPU overhead during scrolling and hover interactions.
+                    let dims = (w.get(), h.get());
+                    let resized_ok = if self.last_surface_size == Some(dims) {
+                        true
+                    } else if surface.resize(w, h).is_ok() {
+                        self.last_surface_size = Some(dims);
+                        true
+                    } else {
+                        false
+                    };
+                    if resized_ok {
                         if let Ok(mut buf) = surface.buffer_mut() {
                             // Clear stale pixels from previous frames/views before alpha-blending tiles.
                             buf.fill(0);
@@ -466,6 +516,7 @@ impl<A: SwApp> SoftwareHost<A> {
         } else {
             if minimized {
                 self.surface = None;
+                self.last_surface_size = None;
             }
             self.flush_texture_delta(&full_output.textures_delta);
         }
@@ -615,9 +666,11 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
                         | WindowEvent::MouseInput { .. }
                         | WindowEvent::MouseWheel { .. }
                         | WindowEvent::CursorMoved { .. }
-                ) && !win.is_minimized().unwrap_or(false)
-                {
-                    self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(30));
+                ) {
+                    self.last_user_activity_at = Instant::now();
+                    if !win.is_minimized().unwrap_or(false) {
+                        self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(30));
+                    }
                 }
                 let is_paste = self.window_focused
                     && matches!(

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use crate::models::{
-    BlockedUserItem, OwnProfile, OwnProfileUpdate, PrivacySettings, QuickMessageItem,
-    SavedAccountSummary,
+    BlockedUserItem, ConversationStorageStat, OwnProfile, OwnProfileUpdate, PrivacySettings,
+    QuickMessageItem, SavedAccountSummary,
 };
 use crate::ui::theme::{self, ThemeMode, ThemePalette};
 use crate::updater::UpdateUiStatus;
@@ -38,9 +38,14 @@ pub struct SettingsModalState {
     pub blocked_users: Vec<BlockedUserItem>,
     pub blocked_loaded: bool,
     pub cache_size_bytes: u64,
+    pub storage_stats: Vec<ConversationStorageStat>,
+    pub storage_stats_loaded: bool,
     pub pin_old_input: String,
     pub pin_new_input: String,
     pub pin_confirm_input: String,
+    pub lock_old_input: String,
+    pub lock_new_input: String,
+    pub lock_confirm_input: String,
     pub qm_keyword: String,
     pub qm_title: String,
     pub auto_loaded_for_open: bool,
@@ -63,9 +68,14 @@ impl Default for SettingsModalState {
             blocked_users: Vec::new(),
             blocked_loaded: false,
             cache_size_bytes: 0,
+            storage_stats: Vec::new(),
+            storage_stats_loaded: false,
             pin_old_input: String::new(),
             pin_new_input: String::new(),
             pin_confirm_input: String::new(),
+            lock_old_input: String::new(),
+            lock_new_input: String::new(),
+            lock_confirm_input: String::new(),
             qm_keyword: String::new(),
             qm_title: String::new(),
             auto_loaded_for_open: false,
@@ -94,6 +104,11 @@ pub enum SettingsAction {
     ToggleAutostart(bool),
     SetHiddenPin { old_pin: String, new_pin: String },
     ClearHiddenPin(String),
+    SetAppLockPin { old_pin: String, new_pin: String },
+    ClearAppLockPin(String),
+    SetAppLockIdleMins(u32),
+    LockAppNow,
+    ToggleZaloPopupNotif(bool),
     ChangeTheme(ThemeMode),
     SetChatFontScale(f32),
     ToggleHdImageDefault(bool),
@@ -103,6 +118,12 @@ pub enum SettingsAction {
     ClearDownloadDir,
     ClearDiskCache,
     RefreshCacheStats,
+    LoadStorageStats,
+    ClearConversationStorage {
+        thread_type: i32,
+        thread_id: String,
+        name: String,
+    },
     BackupDatabase,
     RestoreDatabase,
     ExportActiveChat,
@@ -360,6 +381,7 @@ pub fn render_settings_modal(
             }
             SettingsTab::DataStorage => {
                 actions.push(SettingsAction::RefreshCacheStats);
+                actions.push(SettingsAction::LoadStorageStats);
             }
             SettingsTab::Security => {
                 actions.push(SettingsAction::LoadSavedAccounts);
@@ -447,6 +469,7 @@ pub fn render_settings_modal(
                                     }
                                     SettingsTab::DataStorage => {
                                         actions.push(SettingsAction::RefreshCacheStats);
+                                        actions.push(SettingsAction::LoadStorageStats);
                                     }
                                     SettingsTab::Security => {
                                         actions.push(SettingsAction::LoadSavedAccounts);
@@ -743,6 +766,122 @@ pub fn render_settings_modal(
 
                     ui.add_space(12.0);
                     ui.label(
+                        egui::RichText::new("Khóa màn hình Zalo (Ctrl+L)")
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    theme::card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let has_lock = !ui_prefs.app_lock_pin_hash.is_empty();
+                        ui.colored_label(
+                            p.subtext,
+                            egui::RichText::new(if has_lock {
+                                "Đã bật khóa màn hình Zalo. Nhấn Ctrl+L bất kỳ lúc nào để khóa nhanh cửa sổ."
+                            } else {
+                                "Đặt mã khóa 4–6 chữ số để che toàn bộ nội dung chat khi rời máy tính."
+                            })
+                            .small(),
+                        );
+                        ui.add_space(8.0);
+                        if has_lock {
+                            ui.horizontal(|ui| {
+                                ui.label("Mã khóa hiện tại:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.lock_old_input)
+                                        .password(true)
+                                        .char_limit(6)
+                                        .desired_width(110.0),
+                                );
+                                state.lock_old_input.retain(|c| c.is_ascii_digit());
+                            });
+                            ui.add_space(4.0);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(if has_lock {
+                                "Mã khóa mới (4–6 số):"
+                            } else {
+                                "Nhập mã khóa (4–6 số):"
+                            });
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.lock_new_input)
+                                    .password(true)
+                                    .char_limit(6)
+                                    .desired_width(110.0),
+                            );
+                            state.lock_new_input.retain(|c| c.is_ascii_digit());
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Xác nhận mã khóa:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.lock_confirm_input)
+                                    .password(true)
+                                    .char_limit(6)
+                                    .desired_width(110.0),
+                            );
+                            state.lock_confirm_input.retain(|c| c.is_ascii_digit());
+                        });
+                        ui.add_space(8.0);
+                        let new_ok = (4..=6).contains(&state.lock_new_input.len())
+                            && state.lock_new_input == state.lock_confirm_input;
+                        let old_ok = !has_lock || (4..=6).contains(&state.lock_old_input.len());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(new_ok && old_ok, |ui| {
+                                let lbl = if has_lock {
+                                    "Đổi mã khóa"
+                                } else {
+                                    "Bật khóa màn hình"
+                                };
+                                if theme::primary_button(ui, p, lbl).clicked() {
+                                    actions.push(SettingsAction::SetAppLockPin {
+                                        old_pin: state.lock_old_input.clone(),
+                                        new_pin: state.lock_new_input.clone(),
+                                    });
+                                }
+                            });
+                            if has_lock {
+                                if theme::secondary_button(ui, p, "Khóa ngay (Ctrl+L)").clicked() {
+                                    actions.push(SettingsAction::LockAppNow);
+                                }
+                                ui.add_enabled_ui(old_ok, |ui| {
+                                    if theme::danger_button(ui, p, "Tắt khóa màn hình").clicked() {
+                                        actions.push(SettingsAction::ClearAppLockPin(
+                                            state.lock_old_input.clone(),
+                                        ));
+                                    }
+                                });
+                            }
+                        });
+                        if has_lock {
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(
+                                    p.subtext,
+                                    egui::RichText::new("Tự khóa khi không dùng:").small(),
+                                );
+                                for (mins, lbl) in [
+                                    (0u32, "Tắt"),
+                                    (5u32, "5 phút"),
+                                    (15u32, "15 phút"),
+                                    (30u32, "30 phút"),
+                                ] {
+                                    let active = ui_prefs.app_lock_idle_mins == mins;
+                                    let btn = if active {
+                                        theme::primary_button(ui, p, lbl)
+                                    } else {
+                                        theme::ghost_button(ui, p, lbl)
+                                    };
+                                    if btn.clicked() && !active {
+                                        actions.push(SettingsAction::SetAppLockIdleMins(mins));
+                                    }
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(12.0);
+                    ui.label(
                         egui::RichText::new("Quản lý nhiều tài khoản (Multi-Account)")
                             .strong()
                             .color(p.text),
@@ -885,6 +1024,131 @@ pub fn render_settings_modal(
                                 }
                             });
                         });
+                    });
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Quản lý dữ liệu theo hội thoại")
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::ghost_button(ui, p, "Tải lại").clicked() {
+                                actions.push(SettingsAction::LoadStorageStats);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    theme::card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if !state.storage_stats_loaded {
+                            ui.colored_label(
+                                p.subtext,
+                                egui::RichText::new("Đang thống kê dữ liệu cục bộ...").small(),
+                            );
+                        } else if state.storage_stats.is_empty() {
+                            ui.colored_label(
+                                p.subtext,
+                                egui::RichText::new("Chưa có dữ liệu tin nhắn lưu trên máy.").small(),
+                            );
+                        } else {
+                            let total_est: i64 =
+                                state.storage_stats.iter().map(|s| s.estimated_bytes).sum();
+                            let total_kb = (total_est as f64) / 1024.0;
+                            let total_lbl = if total_kb >= 1024.0 {
+                                format!("{:.1} MB", total_kb / 1024.0)
+                            } else {
+                                format!("{:.0} KB", total_kb.max(1.0))
+                            };
+                            ui.colored_label(
+                                p.subtext,
+                                egui::RichText::new(format!(
+                                    "Top {} hội thoại tốn dữ liệu cục bộ nhất (ước tính {total_lbl}). Dọn lịch sử chỉ xóa bản lưu trên máy này.",
+                                    state.storage_stats.len()
+                                ))
+                                .small(),
+                            );
+                            ui.add_space(6.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_storage_stats_list")
+                                .max_height(210.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for st in &state.storage_stats {
+                                        let kb = (st.estimated_bytes as f64) / 1024.0;
+                                        let sz_txt = if kb >= 1024.0 {
+                                            format!("{:.1} MB", kb / 1024.0)
+                                        } else {
+                                            format!("{:.0} KB", kb.max(1.0))
+                                        };
+                                        ui.horizontal(|ui| {
+                                            if !st.avatar_url.is_empty()
+                                                && !avatar_cache.contains_key(&st.avatar_url)
+                                            {
+                                                actions.push(SettingsAction::RequestAvatar(
+                                                    st.avatar_url.clone(),
+                                                ));
+                                            }
+                                            let av_tex = if st.avatar_url.is_empty() {
+                                                None
+                                            } else {
+                                                avatar_cache.get(&st.avatar_url)
+                                            };
+                                            theme::draw_avatar_ex(
+                                                ui,
+                                                p,
+                                                &st.name,
+                                                28.0,
+                                                st.thread_type == 1,
+                                                false,
+                                                av_tex,
+                                                None,
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.vertical(|ui| {
+                                                ui.set_max_width(256.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&st.name)
+                                                            .strong()
+                                                            .size(12.8)
+                                                            .color(p.text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.colored_label(
+                                                    p.subtext,
+                                                    egui::RichText::new(format!(
+                                                        "{} tin • {} ảnh • {} file • {} video • ~{}",
+                                                        st.total_messages,
+                                                        st.image_count,
+                                                        st.file_count,
+                                                        st.video_count,
+                                                        sz_txt
+                                                    ))
+                                                    .small(),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if theme::ghost_button(ui, p, "Dọn").clicked() {
+                                                        actions.push(
+                                                            SettingsAction::ClearConversationStorage {
+                                                                thread_type: st.thread_type,
+                                                                thread_id: st.thread_id.clone(),
+                                                                name: st.name.clone(),
+                                                            },
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                        }
                     });
                 }
                 SettingsTab::QuickMessages => {
@@ -1255,6 +1519,19 @@ pub fn render_settings_modal(
                         {
                             actions.push(SettingsAction::ToggleNotifSound(!sound_on));
                         }
+                        ui.add_space(6.0);
+                        let mut zalo_popup = ui_prefs.use_zalo_popup_notif;
+                        if theme::toggle_switch(
+                            ui,
+                            p,
+                            &mut zalo_popup,
+                            "Thẻ thông báo nổi chuẩn Zalo PC (kèm avatar)",
+                        )
+                        .changed()
+                        {
+                            actions.push(SettingsAction::ToggleZaloPopupNotif(zalo_popup));
+                        }
+                        ui.add_space(4.0);
                         ui.colored_label(
                             p.subtext,
                             egui::RichText::new(
@@ -1468,6 +1745,7 @@ pub fn render_shortcuts_modal(
                 ("Ctrl + ,", "Mở Cài đặt"),
                 ("Ctrl + K", "Tìm kiếm nhanh hội thoại, bạn bè, tin nhắn"),
                 ("Ctrl + F", "Tìm kiếm tin nhắn trong hội thoại đang mở"),
+                ("Ctrl + L", "Khóa nhanh màn hình Zalo (khi đã đặt mã khóa)"),
                 ("Ctrl + /", "Mở bảng danh sách phím tắt"),
                 ("Alt + ↑ / ↓", "Chuyển nhanh giữa các cuộc trò chuyện"),
                 ("Alt + A", "Chụp màn hình & chú thích nhanh"),

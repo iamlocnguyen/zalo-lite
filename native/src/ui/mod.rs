@@ -4,7 +4,9 @@
 pub mod anim_gif;
 pub mod app_modals;
 pub mod auth_screen;
+pub mod chat_composer;
 pub mod chat_feed;
+pub mod chat_header;
 pub mod color_emoji;
 pub mod composer_popups;
 pub mod contacts_view;

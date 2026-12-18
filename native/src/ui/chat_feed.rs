@@ -52,7 +52,7 @@ pub struct ScrollAnchor {
     pub prev_rel_top: f32,
 }
 
-/// Persistent per-thread scroll controller state owned by `ZaloLiteApp`.
+/// Persistent per-thread scroll controller and zero-allocation frame cache owned by `ZaloLiteApp`.
 #[derive(Debug, Default)]
 pub struct ChatScrollState {
     pub anchor: Option<ScrollAnchor>,
@@ -64,10 +64,20 @@ pub struct ChatScrollState {
     pub row_heights: HashMap<String, (u64, f32)>,
     /// Layout context key `(thread_type, thread_id, row_avail_w_bits, font_scale_bits)` invalidating `row_heights`.
     pub cached_layout_key: Option<(i32, String, u32, u32)>,
+    /// Fingerprint of the last message slice used to build `cached_group_meta` and `cached_day_keys`.
+    pub cached_feed_fingerprint: u64,
+    /// Precomputed grouping metadata cached across frames until `messages` actually change.
+    pub cached_group_meta: Vec<MessageGroupMeta>,
+    /// Precomputed local calendar day keys (`local_day_key(m.ts)`) matching `cached_group_meta`.
+    pub cached_day_keys: Vec<Option<i32>>,
+    /// Fingerprint of `(thread_type, group_members)` used to cache `@mention` highlight tokens.
+    pub cached_mention_fingerprint: u64,
+    /// Cached `@All` + `@member` highlight tokens avoiding per-frame String allocations in group chats.
+    pub cached_mention_tokens: Vec<String>,
 }
 
 impl ChatScrollState {
-    /// Resets transient scroll/unread indicators when switching or clearing the active thread.
+    /// Resets transient scroll/unread indicators and cached feed metadata on thread switch.
     pub fn reset(&mut self) {
         self.anchor = None;
         self.at_bottom = true;
@@ -76,7 +86,87 @@ impl ChatScrollState {
         self.unread_divider_msg_id = None;
         self.row_heights.clear();
         self.cached_layout_key = None;
+        self.cached_feed_fingerprint = 0;
+        self.cached_group_meta.clear();
+        self.cached_day_keys.clear();
+        self.cached_mention_fingerprint = 0;
+        self.cached_mention_tokens.clear();
     }
+
+    /// Recomputes cached grouping metadata and local calendar day keys only when `messages` change.
+    ///
+    /// Returns `true` when the cache was rebuilt and `false` on a zero-allocation cache hit.
+    pub fn ensure_feed_cache(&mut self, messages: &[ChatMessage]) -> bool {
+        let fp = compute_feed_group_fingerprint(messages);
+        if self.cached_feed_fingerprint == fp && self.cached_group_meta.len() == messages.len() {
+            return false;
+        }
+        self.cached_feed_fingerprint = fp;
+        self.cached_group_meta = compute_group_meta(messages);
+        self.cached_day_keys.clear();
+        self.cached_day_keys.reserve(messages.len());
+        for m in messages {
+            self.cached_day_keys.push(local_day_key(m.ts));
+        }
+        true
+    }
+
+    /// Rebuilds cached `@mention` highlight tokens only when `thread_type` or `group_members` change.
+    pub fn ensure_mention_tokens(
+        &mut self,
+        thread_type: i32,
+        group_members: Option<&[GroupMember]>,
+    ) -> &[String] {
+        use std::hash::{Hash, Hasher};
+        if thread_type != 1 {
+            self.cached_mention_fingerprint = 0;
+            self.cached_mention_tokens.clear();
+            return &[];
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        thread_type.hash(&mut h);
+        if let Some(gms) = group_members {
+            gms.len().hash(&mut h);
+            for gm in gms.iter().take(60) {
+                gm.user_id.hash(&mut h);
+                gm.display_name.hash(&mut h);
+            }
+        }
+        let fp = h.finish().max(1);
+        if self.cached_mention_fingerprint != fp {
+            self.cached_mention_fingerprint = fp;
+            self.cached_mention_tokens.clear();
+            self.cached_mention_tokens.push("@All".to_string());
+            if let Some(gms) = group_members {
+                for gm in gms.iter().take(60) {
+                    let n = gm.display_name.trim();
+                    if !n.is_empty() {
+                        self.cached_mention_tokens.push(format!("@{n}"));
+                    }
+                }
+            }
+        }
+        &self.cached_mention_tokens
+    }
+}
+
+/// Computes a fast structural fingerprint over the fields that affect bubble grouping and day dividers.
+pub fn compute_feed_group_fingerprint(messages: &[ChatMessage]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    messages.len().hash(&mut h);
+    for m in messages {
+        m.msg_id.hash(&mut h);
+        m.ts.hash(&mut h);
+        m.is_self.hash(&mut h);
+        m.deleted.hash(&mut h);
+        m.thread_type.hash(&mut h);
+        m.sender_id.hash(&mut h);
+        m.kind.hash(&mut h);
+        std::mem::discriminant(&m.delivery).hash(&mut h);
+        m.attachments.len().hash(&mut h);
+    }
+    h.finish().max(1)
 }
 
 /// Read-only feed context passed into [`render_chat_feed`] to avoid borrowing all of `ZaloLiteApp`.
@@ -155,6 +245,11 @@ pub enum ChatFeedAction {
     React {
         msg_id: String,
         icon: String,
+    },
+    OpenReactionDetail(String),
+    OpenSeenList {
+        msg_id: String,
+        seen_uids: Vec<String>,
     },
     Undo(String),
     DeleteLocal(String),
@@ -1237,7 +1332,10 @@ pub fn render_chat_feed(
     let feed_w = ui.available_width().max(240.0);
     let max_bubble_w = ((feed_w - 40.0) * 0.68).clamp(240.0, 540.0);
 
-    let group_meta = compute_group_meta(feed.messages);
+    ui_state.scroll_state.ensure_feed_cache(feed.messages);
+    ui_state
+        .scroll_state
+        .ensure_mention_tokens(feed.thread_type, feed.group_members.map(Vec::as_slice));
     let pending_anchor = ui_state.scroll_state.anchor.clone();
     let mut top_visible_candidate: Option<(String, f32)> = None;
     let mut anchored_new_rel_top: Option<f32> = None;
@@ -1247,22 +1345,6 @@ pub fn render_chat_feed(
         .iter()
         .find(|c| c.thread_type == feed.thread_type && c.thread_id == feed.thread_id);
 
-    let mut mention_tokens_cache: Option<Vec<String>> = None;
-    let build_mention_tokens = || -> Vec<String> {
-        if feed.thread_type != 1 {
-            return Vec::new();
-        }
-        let mut toks = vec!["@All".to_string()];
-        if let Some(gms) = feed.group_members {
-            for gm in gms.iter().take(60) {
-                let n = gm.display_name.trim();
-                if !n.is_empty() {
-                    toks.push(format!("@{n}"));
-                }
-            }
-        }
-        toks
-    };
     let react_picker_id = egui::Id::new("zalo_react_picker_msg");
     let mut active_react_picker: Option<String> =
         ctx.data(|d| d.get_temp::<String>(react_picker_id));
@@ -1279,11 +1361,15 @@ pub fn render_chat_feed(
         .map(|m| m.msg_id.as_str());
 
     // Pinned Message Banner fixed at the top of the feed (both 1-on-1 and Group chats).
-    let pinned_list: Vec<&BoardItem> = feed
-        .board_items
-        .iter()
-        .filter(|b| b.board_type == 2)
-        .collect();
+    // Fast-path avoids Vec allocation when no pinned items exist in the current thread.
+    let pinned_list: Vec<&BoardItem> = if feed.board_items.iter().any(|b| b.board_type == 2) {
+        feed.board_items
+            .iter()
+            .filter(|b| b.board_type == 2)
+            .collect()
+    } else {
+        Vec::new()
+    };
     if let Some(top_pin) = pinned_list.first() {
         let pin_expand_id = egui::Id::new(("pin_banner_expanded", feed.thread_type, feed.thread_id));
         let mut pin_expanded = ctx.data(|d| d.get_temp::<bool>(pin_expand_id).unwrap_or(false));
@@ -1404,15 +1490,25 @@ pub fn render_chat_feed(
         .stick_to_bottom(!feed.is_viewing_history_window && ui_state.scroll_state.at_bottom)
         .show(ui, |ui| {
             let row_avail_w = ui.available_width().min((feed_w - 8.0).max(200.0));
-            let layout_key = (
-                feed.thread_type,
-                feed.thread_id.to_string(),
-                row_avail_w.to_bits(),
-                font_scale.to_bits(),
-            );
-            if ui_state.scroll_state.cached_layout_key.as_ref() != Some(&layout_key) {
+            let row_w_bits = row_avail_w.to_bits();
+            let font_scale_bits = font_scale.to_bits();
+            let layout_changed = match ui_state.scroll_state.cached_layout_key.as_ref() {
+                Some((tt, tid, w_bits, fs_bits)) => {
+                    *tt != feed.thread_type
+                        || tid.as_str() != feed.thread_id
+                        || *w_bits != row_w_bits
+                        || *fs_bits != font_scale_bits
+                }
+                None => true,
+            };
+            if layout_changed {
                 ui_state.scroll_state.row_heights.clear();
-                ui_state.scroll_state.cached_layout_key = Some(layout_key);
+                ui_state.scroll_state.cached_layout_key = Some((
+                    feed.thread_type,
+                    feed.thread_id.to_string(),
+                    row_w_bits,
+                    font_scale_bits,
+                ));
             }
             let scroll_clip = ui.clip_rect();
             if feed.has_more_history {
@@ -1540,13 +1636,13 @@ pub fn render_chat_feed(
             let mut last_day_key: Option<i32> = None;
             let msg_count = feed.messages.len();
 
-            for (idx, meta) in group_meta.iter().enumerate().take(msg_count) {
+            for idx in 0..msg_count {
                 let m = &feed.messages[idx];
-                let meta = *meta;
+                let meta = ui_state.scroll_state.cached_group_meta[idx];
 
                 let show_unread_divider =
                     ui_state.scroll_state.unread_divider_msg_id.as_deref() == Some(m.msg_id.as_str());
-                let cur_day_key = local_day_key(m.ts);
+                let cur_day_key = ui_state.scroll_state.cached_day_keys[idx];
                 let show_day_divider = cur_day_key.is_some() && cur_day_key != last_day_key;
                 if cur_day_key.is_some() {
                     last_day_key = cur_day_key;
@@ -2051,8 +2147,7 @@ pub fn render_chat_feed(
                                     {
                                         let m_tokens: &[String] =
                                             if feed.thread_type == 1 && m.text.contains('@') {
-                                                mention_tokens_cache
-                                                    .get_or_insert_with(&build_mention_tokens)
+                                                &ui_state.scroll_state.cached_mention_tokens
                                             } else {
                                                 &[]
                                             };
@@ -2610,10 +2705,10 @@ pub fn render_chat_feed(
                                 feed.conversations,
                             );
                             let tip = if who_list.is_empty() {
-                                format!("{name} • Nhấn để thả/gỡ cảm xúc")
+                                format!("{name} ({})\nNhấn để xem chi tiết • Chuột phải để thả/gỡ", r.count)
                             } else {
                                 format!(
-                                    "{name} ({}): {}\nNhấn để thả/gỡ cảm xúc",
+                                    "{name} ({}): {}\nNhấn để xem chi tiết • Chuột phải để thả/gỡ",
                                     r.count, who_list
                                 )
                             };
@@ -2648,6 +2743,8 @@ pub fn render_chat_feed(
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(tip);
                             if pill_resp.clicked() && !m.msg_id.is_empty() {
+                                actions.push(ChatFeedAction::OpenReactionDetail(m.msg_id.clone()));
+                            } else if pill_resp.secondary_clicked() && !m.msg_id.is_empty() {
                                 actions.push(ChatFeedAction::React {
                                     msg_id: m.msg_id.clone(),
                                     icon: r.icon.clone(),
@@ -2712,39 +2809,66 @@ pub fn render_chat_feed(
                                     }
                                 }
                                 if !seen_avatars.is_empty() {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    for (disp, av_url) in seen_avatars.iter().rev() {
-                                        if !av_url.is_empty()
-                                            && !feed.avatar_cache.contains_key(av_url)
-                                            && queued_avatars.insert(av_url.clone())
-                                        {
-                                            actions.push(ChatFeedAction::FetchAvatar(av_url.clone()));
-                                        }
-                                        let tex = if av_url.is_empty() {
-                                            None
+                                    let seen_resp = ui
+                                        .horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            for (disp, av_url) in seen_avatars.iter().rev() {
+                                                if !av_url.is_empty()
+                                                    && !feed.avatar_cache.contains_key(av_url)
+                                                    && queued_avatars.insert(av_url.clone())
+                                                {
+                                                    actions.push(ChatFeedAction::FetchAvatar(
+                                                        av_url.clone(),
+                                                    ));
+                                                }
+                                                let tex = if av_url.is_empty() {
+                                                    None
+                                                } else {
+                                                    feed.avatar_cache.get(av_url)
+                                                };
+                                                theme::draw_avatar_ex(
+                                                    ui,
+                                                    p,
+                                                    disp,
+                                                    15.0,
+                                                    false,
+                                                    false,
+                                                    tex,
+                                                    None,
+                                                );
+                                            }
+                                            if feed.thread_type == 1 && seen_uids.len() > 3 {
+                                                ui.colored_label(
+                                                    p.subtext,
+                                                    egui::RichText::new(format!(
+                                                        "+{}",
+                                                        seen_uids.len() - 3
+                                                    ))
+                                                    .size(10.0),
+                                                );
+                                            }
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(if feed.thread_type == 1 {
+                                            format!(
+                                                "Đã xem bởi {} thành viên — Nhấn để xem danh sách",
+                                                seen_uids.len().max(seen_avatars.len())
+                                            )
                                         } else {
-                                            feed.avatar_cache.get(av_url)
+                                            format!("Đã xem bởi {}", feed.thread_name)
+                                        });
+                                    if seen_resp.clicked() {
+                                        let uids = if feed.thread_type == 1 {
+                                            seen_uids.to_vec()
+                                        } else {
+                                            vec![feed.thread_id.to_string()]
                                         };
-                                        theme::draw_avatar_ex(
-                                            ui,
-                                            p,
-                                            disp,
-                                            15.0,
-                                            false,
-                                            false,
-                                            tex,
-                                            None,
-                                        );
-                                    }
-                                    if feed.thread_type == 1 && seen_uids.len() > 3 {
-                                        ui.colored_label(
-                                            p.subtext,
-                                            egui::RichText::new(format!(
-                                                "+{}",
-                                                seen_uids.len() - 3
-                                            ))
-                                            .size(10.0),
-                                        );
+                                        actions.push(ChatFeedAction::OpenSeenList {
+                                            msg_id: m.msg_id.clone(),
+                                            seen_uids: uids,
+                                        });
                                     }
                                 } else {
                                     egui::Frame::NONE

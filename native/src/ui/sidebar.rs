@@ -58,6 +58,7 @@ pub struct SidebarState {
     pub conv_search: String,
     pub focus_conv_search_next_frame: bool,
     pub global_search_tab: usize,
+    pub global_search_date_range: usize,
     pub global_search_gen: u64,
     pub global_search_last_q: String,
     pub global_search_results: Vec<SearchResult>,
@@ -80,6 +81,7 @@ impl Default for SidebarState {
             conv_search: String::new(),
             focus_conv_search_next_frame: false,
             global_search_tab: 0,
+            global_search_date_range: 0,
             global_search_gen: 0,
             global_search_last_q: String::new(),
             global_search_results: Vec::new(),
@@ -101,6 +103,7 @@ impl SidebarState {
         self.filter_strangers_only = false;
         self.stranger_folder_open = false;
         self.conv_search.clear();
+        self.global_search_date_range = 0;
         self.global_search_last_q.clear();
         self.global_search_results.clear();
         self.pressed_conv_row = None;
@@ -321,9 +324,16 @@ pub enum SidebarAction {
         val: bool,
     },
     ConfirmDeleteChat(i32, String, String),
+    DropFilesOnConversation {
+        thread_type: i32,
+        thread_id: String,
+        name: String,
+        paths: Vec<std::path::PathBuf>,
+    },
     RunGlobalSearch {
         gen: u64,
         query: String,
+        from_ts: Option<i64>,
     },
 }
 
@@ -628,19 +638,17 @@ pub fn render_sidebar(
             let q_trimmed = state.conv_search.trim().to_string();
             let q_folded = theme::fold_vietnamese_ascii(&q_trimmed);
             state.ensure_cache(sctx, &q_folded);
-            if q_trimmed != state.global_search_last_q {
-                state.global_search_last_q = q_trimmed.clone();
-                state.global_search_gen = state.global_search_gen.wrapping_add(1);
-                let sgen = state.global_search_gen;
-                if q_trimmed.is_empty() {
-                    state.global_search_results.clear();
-                } else {
-                    actions.push(SidebarAction::RunGlobalSearch {
-                        gen: sgen,
-                        query: q_trimmed.clone(),
-                    });
-                }
-            }
+            let mut force_rerun_global_search = false;
+            let calc_from_ts = |range_idx: usize| -> Option<i64> {
+                let days: i64 = match range_idx {
+                    1 => 7,
+                    2 => 30,
+                    3 => 90,
+                    _ => return None,
+                };
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                Some(now_ms.saturating_sub(days * 86_400_000))
+            };
 
             // Official Zalo PC Underline Filter Bar ("Ưu tiên | Khác") OR 4-Tab Global Search Bar
             if !q_trimmed.is_empty() {
@@ -653,7 +661,42 @@ pub fn render_sidebar(
                         }
                     }
                 });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (idx, lbl) in [
+                        (0usize, "Mọi lúc"),
+                        (1, "7 ngày"),
+                        (2, "30 ngày"),
+                        (3, "90 ngày"),
+                    ] {
+                        let active = state.global_search_date_range == idx;
+                        let resp = if active {
+                            theme::primary_button(ui, p, lbl)
+                        } else {
+                            theme::ghost_button(ui, p, lbl)
+                        };
+                        if resp.clicked() && !active {
+                            state.global_search_date_range = idx;
+                            force_rerun_global_search = true;
+                        }
+                    }
+                });
+                if q_trimmed != state.global_search_last_q || force_rerun_global_search {
+                    state.global_search_last_q = q_trimmed.clone();
+                    state.global_search_gen = state.global_search_gen.wrapping_add(1);
+                    let sgen = state.global_search_gen;
+                    actions.push(SidebarAction::RunGlobalSearch {
+                        gen: sgen,
+                        query: q_trimmed.clone(),
+                        from_ts: calc_from_ts(state.global_search_date_range),
+                    });
+                }
             } else {
+                if !state.global_search_last_q.is_empty() {
+                    state.global_search_last_q.clear();
+                    state.global_search_results.clear();
+                }
                 let other_unread = state.other_unread;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -1013,8 +1056,17 @@ pub fn render_sidebar(
                     ui.set_max_width(sidebar_inner_w);
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let row_w = (sidebar_inner_w - 10.0).max(180.0);
+                    let has_hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+                    let dropped_file_paths: Vec<std::path::PathBuf> = ctx.input(|i| {
+                        i.raw
+                            .dropped_files
+                            .iter()
+                            .filter_map(|f| f.path.clone())
+                            .collect()
+                    });
+                    let mut sidebar_consumed_drop = false;
 
-                    let render_cached_row = |ui: &mut egui::Ui,
+                    let mut render_cached_row = |ui: &mut egui::Ui,
                                              row: &SidebarRow,
                                              row_w: f32,
                                              clicked_conv: &mut Option<(i32, String, String)>,
@@ -1330,7 +1382,10 @@ pub fn render_sidebar(
                                     let hit_rect = row_rect.intersect(ui.clip_rect());
                                     let hovered = pointer_pos.is_some_and(|p| hit_rect.contains(p))
                                         && ui.is_enabled();
-                                    let bg = if is_active {
+                                    let file_drop_hover = hovered && has_hovered_files;
+                                    let bg = if file_drop_hover {
+                                        p.primary_soft
+                                    } else if is_active {
                                         p.row_active
                                     } else if hovered {
                                         p.row_hover
@@ -1339,6 +1394,26 @@ pub fn render_sidebar(
                                     };
                                     if bg != egui::Color32::TRANSPARENT {
                                         ui.painter().rect_filled(row_rect, 6.0, bg);
+                                    }
+                                    if file_drop_hover {
+                                        ui.painter().rect_stroke(
+                                            row_rect.shrink(1.0),
+                                            6.0,
+                                            egui::Stroke::new(2.0_f32, p.primary),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    if !sidebar_consumed_drop
+                                        && !dropped_file_paths.is_empty()
+                                        && hovered
+                                    {
+                                        sidebar_consumed_drop = true;
+                                        actions.push(SidebarAction::DropFilesOnConversation {
+                                            thread_type: c.thread_type,
+                                            thread_id: c.thread_id.clone(),
+                                            name: conv_disp.to_string(),
+                                            paths: dropped_file_paths.clone(),
+                                        });
                                     }
                                     if is_active {
                                         let accent = egui::Rect::from_min_size(
@@ -1662,6 +1737,20 @@ pub fn render_sidebar(
                                             c.thread_id.clone(),
                                             conv_disp.to_string(),
                                         ));
+                                    }
+                                    if file_drop_hover {
+                                        let pill = egui::Rect::from_min_max(
+                                            egui::pos2(row_rect.right() - 88.0, row_rect.top() + 24.0),
+                                            egui::pos2(row_rect.right() - 8.0, row_rect.top() + 46.0),
+                                        );
+                                        ui.painter().rect_filled(pill, 11.0, p.primary);
+                                        ui.painter().text(
+                                            pill.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "Thả để gửi",
+                                            egui::FontId::proportional(11.0),
+                                            egui::Color32::WHITE,
+                                        );
                                     }
                                     row_resp.context_menu(|ui| {
                                         render_menu(ui, actions);

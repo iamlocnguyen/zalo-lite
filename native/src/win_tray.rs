@@ -765,6 +765,46 @@ pub fn notify_global(
     }
 }
 
+/// Dispatches a click from the Zalo PC floating notification popup into the main UI loop.
+pub fn dispatch_popup_open_target(target: Option<NotifTarget>) {
+    if let Some(bus) = TRAY_BUS.get() {
+        let cmd = match target {
+            Some(tgt) => TrayCommand::OpenMessage(tgt),
+            None => TrayCommand::ShowWindow,
+        };
+        let _ = bus.cmd_tx.send(cmd);
+        bus.egui_ctx.request_repaint();
+    }
+}
+
+/// Displays a desktop notification using the Zalo PC floating card popup when `use_zalo_popup`
+/// is enabled, falling back transparently to the native Win32 Tray balloon (`NIF_INFO`).
+pub fn notify_global_rich(
+    title: &str,
+    body: &str,
+    avatar_url: Option<&str>,
+    target: Option<NotifTarget>,
+    play_sound: bool,
+    use_zalo_popup: bool,
+    is_dark: bool,
+) {
+    if use_zalo_popup
+        && crate::win_notif_popup::show_popup(title, body, avatar_url, is_dark, target.clone())
+    {
+        let hwnd_raw = TRAY_HWND.load(Ordering::Relaxed);
+        unsafe {
+            if play_sound {
+                let _ = MessageBeep(MB_ICONASTERISK);
+            }
+            if hwnd_raw != 0 {
+                flash_main_window_hwnd(hwnd_raw as *mut c_void);
+            }
+        }
+        return;
+    }
+    notify_global(title, body, target, play_sound);
+}
+
 /// Updates the System Tray icon hover tooltip text (e.g. `"Zalo Lite — 3 tin chưa đọc"`).
 pub fn update_tray_tooltip(tip: &str) {
     let hwnd_raw = TRAY_HWND.load(Ordering::Relaxed);

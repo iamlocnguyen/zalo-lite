@@ -91,6 +91,19 @@ pub fn notify_global(
     let _ = Command::new("osascript").args(["-e", &script]).spawn();
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn notify_global_rich(
+    title: &str,
+    body: &str,
+    _avatar_url: Option<&str>,
+    target: Option<NotifTarget>,
+    play_sound: bool,
+    _use_zalo_popup: bool,
+    _is_dark: bool,
+) {
+    notify_global(title, body, target, play_sound);
+}
+
 pub fn update_tray_tooltip(_tip: &str) {}
 
 pub fn update_tray_unread(_has_unread: bool) {}

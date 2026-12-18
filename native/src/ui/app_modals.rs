@@ -29,6 +29,7 @@ pub(crate) enum PendingConfirmAction {
     RemoveReminder(String),
     RemoveQuickMessage(i64),
     DeleteChatHistory(i32, String),
+    ClearLocalConversationStorage(i32, String),
     TransferGroupOwner(String, String),
 }
 
@@ -180,6 +181,20 @@ pub(crate) enum PinUnlockResult {
     None,
     Unlocked,
     WrongPin,
+}
+
+/// Actions emitted by the Reaction Detail and Seen List modals.
+pub(crate) enum ReactionDetailAction {
+    ToggleReaction { msg_id: String, icon: String },
+    RequestAvatar(String),
+    ViewProfile(String),
+}
+
+/// Result of one frame of the full-window Zalo App Lock Screen.
+pub(crate) enum AppLockAction {
+    None,
+    Unlocked,
+    Logout,
 }
 
 /// Parses a `#RRGGBB` color string into `egui::Color32`.
@@ -1568,4 +1583,413 @@ fn render_label_modal(
         *ui_state.label_edit_id = None;
     }
     *ui_state.show_label_modal = open;
+}
+
+/// Resolves a user's display name and avatar URL from active group members or cached conversations.
+fn resolve_user_display_and_avatar(
+    uid: &str,
+    own_uid: &str,
+    own_name: &str,
+    group_members: Option<&[GroupMember]>,
+    conversations: &[Conversation],
+) -> (String, String) {
+    if !own_uid.is_empty() && uid == own_uid {
+        let name = if own_name.trim().is_empty() {
+            "Bạn".to_string()
+        } else {
+            format!("{} (Bạn)", own_name.trim())
+        };
+        return (name, String::new());
+    }
+    let mut name = String::new();
+    let mut avatar = String::new();
+    if let Some(gms) = group_members {
+        if let Some(gm) = gms.iter().find(|g| g.user_id == uid) {
+            if !gm.display_name.trim().is_empty() {
+                name = gm.display_name.trim().to_string();
+            }
+        }
+    }
+    if let Some(cv) = conversations
+        .iter()
+        .find(|c| c.thread_type == 0 && c.thread_id == uid)
+    {
+        if name.is_empty() {
+            name = cv.display_name(own_uid).to_string();
+        }
+        avatar = cv.avatar_url.clone();
+    }
+    if name.is_empty() {
+        name = uid.to_string();
+    }
+    (name, avatar)
+}
+
+/// Renders the Zalo PC-style Reaction Detail modal showing tabs per emoji, user avatars,
+/// and quick buttons to add or remove the current user's own reaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_reaction_detail_modal(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    msg: &ChatMessage,
+    selected_tab: &mut String,
+    own_uid: &str,
+    own_name: &str,
+    group_members: Option<&[GroupMember]>,
+    conversations: &[Conversation],
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
+    open: &mut bool,
+) -> Vec<ReactionDetailAction> {
+    let mut actions = Vec::new();
+    if !*open {
+        return actions;
+    }
+    let mut win_open = true;
+    let total_count: i64 = msg.reactions.iter().map(|r| i64::from(r.count.max(1))).sum();
+    if !selected_tab.is_empty() && !msg.reactions.iter().any(|r| r.icon == *selected_tab) {
+        selected_tab.clear();
+    }
+
+    egui::Window::new("Biểu cảm")
+        .id(egui::Id::new("zalo_reaction_detail_modal"))
+        .open(&mut win_open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(theme::modal_window_frame(ctx, p))
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.set_max_width(400.0);
+
+            // Tab strip: "Tất cả (N)" + each emoji present on this message
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if theme::underline_tab(
+                    ui,
+                    p,
+                    selected_tab.is_empty(),
+                    &format!("Tất cả ({total_count})"),
+                )
+                .clicked()
+                {
+                    selected_tab.clear();
+                }
+                for r in &msg.reactions {
+                    let (emoji, _) = chat_feed::reaction_label(&r.icon);
+                    let active = *selected_tab == r.icon;
+                    if theme::underline_tab(ui, p, active, &format!("{emoji} {}", r.count))
+                        .clicked()
+                    {
+                        *selected_tab = r.icon.clone();
+                    }
+                }
+            });
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Member list filtered by active tab
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let mut shown_any = false;
+                    for r in &msg.reactions {
+                        if !selected_tab.is_empty() && r.icon != *selected_tab {
+                            continue;
+                        }
+                        let (emoji, name) = chat_feed::reaction_label(&r.icon);
+                        if r.user_ids.is_empty() {
+                            shown_any = true;
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(format!("{emoji} {name}")).color(p.text));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.colored_label(
+                                            p.subtext,
+                                            egui::RichText::new(format!("{} lượt", r.count)).small(),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            continue;
+                        }
+                        for uid in &r.user_ids {
+                            shown_any = true;
+                            let (disp, av_url) = resolve_user_display_and_avatar(
+                                uid,
+                                own_uid,
+                                own_name,
+                                group_members,
+                                conversations,
+                            );
+                            if !av_url.is_empty() && !avatar_cache.contains_key(&av_url) {
+                                actions.push(ReactionDetailAction::RequestAvatar(av_url.clone()));
+                            }
+                            let av_tex = if av_url.is_empty() {
+                                None
+                            } else {
+                                avatar_cache.get(&av_url)
+                            };
+                            let is_self_row = !own_uid.is_empty() && uid == own_uid;
+                            ui.horizontal(|ui| {
+                                theme::draw_avatar_ex(
+                                    ui, p, &disp, 32.0, false, false, av_tex, None,
+                                );
+                                ui.add_space(4.0);
+                                let lbl = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&disp)
+                                                .size(13.5)
+                                                .color(p.text),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if lbl.clicked() && !is_self_row {
+                                    actions.push(ReactionDetailAction::ViewProfile(uid.clone()));
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (er, _) = ui.allocate_exact_size(
+                                            egui::vec2(18.0, 18.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        crate::ui::color_emoji::paint_emoji_at(
+                                            ui, er, emoji, 16.0, p.text,
+                                        );
+                                        if is_self_row
+                                            && theme::ghost_button(ui, p, "Gỡ").clicked()
+                                        {
+                                            actions.push(ReactionDetailAction::ToggleReaction {
+                                                msg_id: msg.msg_id.clone(),
+                                                icon: r.icon.clone(),
+                                            });
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(5.0);
+                        }
+                    }
+                    if !shown_any {
+                        ui.colored_label(p.muted, "Chưa có biểu cảm nào.");
+                    }
+                });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.colored_label(p.subtext, egui::RichText::new("Thả nhanh:").small());
+                for (code, emoji, label) in chat_feed::REACTIONS {
+                    let (r, resp) =
+                        ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.painter().circle_filled(r.center(), 13.0, p.row_hover);
+                    }
+                    crate::ui::color_emoji::paint_emoji_at(ui, r, emoji, 16.0, p.text);
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(*label)
+                        .clicked()
+                    {
+                        actions.push(ReactionDetailAction::ToggleReaction {
+                            msg_id: msg.msg_id.clone(),
+                            icon: (*code).to_string(),
+                        });
+                    }
+                }
+            });
+        });
+
+    if !win_open {
+        *open = false;
+    }
+    actions
+}
+
+/// Renders the Zalo PC-style "Đã xem" viewer list modal for group/direct messages.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_seen_list_modal(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    seen_uids: &[String],
+    own_uid: &str,
+    own_name: &str,
+    group_members: Option<&[GroupMember]>,
+    conversations: &[Conversation],
+    avatar_cache: &HashMap<String, egui::TextureHandle>,
+    open: &mut bool,
+) -> Vec<ReactionDetailAction> {
+    let mut actions = Vec::new();
+    if !*open {
+        return actions;
+    }
+    let mut win_open = true;
+    egui::Window::new(format!("Đã xem ({})", seen_uids.len()))
+        .id(egui::Id::new("zalo_seen_list_modal"))
+        .open(&mut win_open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(theme::modal_window_frame(ctx, p))
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.set_max_width(380.0);
+            egui::ScrollArea::vertical()
+                .max_height(280.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if seen_uids.is_empty() {
+                        ui.colored_label(p.muted, "Chưa có thông tin người đã xem.");
+                    }
+                    for uid in seen_uids {
+                        let (disp, av_url) = resolve_user_display_and_avatar(
+                            uid,
+                            own_uid,
+                            own_name,
+                            group_members,
+                            conversations,
+                        );
+                        if !av_url.is_empty() && !avatar_cache.contains_key(&av_url) {
+                            actions.push(ReactionDetailAction::RequestAvatar(av_url.clone()));
+                        }
+                        let av_tex = if av_url.is_empty() {
+                            None
+                        } else {
+                            avatar_cache.get(&av_url)
+                        };
+                        let is_self_row = !own_uid.is_empty() && uid == own_uid;
+                        ui.horizontal(|ui| {
+                            theme::draw_avatar_ex(ui, p, &disp, 32.0, false, false, av_tex, None);
+                            ui.add_space(6.0);
+                            let lbl = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&disp).size(13.5).color(p.text),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if lbl.clicked() && !is_self_row {
+                                actions.push(ReactionDetailAction::ViewProfile(uid.clone()));
+                            }
+                        });
+                        ui.add_space(5.0);
+                    }
+                });
+        });
+    if !win_open {
+        *open = false;
+    }
+    actions
+}
+
+/// Renders the full-viewport Zalo PC Lock Screen blocking all chat content and shortcuts until
+/// the user enters the configured 4-6 digit PIN or logs out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_app_lock_screen(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    account_name: &str,
+    own_avatar: Option<&egui::TextureHandle>,
+    pin_input: &mut String,
+    pin_error: &mut Option<String>,
+    stored_pin_hash: &str,
+) -> AppLockAction {
+    let mut action = AppLockAction::None;
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(p.auth_bg))
+        .show(ctx, |ui| {
+            let avail = ui.available_size();
+            ui.add_space(((avail.y - 340.0) * 0.5).max(24.0));
+            ui.vertical_centered(|ui| {
+                egui::Frame::NONE
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                    .shadow(theme::bubble_shadow(p))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(32, 28))
+                    .show(ui, |ui| {
+                        ui.set_width(320.0);
+                        ui.vertical_centered(|ui| {
+                            theme::draw_avatar_ex(
+                                ui,
+                                p,
+                                account_name,
+                                68.0,
+                                false,
+                                false,
+                                own_avatar,
+                                None,
+                            );
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new("Màn hình Zalo đang khóa")
+                                    .strong()
+                                    .size(16.5)
+                                    .color(p.text),
+                            );
+                            ui.add_space(2.0);
+                            ui.colored_label(
+                                p.subtext,
+                                egui::RichText::new(account_name).size(13.0),
+                            );
+                            ui.add_space(14.0);
+
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(pin_input)
+                                    .password(true)
+                                    .char_limit(6)
+                                    .horizontal_align(egui::Align::Center)
+                                    .hint_text("Nhập mã PIN (4–6 số)")
+                                    .desired_width(210.0),
+                            );
+                            // Keep only ASCII digits so pasted/typed non-digits never confuse unlock.
+                            pin_input.retain(|c| c.is_ascii_digit());
+                            if !resp.has_focus() {
+                                resp.request_focus();
+                            }
+                            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if let Some(err) = pin_error.as_deref() {
+                                ui.add_space(6.0);
+                                ui.colored_label(p.danger, egui::RichText::new(err).small());
+                            }
+                            ui.add_space(12.0);
+
+                            let can_try = (4..=6).contains(&pin_input.len());
+                            let clicked_unlock = ui
+                                .add_enabled_ui(can_try, |ui| {
+                                    theme::primary_button(ui, p, "Mở khóa").clicked()
+                                })
+                                .inner;
+                            if (clicked_unlock || (enter_pressed && can_try))
+                                && !stored_pin_hash.is_empty()
+                            {
+                                if theme::verify_app_lock_pin(pin_input, stored_pin_hash) {
+                                    pin_input.clear();
+                                    *pin_error = None;
+                                    action = AppLockAction::Unlocked;
+                                } else {
+                                    pin_input.clear();
+                                    *pin_error = Some("Mã khóa màn hình không đúng.".to_string());
+                                }
+                            }
+                            ui.add_space(10.0);
+                            if theme::ghost_button(ui, p, "Đăng xuất tài khoản").clicked() {
+                                pin_input.clear();
+                                *pin_error = None;
+                                action = AppLockAction::Logout;
+                            }
+                        });
+                    });
+            });
+        });
+    action
 }

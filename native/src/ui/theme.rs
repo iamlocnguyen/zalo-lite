@@ -79,6 +79,15 @@ pub struct UiPreferences {
     /// Whether newly staged/pasted images default to HD/original upload quality.
     #[serde(default = "default_true")]
     pub hd_image_default: bool,
+    /// Salted SHA-256 hex digest of the 4-6 digit Zalo Lock Screen PIN (`""` when disabled).
+    #[serde(default)]
+    pub app_lock_pin_hash: String,
+    /// Idle minutes before automatically locking the window (`0` = manual `Ctrl+L` only).
+    #[serde(default)]
+    pub app_lock_idle_mins: u32,
+    /// Whether Windows background notifications use the custom Zalo PC floating card popup.
+    #[serde(default = "default_true")]
+    pub use_zalo_popup_notif: bool,
 }
 
 fn default_voice_speed() -> u8 {
@@ -114,8 +123,38 @@ impl Default for UiPreferences {
             voice_speed_x10: 10,
             chat_font_scale: 1.0,
             hd_image_default: true,
+            app_lock_pin_hash: String::new(),
+            app_lock_idle_mins: 0,
+            use_zalo_popup_notif: true,
         }
     }
+}
+
+/// Validates a 4-6 digit numeric App Lock Screen PIN and returns its salted SHA-256 hex digest.
+///
+/// # Errors
+/// Returns an error if `pin` is not 4 to 6 ASCII digits (`0..=9`).
+pub fn hash_app_lock_pin(pin: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let clean = pin.trim();
+    if !(4..=6).contains(&clean.len()) || !clean.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Mã khóa màn hình Zalo phải gồm 4 đến 6 chữ số.".to_string());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"zalo_lite_app_lock_v1:");
+    hasher.update(clean.as_bytes());
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Verifies an App Lock Screen PIN candidate against a stored salted SHA-256 hex digest.
+pub fn verify_app_lock_pin(pin: &str, stored_hash: &str) -> bool {
+    if stored_hash.trim().is_empty() {
+        return false;
+    }
+    hash_app_lock_pin(pin)
+        .map(|h| h == stored_hash.trim())
+        .unwrap_or(false)
 }
 
 /// Validates a 4-digit numeric PIN and returns its salted SHA-256 hex digest.

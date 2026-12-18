@@ -1152,9 +1152,37 @@ fn handle_binary_frame(
                             }
                             ctx.request_repaint();
                         }
-                    } else if matches!(act_type, "friend" | "friend_request" | "profile" | "my_settings" | "pin" | "pin_msg" | "conversation") {
+                    } else if matches!(
+                        act_type,
+                        "friend"
+                            | "friend_request"
+                            | "profile"
+                            | "my_settings"
+                            | "pin"
+                            | "pin_msg"
+                            | "conversation"
+                            | "label"
+                            | "labels"
+                            | "tag"
+                            | "classify"
+                            | "mute"
+                            | "unmute"
+                            | "archive"
+                            | "unarchive"
+                            | "hide"
+                            | "unhide"
+                            | "conversation_flag"
+                            | "conv_setting"
+                            | "quick_msg"
+                            | "quick_message"
+                            | "todo"
+                            | "task"
+                    ) {
                         let _ = ui_tx.send(UiEvent::ContactsSynced);
-                        if matches!(act_type, "pin" | "pin_msg") {
+                        if matches!(
+                            act_type,
+                            "pin" | "pin_msg" | "board" | "poll" | "reminder" | "note" | "group_setting"
+                        ) {
                             if let Some(gid) = value_to_string(
                                 ctrl.pointer("/content/data/gid")
                                     .or_else(|| ctrl.pointer("/content/data/groupId"))
@@ -1166,6 +1194,35 @@ fn handle_binary_frame(
                             }
                         }
                         ctx.request_repaint();
+                    } else if matches!(act_type, "board" | "poll" | "reminder" | "note" | "group_setting") {
+                        let _ = ui_tx.send(UiEvent::ContactsSynced);
+                        if let Some(gid) = value_to_string(
+                            ctrl.pointer("/content/data/gid")
+                                .or_else(|| ctrl.pointer("/content/data/groupId"))
+                                .or_else(|| ctrl.pointer("/content/gid")),
+                        )
+                        .filter(|s| !s.is_empty())
+                        {
+                            let _ = ui_tx.send(UiEvent::GroupBoardChanged { group_id: gid });
+                        }
+                        ctx.request_repaint();
+                    } else if matches!(act_type, "read" | "unread" | "seen") {
+                        if let Some(tid) = value_to_string(
+                            ctrl.pointer("/content/data/threadId")
+                                .or_else(|| ctrl.pointer("/content/data/uid"))
+                                .or_else(|| ctrl.pointer("/content/data/gid")),
+                        )
+                        .filter(|s| !s.is_empty() && s != "0")
+                        {
+                            let tt = if ctrl.pointer("/content/data/gid").is_some() { 1 } else { 0 };
+                            if act_type != "unread" {
+                                if let Ok(db) = store.lock() {
+                                    let _ = db.clear_unread_if_needed(&session.uid, tt, &tid);
+                                }
+                            }
+                            let _ = ui_tx.send(UiEvent::ContactsSynced);
+                            ctx.request_repaint();
+                        }
                     } else if matches!(act_type, "undo" | "recall" | "delete") {
                         if let Some(target_id) = value_to_string(
                             ctrl.pointer("/content/data/globalMsgId")
@@ -2852,17 +2909,37 @@ fn maybe_toast_notification(msg: &ChatMessage, shared_notify: &Arc<Mutex<SharedN
         } else {
             conv_name.clone()
         };
-        Some((title, conv_name, !st.mute_sound))
+        let avatar_url = st
+            .conv_avatars
+            .get(&key)
+            .cloned()
+            .or_else(|| {
+                if msg.thread_type == 1 {
+                    st.conv_avatars.get(&(0, msg.sender_id.clone())).cloned()
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.is_empty());
+        Some((
+            title,
+            conv_name,
+            avatar_url,
+            !st.mute_sound,
+            st.use_zalo_popup_notif,
+            st.is_dark_theme,
+        ))
     });
-    if let Some((title, conv_name, play_sound)) = notify_info {
+    if let Some((title, conv_name, avatar_url, play_sound, use_zalo_popup, is_dark)) = notify_info {
         let preview = if !msg.text.trim().is_empty() {
             msg.text.clone()
         } else {
             format!("[{}]", msg.kind)
         };
-        crate::win_tray::notify_global(
+        crate::win_tray::notify_global_rich(
             &title,
             &preview,
+            avatar_url.as_deref(),
             Some(crate::win_tray::NotifTarget {
                 thread_type: msg.thread_type,
                 thread_id: msg.thread_id.clone(),
@@ -2871,6 +2948,8 @@ fn maybe_toast_notification(msg: &ChatMessage, shared_notify: &Arc<Mutex<SharedN
                 ts: msg.ts,
             }),
             play_sound,
+            use_zalo_popup,
+            is_dark,
         );
     }
 }

@@ -2926,6 +2926,30 @@ impl ZaloEngine {
         api::fetch_zalo_cdn_video_to_file(&self.http, sess.as_ref(), remote_url, &cache_dir)
     }
 
+    /// Returns per-conversation local storage usage statistics for `Cài đặt → Dữ liệu`.
+    pub fn list_conversation_storage_stats(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<crate::models::ConversationStorageStat>, String> {
+        let sess = self.require_session()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.list_conversation_storage_stats(&sess.uid, limit)
+    }
+
+    /// Clears only the local cached message history for one conversation in SQLite without
+    /// deleting messages on Zalo's servers or affecting other conversations.
+    pub fn clear_conversation_local_history(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+    ) -> Result<(), String> {
+        let sess = self.require_session()?;
+        let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.delete_conversation_history_local(&sess.uid, thread_type, thread_id)?;
+        db.shrink_memory();
+        Ok(())
+    }
+
     /// Returns `true` while an explicit or background message sync (`cmd 590`) is running.
     pub fn is_sync_in_flight(&self) -> bool {
         self.sync_in_flight.load(Ordering::Acquire)

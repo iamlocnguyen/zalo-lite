@@ -754,7 +754,10 @@ pub struct SharedNotifyState {
     pub active_thread: Option<(i32, String)>,
     pub muted_threads: std::collections::HashSet<(i32, String)>,
     pub conv_names: std::collections::HashMap<(i32, String), String>,
+    pub conv_avatars: std::collections::HashMap<(i32, String), String>,
     pub mute_sound: bool,
+    pub use_zalo_popup_notif: bool,
+    pub is_dark_theme: bool,
 }
 
 /// Decoded image bytes captured from clipboard for staging before upload.
@@ -1039,7 +1042,23 @@ pub enum UiEvent {
     GroupAvatarUpdated(Result<String, String>),
     /// Result of transferring group ownership to another member.
     GroupOwnerTransferred(Result<String, String>),
+    /// Per-conversation local storage statistics loaded for `Cài đặt → Dữ liệu`.
+    StorageStatsLoaded(Vec<ConversationStorageStat>),
     Toast(String),
+}
+
+/// Aggregated local message & media counts for one conversation in `Cài đặt → Dữ liệu`.
+#[derive(Debug, Clone, Default)]
+pub struct ConversationStorageStat {
+    pub thread_type: i32,
+    pub thread_id: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub total_messages: i64,
+    pub image_count: i64,
+    pub file_count: i64,
+    pub video_count: i64,
+    pub estimated_bytes: i64,
 }
 
 /// Folds Vietnamese diacritics (`áàảãạă...đ...`) and ASCII uppercase into plain lowercase ASCII
