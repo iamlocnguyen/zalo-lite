@@ -321,7 +321,10 @@ impl ZaloEngine {
                 if let Ok(mut a) = self.account.write() {
                     *a = None;
                 }
-                self.emit_state("awaiting_qr", "Bấm 'Tạo mã QR' để đăng nhập Zalo.", None);
+                // Match official Zalo PC: immediately show a live QR code on fresh launch
+                // instead of requiring an extra click when no saved session exists.
+                self.emit_state("qr_generating", "Đang tạo mã QR đăng nhập...", None);
+                let _ = self.start_qr();
             }
             Err(e) => {
                 if let Ok(mut g) = self.session.write() {
@@ -351,11 +354,12 @@ impl ZaloEngine {
                     eng.emit_state("qr_ready", "Quét mã QR bằng Zalo trên điện thoại", Some(b64));
                 }
                 QrLoginEvent::QrScanned(name) => {
-                    eng.emit_state(
-                        "qr_ready",
-                        &format!("Đã quét ({name}). Vui lòng xác nhận trên điện thoại..."),
-                        None,
-                    );
+                    let msg = if name.trim().is_empty() {
+                        "Đã quét QR • Xác nhận đăng nhập trên điện thoại".to_string()
+                    } else {
+                        format!("Đã quét bởi {name} • Xác nhận trên điện thoại")
+                    };
+                    eng.emit_state("qr_scanned", &msg, None);
                 }
                 QrLoginEvent::StatusMessage(m) => eng.emit_state("awaiting_qr", &m, None),
             });

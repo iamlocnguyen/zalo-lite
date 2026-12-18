@@ -7,7 +7,7 @@ use std::path::Path;
 
 /// Exact Zalo PC 26.12.10 geometry constants (in logical points).
 pub const TITLEBAR_H: f32 = 32.0;
-pub const NAV_RAIL_W: f32 = 70.0;
+pub const NAV_RAIL_W: f32 = 64.0;
 pub const SIDEBAR_W: f32 = 344.0;
 pub const HEADER_H: f32 = 68.0;
 pub const CONV_ROW_H: f32 = 72.0;

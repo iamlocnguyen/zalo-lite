@@ -24,6 +24,7 @@ const WM_NOTIFY_PAYLOAD: u32 = WM_APP + 2;
 const WM_ACTIVATE_EXISTING: u32 = WM_APP + 3;
 const WM_UPDATE_TIP: u32 = WM_APP + 4;
 const WM_PREPARE_UPDATE: u32 = WM_APP + 5;
+const WM_UPDATE_BADGE: u32 = WM_APP + 6;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
@@ -679,6 +680,9 @@ struct SharedTrayBus {
 static TRAY_BUS: OnceLock<Arc<SharedTrayBus>> = OnceLock::new();
 static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 static TRAY_HICON: AtomicUsize = AtomicUsize::new(0);
+static TRAY_BASE_HICON: AtomicUsize = AtomicUsize::new(0);
+static TRAY_UNREAD_HICON: AtomicUsize = AtomicUsize::new(0);
+static TRAY_BADGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FORCE_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` if the user clicked "Thoát hẳn" in the System Tray menu
@@ -736,6 +740,21 @@ pub fn update_tray_tooltip(tip: &str) {
         }
         unsafe {
             let _ = PostMessageW(hwnd_raw as *mut c_void, WM_UPDATE_TIP, 0, 0);
+        }
+    }
+}
+
+/// Switches the System Tray `HICON` between the clean Zalo icon and the red unread-dot badge
+/// without allocating GDI handles per update.
+pub fn update_tray_unread(has_unread: bool) {
+    let prev = TRAY_BADGE_ACTIVE.swap(has_unread, Ordering::AcqRel);
+    if prev == has_unread {
+        return;
+    }
+    let hwnd_raw = TRAY_HWND.load(Ordering::Relaxed);
+    if hwnd_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(hwnd_raw as *mut c_void, WM_UPDATE_BADGE, 0, 0);
         }
     }
 }
@@ -799,10 +818,15 @@ impl TrayHandle {
             let mut nid = make_base_nid(hwnd);
             nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.u_callback_message = WM_TRAYICON;
-            let custom_icon = crate::zalo_icon::create_zalo_hicon(32);
+            let custom_icon = crate::zalo_icon::create_zalo_hicon_ex(32, false);
+            let unread_icon = crate::zalo_icon::create_zalo_hicon_ex(32, true);
             let balloon_icon = crate::zalo_icon::create_zalo_hicon(64);
             TRAY_HICON.store(balloon_icon as usize, Ordering::Relaxed);
-            nid.h_icon = if !custom_icon.is_null() {
+            TRAY_BASE_HICON.store(custom_icon as usize, Ordering::Relaxed);
+            TRAY_UNREAD_HICON.store(unread_icon as usize, Ordering::Relaxed);
+            nid.h_icon = if TRAY_BADGE_ACTIVE.load(Ordering::Acquire) && !unread_icon.is_null() {
+                unread_icon
+            } else if !custom_icon.is_null() {
                 custom_icon
             } else {
                 LoadIconW(std::ptr::null_mut(), IDI_APPLICATION as *const u16)
@@ -818,8 +842,13 @@ impl TrayHandle {
                 DispatchMessageW(&msg);
             }
             TRAY_HICON.store(0, Ordering::Relaxed);
+            TRAY_BASE_HICON.store(0, Ordering::Relaxed);
+            TRAY_UNREAD_HICON.store(0, Ordering::Relaxed);
             if !custom_icon.is_null() {
                 let _ = DestroyIcon(custom_icon);
+            }
+            if !unread_icon.is_null() {
+                let _ = DestroyIcon(unread_icon);
             }
             if !balloon_icon.is_null() {
                 let _ = DestroyIcon(balloon_icon);
@@ -937,6 +966,20 @@ unsafe extern "system" fn tray_wnd_proc(
                     write_wide_buf(&mut nid.sz_tip, &tip_text);
                     let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
                 }
+            }
+            0
+        }
+        WM_UPDATE_BADGE => {
+            let next_hicon = if TRAY_BADGE_ACTIVE.load(Ordering::Acquire) {
+                TRAY_UNREAD_HICON.load(Ordering::Relaxed)
+            } else {
+                TRAY_BASE_HICON.load(Ordering::Relaxed)
+            } as *mut c_void;
+            if !next_hicon.is_null() {
+                let mut nid = make_base_nid(hwnd);
+                nid.u_flags = NIF_ICON;
+                nid.h_icon = next_hicon;
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
             }
             0
         }

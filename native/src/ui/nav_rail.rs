@@ -21,12 +21,14 @@ pub enum NavRailAction {
     OpenQuickMessages,
     OpenShortcuts,
     OpenSettings,
+    OpenDataStorage,
     SwitchAccount(String),
     AddAccountQr,
     Logout,
+    QuitApp,
 }
 
-/// Renders the fixed 70px Zalo Blue left Navigation Rail matching official Zalo PC 26.12.10 geometry.
+/// Renders the fixed 64px Zalo Blue left Navigation Rail matching official Zalo PC 26.12.10 geometry.
 #[allow(clippy::too_many_arguments)]
 pub fn render_nav_rail(
     ctx: &egui::Context,
@@ -44,9 +46,13 @@ pub fn render_nav_rail(
 ) -> Option<NavRailAction> {
     let mut action: Option<NavRailAction> = None;
     let menu_id = egui::Id::new("zalo_nav_avatar_menu_open");
+    let gear_menu_id = egui::Id::new("zalo_nav_gear_menu_open");
     let mut avatar_menu_open = ctx.data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
+    let mut gear_menu_open = ctx.data(|d| d.get_temp::<bool>(gear_menu_id).unwrap_or(false));
     let mut avatar_menu_anchor = egui::pos2(theme::NAV_RAIL_W + 6.0, 42.0);
     let mut avatar_rect_hit = egui::Rect::NOTHING;
+    let mut gear_menu_anchor = egui::pos2(theme::NAV_RAIL_W + 6.0, 420.0);
+    let mut gear_rect_hit = egui::Rect::NOTHING;
 
     egui::SidePanel::left("zalo_nav_rail")
         .exact_width(theme::NAV_RAIL_W)
@@ -131,6 +137,9 @@ pub fn render_nav_rail(
                     .clicked()
                 {
                     avatar_menu_open = !avatar_menu_open;
+                    if avatar_menu_open {
+                        gear_menu_open = false;
+                    }
                 }
 
                 ui.add_space(16.0);
@@ -201,17 +210,24 @@ pub fn render_nav_rail(
 
             // Bottom utility rail icons matching Zalo PC (Cloud, Quick Messages, Settings)
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                if rail_icon_button(
+                let gear_resp = rail_icon_button(
                     ui,
                     p,
                     Icon::Settings,
                     "Cài đặt, Giao diện & Đăng xuất",
-                    settings_open,
+                    settings_open || gear_menu_open,
                     None,
-                )
-                .clicked()
-                {
-                    action = Some(NavRailAction::OpenSettings);
+                );
+                gear_rect_hit = gear_resp.rect;
+                gear_menu_anchor = egui::pos2(
+                    theme::NAV_RAIL_W + 8.0,
+                    (gear_resp.rect.bottom() - 216.0).max(40.0),
+                );
+                if gear_resp.clicked() {
+                    gear_menu_open = !gear_menu_open;
+                    if gear_menu_open {
+                        avatar_menu_open = false;
+                    }
                 }
                 ui.add_space(4.0);
                 if rail_icon_button(
@@ -340,12 +356,84 @@ pub fn render_nav_rail(
             }
         }
     }
-    ctx.data_mut(|d| d.insert_temp(menu_id, avatar_menu_open));
+    if gear_menu_open {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            gear_menu_open = false;
+        } else {
+            let pop_resp = egui::Area::new(egui::Id::new("zalo_nav_gear_popover"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(gear_menu_anchor)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8.0)
+                        .shadow(egui::Shadow {
+                            offset: [0, 6],
+                            blur: 18,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(if p.is_dark { 110 } else { 36 }),
+                        })
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(214.0);
+                            let item = |ui: &mut egui::Ui, label: &str, color: egui::Color32| -> bool {
+                                ui.add_sized(
+                                    [ui.available_width(), 30.0],
+                                    egui::Button::new(egui::RichText::new(label).color(color))
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::NONE),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            };
+                            if item(ui, "Thông tin tài khoản", p.text) {
+                                action = Some(NavRailAction::OpenProfile);
+                                gear_menu_open = false;
+                            }
+                            if item(ui, "Cài đặt", p.text) {
+                                action = Some(NavRailAction::OpenSettings);
+                                gear_menu_open = false;
+                            }
+                            if item(ui, "Dữ liệu & Sao lưu", p.text) {
+                                action = Some(NavRailAction::OpenDataStorage);
+                                gear_menu_open = false;
+                            }
+                            if item(ui, "Danh sách phím tắt (Ctrl+/)", p.text) {
+                                action = Some(NavRailAction::OpenShortcuts);
+                                gear_menu_open = false;
+                            }
+                            ui.separator();
+                            if item(ui, "Đăng xuất", p.danger) {
+                                action = Some(NavRailAction::Logout);
+                                gear_menu_open = false;
+                            }
+                            if item(ui, "Thoát hẳn Zalo", p.subtext) {
+                                action = Some(NavRailAction::QuitApp);
+                                gear_menu_open = false;
+                            }
+                        });
+                })
+                .response;
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                if let Some(pt) = ctx.input(|i| i.pointer.hover_pos()) {
+                    if !pop_resp.rect.contains(pt) && !gear_rect_hit.contains(pt) {
+                        gear_menu_open = false;
+                    }
+                }
+            }
+        }
+    }
+
+    ctx.data_mut(|d| {
+        d.insert_temp(menu_id, avatar_menu_open);
+        d.insert_temp(gear_menu_id, gear_menu_open);
+    });
 
     action
 }
 
-/// Renders a single rounded Zalo PC rail button (52x52) centered in the 70px rail.
+/// Renders a single rounded Zalo PC rail button (44x44) centered in the 64px rail.
 fn rail_icon_button(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -355,8 +443,8 @@ fn rail_icon_button(
     badge: Option<&str>,
 ) -> egui::Response {
     let (row_rect, resp) =
-        ui.allocate_exact_size(egui::vec2(theme::NAV_RAIL_W, 54.0), egui::Sense::click());
-    let tile_rect = egui::Rect::from_center_size(row_rect.center(), egui::vec2(48.0, 48.0));
+        ui.allocate_exact_size(egui::vec2(theme::NAV_RAIL_W, 50.0), egui::Sense::click());
+    let tile_rect = egui::Rect::from_center_size(row_rect.center(), egui::vec2(44.0, 44.0));
     let bg = if selected {
         p.nav_rail_active
     } else if resp.hovered() {

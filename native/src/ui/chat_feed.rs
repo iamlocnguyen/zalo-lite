@@ -1358,7 +1358,7 @@ pub fn render_chat_feed(
                     } else {
                         m.text.trim()
                     };
-                    render_centered_divider(ui, p, row_avail_w, sys_txt, false);
+                    render_system_event_pill(ui, p, row_avail_w, sys_txt);
                     ui.add_space(6.0);
                     continue;
                 }
@@ -1909,7 +1909,7 @@ pub fn render_chat_feed(
                                                 }
                                                 let img_resp = ui.add(img_widget);
                                                 if standalone_img && att_kind == "image" {
-                                                    // Paint Zalo PC "HD" pill on top-left and quick 👍 circle on bottom-right.
+                                                    // Paint Zalo PC "HD" pill on top-left of standalone photo.
                                                     let hd_rect = egui::Rect::from_min_size(
                                                         img_resp.rect.min + egui::vec2(7.0, 7.0),
                                                         egui::vec2(26.0, 17.0),
@@ -1926,47 +1926,6 @@ pub fn render_chat_feed(
                                                         egui::FontId::proportional(10.0),
                                                         egui::Color32::WHITE,
                                                     );
-                                                    if !m.msg_id.is_empty() && m.delivery == DeliveryStatus::Sent {
-                                                        let like_center = egui::pos2(
-                                                            img_resp.rect.right() - 14.0,
-                                                            img_resp.rect.bottom() - 2.0,
-                                                        );
-                                                        let like_rect = egui::Rect::from_center_size(
-                                                            like_center,
-                                                            egui::vec2(22.0, 22.0),
-                                                        );
-                                                        let like_resp = ui
-                                                            .interact(
-                                                                like_rect,
-                                                                ui.id().with(("img_like", &m.msg_id)),
-                                                                egui::Sense::click(),
-                                                            )
-                                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                            .on_hover_text("Thả thích 👍");
-                                                        ui.painter().circle_filled(
-                                                            like_center,
-                                                            10.5,
-                                                            if like_resp.hovered() { p.elevated } else { p.surface },
-                                                        );
-                                                        ui.painter().circle_stroke(
-                                                            like_center,
-                                                            10.5,
-                                                            egui::Stroke::new(1.0_f32, p.border),
-                                                        );
-                                                        icons::paint_icon(
-                                                            ui.painter(),
-                                                            like_center,
-                                                            11.0,
-                                                            Icon::ThumbUp,
-                                                            if like_resp.hovered() { p.primary } else { p.subtext },
-                                                        );
-                                                        if like_resp.clicked() {
-                                                            actions.push(ChatFeedAction::React {
-                                                                msg_id: m.msg_id.clone(),
-                                                                icon: "/-strong".to_string(),
-                                                            });
-                                                        }
-                                                    }
                                                 }
                                                 if att_kind == "image"
                                                     && (att_url.starts_with("https://")
@@ -2170,71 +2129,6 @@ pub fn render_chat_feed(
                                         }
                                     }
 
-                                    if !m.reactions.is_empty() {
-                                        ui.add_space(4.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            for r in &m.reactions {
-                                                let (icon, name) = reaction_label(&r.icon);
-                                                let who_list = resolve_reaction_user_names(
-                                                    &r.user_ids,
-                                                    feed.own_uid,
-                                                    feed.group_members.map(Vec::as_slice),
-                                                    feed.conversations,
-                                                );
-                                                let tip = if who_list.is_empty() {
-                                                    format!("{name} • Nhấn để thả/gỡ cảm xúc")
-                                                } else {
-                                                    format!(
-                                                        "{name} ({}): {}\nNhấn để thả/gỡ cảm xúc",
-                                                        r.count, who_list
-                                                    )
-                                                };
-                                                let pill_resp = egui::Frame::NONE
-                                                    .fill(p.reaction_bg)
-                                                    .stroke(egui::Stroke::new(
-                                                        1.0_f32,
-                                                        p.reaction_border,
-                                                    ))
-                                                    .corner_radius(10.0)
-                                                    .inner_margin(egui::Margin::symmetric(7, 2))
-                                                    .show(ui, |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 3.0;
-                                                            let (er, _) = ui.allocate_exact_size(
-                                                                egui::vec2(14.0, 14.0),
-                                                                egui::Sense::hover(),
-                                                            );
-                                                            crate::ui::color_emoji::paint_emoji_at(
-                                                                ui,
-                                                                er,
-                                                                icon,
-                                                                13.5,
-                                                                p.text,
-                                                            );
-                                                            ui.colored_label(
-                                                                p.subtext,
-                                                                egui::RichText::new(
-                                                                    r.count.to_string(),
-                                                                )
-                                                                .size(11.5),
-                                                            );
-                                                        });
-                                                    })
-                                                    .response
-                                                    .interact(egui::Sense::click())
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(tip);
-                                                if pill_resp.clicked() && !m.msg_id.is_empty() {
-                                                    actions.push(ChatFeedAction::React {
-                                                        msg_id: m.msg_id.clone(),
-                                                        icon: r.icon.clone(),
-                                                    });
-                                                }
-                                            }
-                                        });
-                                    }
-
                                     if meta.show_timestamp || standalone_img {
                                         ui.add_space(if standalone_img { 4.0 } else { 2.0 });
                                         ui.horizontal(|ui| {
@@ -2368,6 +2262,78 @@ pub fn render_chat_feed(
                     }
                 })
                 .response;
+
+                // Zalo PC reaction pills aligned cleanly to the bottom edge of the bubble
+                if !m.deleted && !m.reactions.is_empty() {
+                    ui.add_space(2.0);
+                    let mut reaction_row = |ui: &mut egui::Ui| {
+                        for r in &m.reactions {
+                            let (icon, name) = reaction_label(&r.icon);
+                            let who_list = resolve_reaction_user_names(
+                                &r.user_ids,
+                                feed.own_uid,
+                                feed.group_members.map(Vec::as_slice),
+                                feed.conversations,
+                            );
+                            let tip = if who_list.is_empty() {
+                                format!("{name} • Nhấn để thả/gỡ cảm xúc")
+                            } else {
+                                format!(
+                                    "{name} ({}): {}\nNhấn để thả/gỡ cảm xúc",
+                                    r.count, who_list
+                                )
+                            };
+                            let pill_resp = egui::Frame::NONE
+                                .fill(p.reaction_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, p.reaction_border))
+                                .shadow(theme::bubble_shadow(p))
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::symmetric(7, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let (er, _) = ui.allocate_exact_size(
+                                            egui::vec2(14.0, 14.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        crate::ui::color_emoji::paint_emoji_at(
+                                            ui,
+                                            er,
+                                            icon,
+                                            13.5,
+                                            p.text,
+                                        );
+                                        ui.colored_label(
+                                            p.subtext,
+                                            egui::RichText::new(r.count.to_string()).size(11.5),
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip);
+                            if pill_resp.clicked() && !m.msg_id.is_empty() {
+                                actions.push(ChatFeedAction::React {
+                                    msg_id: m.msg_id.clone(),
+                                    icon: r.icon.clone(),
+                                });
+                            }
+                        }
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if m.is_self {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(6.0);
+                                reaction_row(ui);
+                            });
+                        } else {
+                            ui.add_space(theme::AVATAR_M + select_gutter + 10.0);
+                            reaction_row(ui);
+                        }
+                    });
+                }
 
                 // Zalo PC outside status pill directly below the latest self-sent message:
                 // "✓ Đã gửi" -> "✓✓ Đã nhận" -> "Đã xem" (+ viewer avatars in groups).
@@ -2672,7 +2638,7 @@ pub fn render_chat_feed(
                                 .response;
 
                             // Bottom-right circular reaction trigger (.msg-reaction-icon)
-                            if !is_optimistic && !standalone_img {
+                            if !is_optimistic {
                                 let react_trig = egui::Area::new(egui::Id::new(("msg_react_trig", &m.msg_id)))
                                     .order(egui::Order::Foreground)
                                     .fixed_pos(react_btn_rect.min)
@@ -2698,8 +2664,12 @@ pub fn render_chat_feed(
                                         icons::paint_icon(
                                             ui.painter(),
                                             rr.center(),
-                                            12.0,
-                                            Icon::ThumbUp,
+                                            12.5,
+                                            if standalone_img {
+                                                Icon::ThumbUp
+                                            } else {
+                                                Icon::Emoji
+                                            },
                                             if picker_open || rresp.hovered() {
                                                 p.primary
                                             } else {
@@ -3136,6 +3106,46 @@ pub fn render_chat_feed(
     }
 
     actions
+}
+
+fn render_system_event_pill(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    row_avail_w: f32,
+    label: &str,
+) {
+    let lower = label.to_lowercase();
+    let icon = if lower.contains("ghim") {
+        Icon::Pin
+    } else if lower.contains("tham gia") || lower.contains("thêm") || lower.contains("duyệt") {
+        Icon::UserPlus
+    } else if lower.contains("đổi tên") {
+        Icon::Edit
+    } else {
+        Icon::Info
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(11.5),
+        p.date_pill_text,
+    );
+    let pill_w = galley.size().x + 42.0;
+    let spacer = ((row_avail_w - pill_w) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(spacer);
+        egui::Frame::NONE
+            .fill(p.date_pill_bg)
+            .corner_radius(12.0)
+            .inner_margin(egui::Margin::symmetric(10, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    icons::paint_icon(ui.painter(), ir.center(), 10.5, icon, p.date_pill_text);
+                    ui.colored_label(p.date_pill_text, egui::RichText::new(label).small());
+                });
+            });
+    });
 }
 
 fn render_centered_divider(
@@ -3709,6 +3719,23 @@ fn render_rich_file_card(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Lưu tệp về máy");
                 if name_btn.clicked() {
+                    actions.push(ChatFeedAction::SaveFile {
+                        url: url.to_string(),
+                        file_name: label.to_string(),
+                    });
+                }
+                if icons::icon_button(
+                    ui,
+                    p,
+                    Icon::ArrowDown,
+                    13.0,
+                    egui::vec2(24.0, 24.0),
+                    p.primary,
+                    false,
+                    "Lưu tệp về máy",
+                )
+                .clicked()
+                {
                     actions.push(ChatFeedAction::SaveFile {
                         url: url.to_string(),
                         file_name: label.to_string(),

@@ -1010,54 +1010,107 @@ fn render_info_tab(
             });
         });
         ui.add_space(4.0);
-        let add_uid = state.add_member_id.trim().to_string();
-        let can_add = !add_uid.is_empty();
+        let member_ids: HashSet<&str> = members.iter().map(|m| m.user_id.as_str()).collect();
+        let add_raw = state.add_member_id.trim().to_string();
+        let add_q = theme::fold_vietnamese_ascii(&add_raw);
+        let is_numeric_uid =
+            add_raw.len() >= 6 && add_raw.bytes().all(|b| b.is_ascii_digit());
         ui.horizontal(|ui| {
-            let resp = ui.add(
+            let w = if add_raw.is_empty() {
+                ui.available_width()
+            } else if is_numeric_uid {
+                (ui.available_width() - 92.0).max(110.0)
+            } else {
+                (ui.available_width() - 28.0).max(110.0)
+            };
+            ui.add(
                 egui::TextEdit::singleline(&mut state.add_member_id)
-                    .hint_text("Nhập userId để thêm...")
-                    .desired_width((ui.available_width() - 68.0).max(110.0)),
+                    .hint_text("Tìm bạn bè để thêm vào nhóm...")
+                    .desired_width(w),
             );
-            let submit_enter =
-                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let clicked = ui
-                .add_enabled_ui(can_add, |ui| theme::primary_button(ui, p, "Thêm"))
-                .inner
-                .clicked();
-            if (clicked || submit_enter) && can_add {
-                actions.push(DrawerAction::AddGroupMember(add_uid));
+            if !add_raw.is_empty() && theme::ghost_button(ui, p, "×").clicked() {
+                state.add_member_id.clear();
+            }
+            if is_numeric_uid && theme::primary_button(ui, p, "+ ID").clicked() {
+                actions.push(DrawerAction::AddGroupMember(add_raw.clone()));
                 state.add_member_id.clear();
             }
         });
 
-        let member_ids: HashSet<&str> = members.iter().map(|m| m.user_id.as_str()).collect();
-        egui::CollapsingHeader::new("Thêm nhanh từ danh bạ").show(ui, |ui| {
-            let mut shown = 0_usize;
-            for f in friends
-                .iter()
-                .filter(|c| c.is_friend_peer(own_id) && !member_ids.contains(c.thread_id.as_str()))
-                .take(15)
-            {
-                shown += 1;
-                let f_disp = f.display_name(own_id);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(f_disp.as_ref()).small()).truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::pill_tab(ui, p, false, "+ Thêm").clicked() {
-                            actions.push(DrawerAction::AddGroupMember(f.thread_id.clone()));
-                        }
-                    });
-                });
-            }
-            if shown == 0 {
+        let add_candidates: Vec<&Conversation> = friends
+            .iter()
+            .filter(|c| c.is_friend_peer(own_id) && !member_ids.contains(c.thread_id.as_str()))
+            .filter(|c| {
+                add_q.is_empty()
+                    || theme::fold_vietnamese_ascii(c.display_name(own_id).as_ref()).contains(&add_q)
+                    || c.thread_id.contains(&add_raw)
+            })
+            .take(15)
+            .collect();
+        if !add_raw.is_empty() {
+            ui.add_space(4.0);
+            if add_candidates.is_empty() {
                 ui.colored_label(
                     p.muted,
-                    egui::RichText::new("Tất cả bạn bè gợi ý đã có trong nhóm.").small(),
+                    egui::RichText::new("Không tìm thấy bạn bè phù hợp.").small(),
                 );
+            } else {
+                for f in add_candidates {
+                    let f_disp = f.display_name(own_id);
+                    let f_av = queue_drawer_avatar(
+                        &f.avatar_url,
+                        avatar_cache,
+                        queued_avatars,
+                        actions,
+                    );
+                    ui.horizontal(|ui| {
+                        theme::draw_avatar_ex(ui, p, &f_disp, 22.0, false, false, f_av, None);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(f_disp.as_ref()).small())
+                                .truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::pill_tab(ui, p, false, "+ Thêm").clicked() {
+                                actions.push(DrawerAction::AddGroupMember(f.thread_id.clone()));
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                }
             }
-        });
+        } else {
+            egui::CollapsingHeader::new("Thêm nhanh từ danh bạ").show(ui, |ui| {
+                let mut shown = 0_usize;
+                for f in add_candidates {
+                    shown += 1;
+                    let f_disp = f.display_name(own_id);
+                    let f_av = queue_drawer_avatar(
+                        &f.avatar_url,
+                        avatar_cache,
+                        queued_avatars,
+                        actions,
+                    );
+                    ui.horizontal(|ui| {
+                        theme::draw_avatar_ex(ui, p, &f_disp, 22.0, false, false, f_av, None);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(f_disp.as_ref()).small())
+                                .truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::pill_tab(ui, p, false, "+ Thêm").clicked() {
+                                actions.push(DrawerAction::AddGroupMember(f.thread_id.clone()));
+                            }
+                        });
+                    });
+                }
+                if shown == 0 {
+                    ui.colored_label(
+                        p.muted,
+                        egui::RichText::new("Tất cả bạn bè gợi ý đã có trong nhóm.").small(),
+                    );
+                }
+            });
+        }
 
         if members.len() > 8 || !state.member_search.is_empty() {
             ui.add_space(4.0);

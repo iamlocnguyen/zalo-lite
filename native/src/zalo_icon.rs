@@ -36,6 +36,11 @@ extern "system" {
 /// Generates an RGBA8 Zalo-style icon of `size x size` pixels:
 /// Zalo Blue `#0068FF` rounded square + crisp white chat bubble + bold blue "Z".
 pub fn generate_zalo_rgba(size: u32) -> Vec<u8> {
+    generate_zalo_rgba_badged(size, false)
+}
+
+/// Generates an RGBA8 Zalo-style icon with an optional top-right red unread notification badge.
+pub fn generate_zalo_rgba_badged(size: u32, has_unread: bool) -> Vec<u8> {
     let mut buf = vec![0u8; (size * size * 4) as usize];
     let s = size as f32;
     let radius = s * 0.22;
@@ -50,9 +55,6 @@ pub fn generate_zalo_rgba(size: u32) -> Vec<u8> {
             let fy = (py as f32 + 0.5 - s * 0.5).abs() - (s * 0.5 - radius);
             let outside = (fx.max(0.0).hypot(fy.max(0.0)) + fx.max(fy).min(0.0)) - radius;
             let bg_alpha = (0.7 - outside).clamp(0.0, 1.0);
-            if bg_alpha <= 0.01 {
-                continue;
-            }
 
             // 2. White chat bubble (ellipse + bottom-left tail)
             let bx = (x - 0.50) / 0.36;
@@ -79,17 +81,37 @@ pub fn generate_zalo_rgba(size: u32) -> Vec<u8> {
                 false
             };
 
-            let (r, g, b) = if in_bubble && !in_z {
+            let (mut r, mut g, mut b) = if in_bubble && !in_z {
                 (255u8, 255u8, 255u8) // Crisp white bubble
             } else {
                 (0u8, 104u8, 255u8) // Official Zalo Blue #0068FF
             };
+            let mut alpha = bg_alpha;
 
+            // 4. Optional top-right unread dot (red #E53935 with white outline ring)
+            if has_unread {
+                let dist = ((x - 0.77).powi(2) + (y - 0.23).powi(2)).sqrt() * s;
+                let outer_r = s * 0.21;
+                let inner_r = s * 0.155;
+                if dist <= outer_r + 0.6 {
+                    let ring_a = (outer_r + 0.6 - dist).clamp(0.0, 1.0);
+                    alpha = alpha.max(ring_a);
+                    if dist <= inner_r {
+                        (r, g, b) = (0xE5, 0x39, 0x35);
+                    } else {
+                        (r, g, b) = (255, 255, 255);
+                    }
+                }
+            }
+
+            if alpha <= 0.01 {
+                continue;
+            }
             let idx = ((py * size + px) * 4) as usize;
             buf[idx] = r;
             buf[idx + 1] = g;
             buf[idx + 2] = b;
-            buf[idx + 3] = (bg_alpha * 255.0).round() as u8;
+            buf[idx + 3] = (alpha * 255.0).round() as u8;
         }
     }
     buf
@@ -99,7 +121,14 @@ pub fn generate_zalo_rgba(size: u32) -> Vec<u8> {
 /// Caller should destroy the returned icon via `DestroyIcon` on shutdown.
 #[cfg(windows)]
 pub fn create_zalo_hicon(size: u32) -> *mut c_void {
-    let rgba = generate_zalo_rgba(size);
+    create_zalo_hicon_ex(size, false)
+}
+
+/// Creates a Win32 `HICON` with an optional top-right red unread notification dot.
+/// Caller should destroy the returned icon via `DestroyIcon` on shutdown.
+#[cfg(windows)]
+pub fn create_zalo_hicon_ex(size: u32, has_unread: bool) -> *mut c_void {
+    let rgba = generate_zalo_rgba_badged(size, has_unread);
     let mut bgra = Vec::with_capacity(rgba.len());
     for chunk in rgba.chunks_exact(4) {
         bgra.push(chunk[2]); // B
