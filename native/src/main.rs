@@ -98,12 +98,12 @@ use crate::ui::video_player::{render_video_player_modal, VideoPlayerAction, Vide
 
 const MAX_UI_MESSAGES: usize = 60;
 const MAX_EXPANDED_MESSAGES: usize = 500;
-const MAX_IMAGE_CACHE: usize = 40;
+const MAX_IMAGE_CACHE: usize = 64;
 const MAX_VISIBLE_IMAGE_PIN: usize = 32;
 const MAX_THUMB_DIM: u32 = 400;
 const MAX_ANIM_THUMB_DIM: u32 = 220;
-const MAX_IMAGE_CACHE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_AVATAR_CACHE: usize = 96;
+const MAX_IMAGE_CACHE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_AVATAR_CACHE: usize = 160;
 const AVATAR_THUMB_DIM: u32 = 64;
 const MAX_ANIM_GIFS: usize = 6;
 
@@ -3964,10 +3964,11 @@ impl ZaloLiteApp {
                         loading_older_history: self.loading_older_history,
                         is_viewing_history_window: self.is_viewing_history_window,
                         is_modal_open,
-                        is_peer_typing: self
-                            .typing_threads
-                            .get(&(active_tt, active_tid.clone()))
-                            .is_some_and(|until| Instant::now() < *until),
+                        is_peer_typing: !self.typing_threads.is_empty()
+                            && self
+                                .typing_threads
+                                .get(&(active_tt, active_tid.clone()))
+                                .is_some_and(|until| Instant::now() < *until),
                         highlight_msg_id: self.highlight_msg_id.as_deref(),
                         highlight_until: self.highlight_until,
                         scroll_to_msg_id: self.scroll_to_msg_id.as_deref(),

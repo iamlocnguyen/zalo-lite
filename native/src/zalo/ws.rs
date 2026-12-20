@@ -1098,6 +1098,10 @@ fn handle_binary_frame(
     if version == 1 && cmd == 601 && sub_cmd == 0 {
         if let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) {
             if let Some(controls) = decoded.pointer("/data/controls").and_then(|v| v.as_array()) {
+                // Coalesce multiple control items inside a single `cmd 601` frame so bursts
+                // trigger at most one `reload_conversations` + `get_messages` pass on the UI.
+                let mut contacts_synced_this_frame = false;
+                let mut need_repaint = false;
                 for ctrl in controls {
                     let act_type = ctrl
                         .pointer("/content/act_type")
@@ -1140,7 +1144,7 @@ fn handle_binary_frame(
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
                         if act != "join_reject" {
-                            let _ = ui_tx.send(UiEvent::ContactsSynced);
+                            contacts_synced_this_frame = true;
                             let gid = value_to_string(
                                 ctrl.pointer("/content/data/gid")
                                     .or_else(|| ctrl.pointer("/content/data/groupId"))
@@ -1150,7 +1154,7 @@ fn handle_binary_frame(
                             if !gid.is_empty() {
                                 let _ = ui_tx.send(UiEvent::GroupBoardChanged { group_id: gid });
                             }
-                            ctx.request_repaint();
+                            need_repaint = true;
                         }
                     } else if matches!(
                         act_type,
@@ -1177,8 +1181,13 @@ fn handle_binary_frame(
                             | "quick_message"
                             | "todo"
                             | "task"
+                            | "board"
+                            | "poll"
+                            | "reminder"
+                            | "note"
+                            | "group_setting"
                     ) {
-                        let _ = ui_tx.send(UiEvent::ContactsSynced);
+                        contacts_synced_this_frame = true;
                         if matches!(
                             act_type,
                             "pin" | "pin_msg" | "board" | "poll" | "reminder" | "note" | "group_setting"
@@ -1193,19 +1202,7 @@ fn handle_binary_frame(
                                 let _ = ui_tx.send(UiEvent::GroupBoardChanged { group_id: gid });
                             }
                         }
-                        ctx.request_repaint();
-                    } else if matches!(act_type, "board" | "poll" | "reminder" | "note" | "group_setting") {
-                        let _ = ui_tx.send(UiEvent::ContactsSynced);
-                        if let Some(gid) = value_to_string(
-                            ctrl.pointer("/content/data/gid")
-                                .or_else(|| ctrl.pointer("/content/data/groupId"))
-                                .or_else(|| ctrl.pointer("/content/gid")),
-                        )
-                        .filter(|s| !s.is_empty())
-                        {
-                            let _ = ui_tx.send(UiEvent::GroupBoardChanged { group_id: gid });
-                        }
-                        ctx.request_repaint();
+                        need_repaint = true;
                     } else if matches!(act_type, "read" | "unread" | "seen") {
                         if let Some(tid) = value_to_string(
                             ctrl.pointer("/content/data/threadId")
@@ -1220,8 +1217,8 @@ fn handle_binary_frame(
                                     let _ = db.clear_unread_if_needed(&session.uid, tt, &tid);
                                 }
                             }
-                            let _ = ui_tx.send(UiEvent::ContactsSynced);
-                            ctx.request_repaint();
+                            contacts_synced_this_frame = true;
+                            need_repaint = true;
                         }
                     } else if matches!(act_type, "undo" | "recall" | "delete") {
                         if let Some(target_id) = value_to_string(
@@ -1237,7 +1234,7 @@ fn handle_binary_frame(
                             let _ = ui_tx.send(UiEvent::Undo {
                                 global_msg_id: target_id,
                             });
-                            ctx.request_repaint();
+                            need_repaint = true;
                         }
                     } else if !act_type.is_empty() {
                         let act = ctrl
@@ -1246,6 +1243,12 @@ fn handle_binary_frame(
                             .unwrap_or("");
                         ws_log_error(&format!("unhandled cmd=601 act_type={act_type} act={act}"));
                     }
+                }
+                if contacts_synced_this_frame {
+                    let _ = ui_tx.send(UiEvent::ContactsSynced);
+                }
+                if need_repaint {
+                    ctx.request_repaint();
                 }
             }
         }

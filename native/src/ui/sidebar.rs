@@ -67,6 +67,8 @@ pub struct SidebarState {
     pub cache_rows: Vec<SidebarRow>,
     pub cache_convs: Vec<(i32, String, String)>,
     pub other_unread: i32,
+    /// Reusable per-frame deduplication set for queued avatar fetches (zero steady-frame alloc).
+    pub queued_avatars: HashSet<String>,
 }
 
 impl Default for SidebarState {
@@ -90,6 +92,7 @@ impl Default for SidebarState {
             cache_rows: Vec::new(),
             cache_convs: Vec::new(),
             other_unread: 0,
+            queued_avatars: HashSet::new(),
         }
     }
 }
@@ -110,6 +113,7 @@ impl SidebarState {
         self.cache_rows.clear();
         self.cache_convs.clear();
         self.other_unread = 0;
+        self.queued_avatars.clear();
         self.cache_key = SidebarCacheKey::default();
     }
 
@@ -378,7 +382,8 @@ pub fn render_sidebar(
     let mut actions = Vec::new();
     let mut clicked_conv: Option<(i32, String, String)> = None;
     let mut conv_search_enter = false;
-    let mut queued_avatars: HashSet<String> = HashSet::new();
+    let mut queued_avatars = std::mem::take(&mut state.queued_avatars);
+    queued_avatars.clear();
 
     if !sctx.is_modal_open && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
         actions.push(SidebarAction::FocusMessagesTab);
@@ -1607,18 +1612,13 @@ pub fn render_sidebar(
                                                                             ui.available_width(),
                                                                         );
                                                                         let is_row_typing = !sctx.typing_threads.is_empty()
-                                                                            && sctx.typing_threads.iter().any(|((tt, tid), u)| {
-                                                                                *tt == c.thread_type
-                                                                                    && tid == &c.thread_id
-                                                                                    && now_typing < *u
-                                                                            });
+                                                                            && sctx
+                                                                                .typing_threads
+                                                                                .get(&(c.thread_type, c.thread_id.clone()))
+                                                                                .is_some_and(|u| now_typing < *u);
                                                                         let draft_preview = if !is_active && !sctx.composer_drafts.is_empty() {
                                                                             sctx.composer_drafts
-                                                                                .iter()
-                                                                                .find(|((tt, tid), _)| {
-                                                                                    *tt == c.thread_type && tid == &c.thread_id
-                                                                                })
-                                                                                .map(|(_, d)| d)
+                                                                                .get(&(c.thread_type, c.thread_id.clone()))
                                                                                 .and_then(|d| {
                                                                                     let t = d.text.trim();
                                                                                     if !t.is_empty() {
@@ -2092,6 +2092,8 @@ pub fn render_sidebar(
             }
         });
 
+    // Restore reusable avatar deduplication buffer for next frame.
+    state.queued_avatars = queued_avatars;
     if let Some((tt, tid, name)) = clicked_conv {
         actions.push(SidebarAction::SelectConversation(tt, tid, name));
     }

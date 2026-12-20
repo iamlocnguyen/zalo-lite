@@ -301,15 +301,27 @@ impl ZaloLiteApp {
                                     }
                                 }
                             }
-                            if !self.typing_threads.is_empty()
-                                && self.typing_threads.iter().any(|((tt, tid), until)| {
-                                    *tt == active_tt && tid == &active_tid && Instant::now() < *until
-                                })
-                            {
+                            let is_header_typing = !self.typing_threads.is_empty()
+                                && self
+                                    .typing_threads
+                                    .get(&(active_tt, active_tid.clone()))
+                                    .is_some_and(|until| Instant::now() < *until);
+                            if is_header_typing {
+                                // Animate typing dots strictly while a peer is actively typing (0 CPU when idle).
+                                let t_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
+                                let dots = match (t_ms / 450) % 4 {
+                                    0 => "",
+                                    1 => ".",
+                                    2 => "..",
+                                    _ => "...",
+                                };
                                 ui.colored_label(
                                     p.primary,
-                                    egui::RichText::new("• Đang soạn tin...").small().italics(),
+                                    egui::RichText::new(format!("• Đang soạn tin{dots}"))
+                                        .small()
+                                        .italics(),
                                 );
+                                ctx.request_repaint_after(std::time::Duration::from_millis(450));
                             }
                         });
                     });

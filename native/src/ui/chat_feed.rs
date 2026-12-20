@@ -76,9 +76,25 @@ pub struct ChatScrollState {
     pub cached_mention_tokens: Vec<String>,
     /// Cached `user_id -> index` map into `group_members` for O(1) sender/avatar lookups.
     pub cached_member_index: HashMap<String, usize>,
+    /// Reusable per-frame deduplication set for queued avatar fetches (zero steady-frame alloc).
+    pub queued_avatars: HashSet<String>,
+    /// Reusable per-frame index buffer for pinned board items (`board_type == 2`).
+    pub pinned_indices: Vec<usize>,
+    /// Reusable per-frame index buffer for group poll board items (`board_type == 3`).
+    pub poll_indices: Vec<usize>,
 }
 
 impl ChatScrollState {
+    /// Updates cached row height in-place when `key` already exists, avoiding String cloning.
+    #[inline]
+    pub fn record_row_height(&mut self, key: &str, fp: u64, measured_h: f32) {
+        if let Some(entry) = self.row_heights.get_mut(key) {
+            *entry = (fp, measured_h);
+        } else {
+            self.row_heights.insert(key.to_string(), (fp, measured_h));
+        }
+    }
+
     /// Resets transient scroll/unread indicators and cached feed metadata on thread switch.
     pub fn reset(&mut self) {
         self.anchor = None;
@@ -94,6 +110,9 @@ impl ChatScrollState {
         self.cached_mention_fingerprint = 0;
         self.cached_mention_tokens.clear();
         self.cached_member_index.clear();
+        self.queued_avatars.clear();
+        self.pinned_indices.clear();
+        self.poll_indices.clear();
     }
 
     /// Recomputes cached grouping metadata and local calendar day keys only when `messages` change.
@@ -1366,7 +1385,19 @@ pub fn render_chat_feed(
     esc_consumed: bool,
 ) -> Vec<ChatFeedAction> {
     let mut actions = Vec::new();
-    let mut queued_avatars: HashSet<String> = HashSet::new();
+    let mut queued_avatars = std::mem::take(&mut ui_state.scroll_state.queued_avatars);
+    queued_avatars.clear();
+    let mut pinned_indices = std::mem::take(&mut ui_state.scroll_state.pinned_indices);
+    pinned_indices.clear();
+    let mut poll_indices = std::mem::take(&mut ui_state.scroll_state.poll_indices);
+    poll_indices.clear();
+    for (idx, b) in feed.board_items.iter().enumerate() {
+        if b.board_type == 2 {
+            pinned_indices.push(idx);
+        } else if b.board_type == 3 {
+            poll_indices.push(idx);
+        }
+    }
     ui_state.visible_image_urls.clear();
     let font_scale = crate::ui::theme::clamp_chat_font_scale(feed.font_scale);
 
@@ -1409,16 +1440,9 @@ pub fn render_chat_feed(
         .map(|m| m.msg_id.as_str());
 
     // Pinned Message Banner fixed at the top of the feed (both 1-on-1 and Group chats).
-    // Fast-path avoids Vec allocation when no pinned items exist in the current thread.
-    let pinned_list: Vec<&BoardItem> = if feed.board_items.iter().any(|b| b.board_type == 2) {
-        feed.board_items
-            .iter()
-            .filter(|b| b.board_type == 2)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if let Some(top_pin) = pinned_list.first() {
+    // Reuses `pinned_indices` buffer so steady frames allocate zero Vecs.
+    if let Some(&top_pin_idx) = pinned_indices.first() {
+        let top_pin = &feed.board_items[top_pin_idx];
         let pin_expand_id = egui::Id::new(("pin_banner_expanded", feed.thread_type, feed.thread_id));
         let mut pin_expanded = ctx.data(|d| d.get_temp::<bool>(pin_expand_id).unwrap_or(false));
         let banner_resp = egui::Frame::NONE
@@ -1432,8 +1456,8 @@ pub fn render_chat_feed(
                     icons::paint_icon(ui.painter(), ir.center(), 14.0, Icon::Pin, p.primary);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        let hdr = if pinned_list.len() > 1 {
-                            format!("Tin nhắn ghim ({})", pinned_list.len())
+                        let hdr = if pinned_indices.len() > 1 {
+                            format!("Tin nhắn ghim ({})", pinned_indices.len())
                         } else {
                             "Tin nhắn".to_string()
                         };
@@ -1462,7 +1486,17 @@ pub fn render_chat_feed(
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("•••", |ui| {
+                        let pin_more = icons::icon_button(
+                            ui,
+                            p,
+                            Icon::More,
+                            14.5,
+                            egui::vec2(26.0, 24.0),
+                            p.subtext,
+                            false,
+                            "Tùy chọn tin nhắn ghim",
+                        );
+                        egui::Popup::menu(&pin_more).show(|ui| {
                             if !top_pin.msg_id.is_empty() && ui.button("Xem tin nhắn gốc").clicked() {
                                 actions.push(ChatFeedAction::JumpToQuote(top_pin.msg_id.clone()));
                                 ui.close();
@@ -1480,11 +1514,11 @@ pub fn render_chat_feed(
                                 ui.close();
                             }
                         });
-                        if pinned_list.len() > 1 {
+                        if pinned_indices.len() > 1 {
                             let exp_lbl = if pin_expanded {
                                 "Thu gọn ▴".to_string()
                             } else {
-                                format!("+{} ghim khác ▾", pinned_list.len() - 1)
+                                format!("+{} ghim khác ▾", pinned_indices.len() - 1)
                             };
                             if theme::ghost_button(ui, p, &exp_lbl).clicked() {
                                 pin_expanded = !pin_expanded;
@@ -1492,11 +1526,12 @@ pub fn render_chat_feed(
                         }
                     });
                 });
-                if pin_expanded && pinned_list.len() > 1 {
+                if pin_expanded && pinned_indices.len() > 1 {
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(2.0);
-                    for extra in pinned_list.iter().skip(1) {
+                    for &extra_idx in pinned_indices.iter().skip(1) {
+                        let extra = &feed.board_items[extra_idx];
                         let extra_txt = if extra.sender_name.is_empty() {
                             extra.title.clone()
                         } else {
@@ -1696,23 +1731,30 @@ pub fn render_chat_feed(
                     last_day_key = cur_day_key;
                 }
 
-                let matched_poll = if m.thread_type == 1 && m.kind == "poll" && !m.deleted {
-                    feed.board_items
+                let matched_poll = if m.thread_type == 1
+                    && m.kind == "poll"
+                    && !m.deleted
+                    && !poll_indices.is_empty()
+                {
+                    let pid_str = if m.poll_id > 0 {
+                        Some(m.poll_id.to_string())
+                    } else {
+                        None
+                    };
+                    poll_indices
                         .iter()
+                        .map(|&pi| &feed.board_items[pi])
                         .find(|b| {
-                            b.board_type == 3
-                                && ((m.poll_id > 0 && b.id == m.poll_id.to_string())
-                                    || (!m.text.is_empty() && b.title == m.text))
+                            pid_str.as_deref().is_some_and(|id| b.id == id)
+                                || (!m.text.is_empty() && b.title == m.text)
                         })
                         .or_else(|| {
-                            let mut polls = feed.board_items.iter().filter(|b| b.board_type == 3);
-                            let first = polls.next()?;
-                            if polls.next().is_none() {
-                                Some(first)
+                            if poll_indices.len() == 1 {
+                                Some(&feed.board_items[poll_indices[0]])
                             } else {
-                                feed.board_items
+                                poll_indices
                                     .iter()
-                                    .filter(|b| b.board_type == 3)
+                                    .map(|&pi| &feed.board_items[pi])
                                     .min_by_key(|b| {
                                         let b_ms = if b.created_at < 10_000_000_000 {
                                             b.created_at * 1000
@@ -1828,8 +1870,7 @@ pub fn render_chat_feed(
                         let measured_h = (ui.cursor().top() - row_start_y).max(0.0);
                         ui_state
                             .scroll_state
-                            .row_heights
-                            .insert(row_key.to_string(), (fp, measured_h));
+                            .record_row_height(row_key, fp, measured_h);
                     }
                     continue;
                 }
@@ -1842,8 +1883,7 @@ pub fn render_chat_feed(
                         let measured_h = (ui.cursor().top() - row_start_y).max(0.0);
                         ui_state
                             .scroll_state
-                            .row_heights
-                            .insert(row_key.to_string(), (fp, measured_h));
+                            .record_row_height(row_key, fp, measured_h);
                     }
                     continue;
                 }
@@ -2402,44 +2442,67 @@ pub fn render_chat_feed(
                                                 }
                                                 let img_resp = ui.add(img_widget);
                                                 if standalone_img && att_kind == "image" {
-                                                    // Paint Zalo PC "HD" pill on top-left and HH:MM pill on bottom-right of standalone photo.
-                                                    let hd_rect = egui::Rect::from_min_size(
-                                                        img_resp.rect.min + egui::vec2(7.0, 7.0),
-                                                        egui::vec2(26.0, 17.0),
-                                                    );
-                                                    ui.painter().rect_filled(
-                                                        hd_rect,
-                                                        4.0,
-                                                        egui::Color32::from_black_alpha(150),
-                                                    );
-                                                    ui.painter().text(
-                                                        hd_rect.center(),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        "HD",
-                                                        egui::FontId::proportional(10.0),
-                                                        egui::Color32::WHITE,
-                                                    );
-                                                    if m.ts > 0 && img_resp.rect.width() >= 76.0 {
-                                                        let ts_str = format_hhmm(m.ts);
-                                                        let ts_rect = egui::Rect::from_min_size(
-                                                            egui::pos2(
-                                                                img_resp.rect.right() - 45.0,
-                                                                img_resp.rect.bottom() - 24.0,
-                                                            ),
-                                                            egui::vec2(38.0, 17.0),
+                                                    // Show Zalo PC "HD" pill only when the image is wide enough and
+                                                    // originates from an HD/full-res source (or hits the 400px thumb cap).
+                                                    let is_hd_photo = raw.x >= 380.0
+                                                        || raw.y >= 380.0
+                                                        || att_url.contains("/hd/")
+                                                        || att_url.contains("_hd");
+                                                    if is_hd_photo
+                                                        && img_resp.rect.width() >= 96.0
+                                                        && img_resp.rect.height() >= 64.0
+                                                    {
+                                                        let hd_rect = egui::Rect::from_min_size(
+                                                            img_resp.rect.min + egui::vec2(7.0, 7.0),
+                                                            egui::vec2(26.0, 17.0),
                                                         );
                                                         ui.painter().rect_filled(
-                                                            ts_rect,
-                                                            8.5,
-                                                            egui::Color32::from_black_alpha(145),
+                                                            hd_rect,
+                                                            4.0,
+                                                            egui::Color32::from_black_alpha(150),
                                                         );
                                                         ui.painter().text(
-                                                            ts_rect.center(),
+                                                            hd_rect.center(),
                                                             egui::Align2::CENTER_CENTER,
+                                                            "HD",
+                                                            egui::FontId::proportional(10.0),
+                                                            egui::Color32::WHITE,
+                                                        );
+                                                    }
+                                                    if m.ts > 0 {
+                                                        let ts_str = format_hhmm(m.ts);
+                                                        let ts_galley = ui.painter().layout_no_wrap(
                                                             ts_str,
                                                             egui::FontId::proportional(10.0),
                                                             egui::Color32::WHITE,
                                                         );
+                                                        let ts_w = (ts_galley.size().x + 12.0).max(34.0);
+                                                        if img_resp.rect.width() >= ts_w + 20.0
+                                                            && img_resp.rect.height() >= 40.0
+                                                        {
+                                                            let ts_rect = egui::Rect::from_min_size(
+                                                                egui::pos2(
+                                                                    img_resp.rect.right() - ts_w - 7.0,
+                                                                    img_resp.rect.bottom() - 24.0,
+                                                                ),
+                                                                egui::vec2(ts_w, 17.0),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                ts_rect,
+                                                                8.5,
+                                                                egui::Color32::from_black_alpha(145),
+                                                            );
+                                                            ui.painter().galley(
+                                                                egui::pos2(
+                                                                    ts_rect.center().x
+                                                                        - ts_galley.size().x * 0.5,
+                                                                    ts_rect.center().y
+                                                                        - ts_galley.size().y * 0.5,
+                                                                ),
+                                                                ts_galley,
+                                                                egui::Color32::WHITE,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                                 if att_kind == "image"
@@ -3531,8 +3594,7 @@ pub fn render_chat_feed(
                     let measured_h = (ui.cursor().top() - row_start_y).max(0.0);
                     ui_state
                         .scroll_state
-                        .row_heights
-                        .insert(row_key.to_string(), (fp, measured_h));
+                        .record_row_height(row_key, fp, measured_h);
                 }
             }
 
@@ -3686,6 +3748,11 @@ pub fn render_chat_feed(
         *ui_state.active_msg_menu = None;
         *ui_state.msg_menu_anchor = None;
     }
+
+    // Restore reusable scratch buffers so steady frames allocate zero heap memory.
+    ui_state.scroll_state.queued_avatars = queued_avatars;
+    ui_state.scroll_state.pinned_indices = pinned_indices;
+    ui_state.scroll_state.poll_indices = poll_indices;
 
     actions
 }

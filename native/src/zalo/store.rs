@@ -113,7 +113,7 @@ impl ChatStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
-            PRAGMA cache_size = -1500;
+            PRAGMA cache_size = -4000;
             PRAGMA mmap_size = 0;
             PRAGMA temp_store = MEMORY;
             PRAGMA wal_autocheckpoint = 100;
@@ -406,130 +406,155 @@ impl ChatStore {
                 )
                 .map_err(|e| format!("Migrate conversations.hidden failed: {e}"))?;
         }
-        // Mark known Zalo Official Accounts & threads receiving `zinstantdata_id` OA cards so they
-        // never render as "Người lạ" or appear inside personal Create-Group friend pickers.
-        let _ = self.conn.execute(
-            "UPDATE conversations
-             SET is_oa = 1
-             WHERE thread_type = 0
-               AND is_oa = 0
-               AND (
-                   thread_id IN (
-                       '418510880572375244',
-                       '540793565252963715',
-                       '1789713146429507028',
-                       '1859094596411465422',
-                       '6153759820261062756',
-                       '4488946639321841225',
-                       '8791646182314095360',
-                       '9112397090768240759',
-                       '7199886485322679273',
-                       '1856145699750023360'
-                   )
-                   OR EXISTS (
-                       SELECT 1 FROM messages m
-                       WHERE m.account_id = conversations.account_id
-                         AND m.thread_type = 0
-                         AND m.thread_id = conversations.thread_id
-                         AND m.raw_json LIKE '%zinstantdata_id%'
-                   )
-               )",
-            [],
-        );
-        // Demote legacy 1-on-1 OA `zinstantdata` / msgType=24 messages mistakenly stored as `poll`.
-        let _ = self.conn.execute(
-            "UPDATE messages
-             SET kind = 'system'
-             WHERE thread_type = 0
-               AND kind = 'poll'
-               AND deleted = 0",
-            [],
-        );
-        // Normalize legacy recalled messages stored with raw `[chat.delete]` / `[chat.undo]` text.
-        let _ = self.conn.execute(
-            "UPDATE messages
-             SET deleted = 1, kind = 'text', text = 'Tin nhắn đã được thu hồi', url = '', thumb = ''
-             WHERE deleted = 0
-               AND (msg_type IN ('chat.delete', 'chat.undo')
-                    OR TRIM(text) IN ('[chat.delete]', '[chat.undo]'))",
-            [],
-        );
-        let _ = self.conn.execute(
-            "UPDATE conversations
-             SET last_message_preview = CASE
-                 WHEN last_message_preview LIKE 'Bạn: %' THEN 'Bạn: Tin nhắn đã được thu hồi'
-                 WHEN instr(last_message_preview, ': [chat.') > 0
-                     THEN substr(last_message_preview, 1, instr(last_message_preview, ': [chat.') + 1) || 'Tin nhắn đã được thu hồi'
-                 ELSE 'Tin nhắn đã được thu hồi'
-             END
-             WHERE last_message_preview LIKE '%[chat.delete]%'
-                OR last_message_preview LIKE '%[chat.undo]%'",
-            [],
-        );
-        // Upgrade legacy synced voice (`6`), location (`18`/`32`), sticker (`10`), and group event (`20`/`26`) rows.
-        let _ = self.conn.execute(
-            "UPDATE messages
-             SET kind = 'voice',
-                 text = CASE WHEN TRIM(text) IN ('', '[6]') THEN '[Tin nhắn thoại]' ELSE text END
-             WHERE msg_type = '6' AND kind != 'voice' AND deleted = 0",
-            [],
-        );
-        let _ = self.conn.execute(
-            "UPDATE messages
-             SET kind = 'location',
-                 text = CASE WHEN TRIM(text) IN ('', '[18]', '[32]') THEN 'Vị trí được chia sẻ' ELSE text END
-             WHERE msg_type IN ('18', '32') AND kind != 'location' AND deleted = 0",
-            [],
-        );
-        let _ = self.conn.execute(
-            "UPDATE messages
-             SET kind = 'sticker', text = '[Sticker]'
-             WHERE msg_type IN ('10', '3')
-               AND kind = 'text'
-               AND deleted = 0
-               AND (TRIM(text) = '[Sticker]' OR (TRIM(text) LIKE '[^%,%^]' AND length(TRIM(text)) < 32))",
-            [],
-        );
-        let _ = self.conn.execute(
-            "UPDATE messages
-             SET kind = 'system',
-                 text = COALESCE(NULLIF(TRIM(json_extract(raw_json, '$.msg')), ''), NULLIF(TRIM(text), ''), 'Thông báo nhóm')
-             WHERE msg_type IN ('20', '26') AND kind = 'text' AND deleted = 0 AND json_valid(raw_json)",
-            [],
-        );
-        // Normalize any legacy self-reactions saved with `user_id = '0'` or `''` into `account_id`
-        // so single reactions never render as duplicate counts.
-        let _ = self.conn.execute(
-            "INSERT OR IGNORE INTO message_reactions (account_id, msg_id, user_id, icon, updated_at)
-             SELECT account_id, msg_id, account_id, icon, updated_at
-             FROM message_reactions
-             WHERE user_id = '0' OR user_id = ''",
-            [],
-        );
-        let _ = self.conn.execute(
-            "DELETE FROM message_reactions WHERE user_id = '0' OR user_id = ''",
-            [],
-        );
-        // Remove redundant client-ID fallback rows (`msg_id == cli_msg_id`) whenever the same
-        // message already exists in the thread with its authoritative server globalMsgId.
-        let _ = self.conn.execute(
-            "DELETE FROM messages
-             WHERE cli_msg_id != '' AND cli_msg_id != '0'
-               AND msg_id = cli_msg_id
-               AND EXISTS (
-                   SELECT 1 FROM messages m2
-                   WHERE m2.account_id = messages.account_id
-                     AND m2.thread_type = messages.thread_type
-                     AND m2.thread_id = messages.thread_id
-                     AND m2.cli_msg_id = messages.cli_msg_id
-                     AND m2.msg_id != m2.cli_msg_id
-               )",
-            [],
-        );
+        let cleanup_ver: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM store_meta WHERE key = 'cleanup_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        // Run one-time legacy data normalization scans only until `cleanup_v1` is recorded
+        // in `store_meta`, eliminating full-table UPDATE/DELETE scans on every startup.
+        if cleanup_ver.as_deref() != Some("1") {
+            // Mark known Zalo Official Accounts & threads receiving `zinstantdata_id` OA cards so they
+            // never render as "Người lạ" or appear inside personal Create-Group friend pickers.
+            let _ = self.conn.execute(
+                "UPDATE conversations
+                 SET is_oa = 1
+                 WHERE thread_type = 0
+                   AND is_oa = 0
+                   AND (
+                       thread_id IN (
+                           '418510880572375244',
+                           '540793565252963715',
+                           '1789713146429507028',
+                           '1859094596411465422',
+                           '6153759820261062756',
+                           '4488946639321841225',
+                           '8791646182314095360',
+                           '9112397090768240759',
+                           '7199886485322679273',
+                           '1856145699750023360'
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM messages m
+                           WHERE m.account_id = conversations.account_id
+                             AND m.thread_type = 0
+                             AND m.thread_id = conversations.thread_id
+                             AND m.raw_json LIKE '%zinstantdata_id%'
+                       )
+                   )",
+                [],
+            );
+            // Demote legacy 1-on-1 OA `zinstantdata` / msgType=24 messages mistakenly stored as `poll`.
+            let _ = self.conn.execute(
+                "UPDATE messages
+                 SET kind = 'system'
+                 WHERE thread_type = 0
+                   AND kind = 'poll'
+                   AND deleted = 0",
+                [],
+            );
+            // Normalize legacy recalled messages stored with raw `[chat.delete]` / `[chat.undo]` text.
+            let _ = self.conn.execute(
+                "UPDATE messages
+                 SET deleted = 1, kind = 'text', text = 'Tin nhắn đã được thu hồi', url = '', thumb = ''
+                 WHERE deleted = 0
+                   AND (msg_type IN ('chat.delete', 'chat.undo')
+                        OR TRIM(text) IN ('[chat.delete]', '[chat.undo]'))",
+                [],
+            );
+            let _ = self.conn.execute(
+                "UPDATE conversations
+                 SET last_message_preview = CASE
+                     WHEN last_message_preview LIKE 'Bạn: %' THEN 'Bạn: Tin nhắn đã được thu hồi'
+                     WHEN instr(last_message_preview, ': [chat.') > 0
+                         THEN substr(last_message_preview, 1, instr(last_message_preview, ': [chat.') + 1) || 'Tin nhắn đã được thu hồi'
+                     ELSE 'Tin nhắn đã được thu hồi'
+                 END
+                 WHERE last_message_preview LIKE '%[chat.delete]%'
+                    OR last_message_preview LIKE '%[chat.undo]%'",
+                [],
+            );
+            // Upgrade legacy synced voice (`6`), location (`18`/`32`), sticker (`10`), and group event (`20`/`26`) rows.
+            let _ = self.conn.execute(
+                "UPDATE messages
+                 SET kind = 'voice',
+                     text = CASE WHEN TRIM(text) IN ('', '[6]') THEN '[Tin nhắn thoại]' ELSE text END
+                 WHERE msg_type = '6' AND kind != 'voice' AND deleted = 0",
+                [],
+            );
+            let _ = self.conn.execute(
+                "UPDATE messages
+                 SET kind = 'location',
+                     text = CASE WHEN TRIM(text) IN ('', '[18]', '[32]') THEN 'Vị trí được chia sẻ' ELSE text END
+                 WHERE msg_type IN ('18', '32') AND kind != 'location' AND deleted = 0",
+                [],
+            );
+            let _ = self.conn.execute(
+                "UPDATE messages
+                 SET kind = 'sticker', text = '[Sticker]'
+                 WHERE msg_type IN ('10', '3')
+                   AND kind = 'text'
+                   AND deleted = 0
+                   AND (TRIM(text) = '[Sticker]' OR (TRIM(text) LIKE '[^%,%^]' AND length(TRIM(text)) < 32))",
+                [],
+            );
+            let _ = self.conn.execute(
+                "UPDATE messages
+                 SET kind = 'system',
+                     text = COALESCE(NULLIF(TRIM(json_extract(raw_json, '$.msg')), ''), NULLIF(TRIM(text), ''), 'Thông báo nhóm')
+                 WHERE msg_type IN ('20', '26') AND kind = 'text' AND deleted = 0 AND json_valid(raw_json)",
+                [],
+            );
+            // Normalize any legacy self-reactions saved with `user_id = '0'` or `''` into `account_id`
+            // so single reactions never render as duplicate counts.
+            let _ = self.conn.execute(
+                "INSERT OR IGNORE INTO message_reactions (account_id, msg_id, user_id, icon, updated_at)
+                 SELECT account_id, msg_id, account_id, icon, updated_at
+                 FROM message_reactions
+                 WHERE user_id = '0' OR user_id = ''",
+                [],
+            );
+            let _ = self.conn.execute(
+                "DELETE FROM message_reactions WHERE user_id = '0' OR user_id = ''",
+                [],
+            );
+            // Remove redundant client-ID fallback rows (`msg_id == cli_msg_id`) whenever the same
+            // message already exists in the thread with its authoritative server globalMsgId.
+            let _ = self.conn.execute(
+                "DELETE FROM messages
+                 WHERE cli_msg_id != '' AND cli_msg_id != '0'
+                   AND msg_id = cli_msg_id
+                   AND EXISTS (
+                       SELECT 1 FROM messages m2
+                       WHERE m2.account_id = messages.account_id
+                         AND m2.thread_type = messages.thread_type
+                         AND m2.thread_id = messages.thread_id
+                         AND m2.cli_msg_id = messages.cli_msg_id
+                         AND m2.msg_id != m2.cli_msg_id
+                   )",
+                [],
+            );
+            let _ = self.conn.execute(
+                "INSERT INTO store_meta(key, value) VALUES('cleanup_v1', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            );
+        }
 
         let _ = self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS ix_conversations_pinned_sort
-                ON conversations(account_id, pinned DESC, last_message_ts DESC, name ASC);",
+                ON conversations(account_id, pinned DESC, last_message_ts DESC, name ASC);
+             CREATE INDEX IF NOT EXISTS ix_messages_media_url
+                ON messages(account_id, url, ts DESC) WHERE url != '';
+             CREATE INDEX IF NOT EXISTS ix_messages_media_thumb
+                ON messages(account_id, thumb, ts DESC) WHERE thumb != '';
+             CREATE INDEX IF NOT EXISTS ix_messages_shared_media
+                ON messages(account_id, thread_type, thread_id, kind, ts DESC) WHERE deleted = 0;",
         );
         self.fts_enabled = self
             .conn
@@ -1894,29 +1919,46 @@ impl ChatStore {
                 out.push(cloud_row);
             }
         }
-        // Enrich group rows with cached member counts and up to 4 member avatars for Zalo PC collage rendering.
+        // Enrich group rows with exact cached member counts and at most 4 HTTPS avatar URLs
+        // (windowed per group so large groups never concatenate hundreds of URLs in SQLite).
         let mut group_stats: HashMap<String, (i32, Vec<String>)> = HashMap::new();
         if let Ok(mut g_stmt) = self.conn.prepare_cached(
-            "SELECT group_id, COUNT(*), group_concat(NULLIF(avatar_url, ''), '|')
+            "SELECT group_id, COUNT(*)
              FROM group_members
              WHERE account_id = ?1
              GROUP BY group_id",
         ) {
             if let Ok(g_rows) = g_stmt.query_map(params![account_id], |row| {
-                let gid: String = row.get(0)?;
-                let cnt: i32 = row.get(1).unwrap_or(0);
-                let raw_avs: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
-                let avs: Vec<String> = raw_avs
-                    .split('|')
-                    .map(str::trim)
-                    .filter(|s| s.starts_with("https://"))
-                    .take(4)
-                    .map(str::to_string)
-                    .collect();
-                Ok((gid, (cnt, avs)))
+                Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1).unwrap_or(0)))
             }) {
-                for (gid, info) in g_rows.flatten() {
-                    group_stats.insert(gid, info);
+                for (gid, cnt) in g_rows.flatten() {
+                    group_stats.insert(gid, (cnt, Vec::with_capacity(4)));
+                }
+            }
+        }
+        if !group_stats.is_empty() {
+            if let Ok(mut av_stmt) = self.conn.prepare_cached(
+                "SELECT group_id, avatar_url FROM (
+                     SELECT group_id,
+                            TRIM(avatar_url) AS avatar_url,
+                            ROW_NUMBER() OVER (PARTITION BY group_id ORDER BY user_id ASC) AS rn
+                     FROM group_members
+                     WHERE account_id = ?1
+                       AND avatar_url LIKE 'https://%'
+                 )
+                 WHERE rn <= 4
+                 ORDER BY group_id, rn",
+            ) {
+                if let Ok(av_rows) = av_stmt.query_map(params![account_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    for (gid, url) in av_rows.flatten() {
+                        if let Some((_, avs)) = group_stats.get_mut(&gid) {
+                            if avs.len() < 4 {
+                                avs.push(url);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3014,8 +3056,17 @@ impl ChatStore {
         let hit: Option<(i32, String, String)> = self
             .conn
             .query_row(
-                "SELECT thread_type, thread_id, msg_id FROM messages
-                 WHERE account_id = ?1 AND (url = ?2 OR thumb = ?2 OR url = ?3 OR thumb = ?3)
+                // Why: `UNION ALL` with explicit `!= ''` lets SQLite hit both partial indexes
+                // (`ix_messages_media_url`, `ix_messages_media_thumb`) in O(log N) instead of scanning.
+                "SELECT thread_type, thread_id, msg_id FROM (
+                     SELECT thread_type, thread_id, msg_id, ts
+                     FROM messages
+                     WHERE account_id = ?1 AND url != '' AND url IN (?2, ?3)
+                     UNION ALL
+                     SELECT thread_type, thread_id, msg_id, ts
+                     FROM messages
+                     WHERE account_id = ?1 AND thumb != '' AND thumb IN (?2, ?3)
+                 )
                  ORDER BY ts DESC LIMIT 1",
                 params![account_id, media_url, alt_jxl],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
