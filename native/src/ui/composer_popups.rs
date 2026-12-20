@@ -879,12 +879,14 @@ pub fn render_composer_popover(
                                 });
                             } else {
                                 egui::ScrollArea::vertical().max_height(175.0).show(ui, |ui| {
+                                    let q_folded = theme::fold_vietnamese_ascii(&q);
                                     let mut any = false;
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                         for (_, items) in EMOJI_CATEGORIES {
                                             for (em, tags) in *items {
-                                                if tags.contains(&q) || em.contains(&q) {
+                                                let tags_folded = theme::fold_vietnamese_ascii(tags);
+                                                if tags_folded.contains(&q_folded) || em.contains(&q) {
                                                     any = true;
                                                     if emoji_cell_button(ui, em) {
                                                         state.push_recent(em);

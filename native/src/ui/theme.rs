@@ -5,12 +5,19 @@ use egui;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Exact Zalo PC 26.12.10 geometry constants (in logical points).
-pub const TITLEBAR_H: f32 = 32.0;
-pub const NAV_RAIL_W: f32 = 64.0;
+/// Exact Zalo PC 26.12.10 geometry constants (in logical points),
+/// verified against `app.asar` CSS and live 125% DPI screenshots.
+pub const TITLEBAR_H: f32 = 40.0;
+pub const NAV_RAIL_W: f32 = 70.0;
 pub const SIDEBAR_W: f32 = 344.0;
+pub const SEARCH_INPUT_H: f32 = 32.0;
 pub const HEADER_H: f32 = 68.0;
 pub const CONV_ROW_H: f32 = 72.0;
+pub const COMPOSER_BAR_H: f32 = 40.0;
+pub const CONTACTS_HEADER_H: f32 = 64.0;
+pub const CONTACTS_ITEM_H: f32 = 56.0;
+pub const SETTINGS_MENU_W: f32 = 228.0;
+pub const SETTINGS_ITEM_H: f32 = 40.0;
 pub const AVATAR_L: f32 = 48.0;
 pub const AVATAR_M: f32 = 40.0;
 pub const DRAWER_W: f32 = 344.0;
@@ -311,6 +318,7 @@ pub struct ThemePalette {
     pub search_hit_bg: egui::Color32,
     pub jump_highlight_bg: egui::Color32,
     pub status_pill_bg: egui::Color32,
+    pub subtle_bg: egui::Color32,
     pub titlebar_bg: egui::Color32,
 }
 
@@ -320,17 +328,17 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     nav_blue: egui::Color32::from_rgb(0x00, 0x68, 0xFF),
     nav_blue_active: egui::Color32::from_rgb(0x00, 0x5A, 0xE0),
     nav_rail_bg: egui::Color32::from_rgb(0x00, 0x5A, 0xE0),
-    nav_rail_active: egui::Color32::from_black_alpha(64),
-    nav_rail_hover: egui::Color32::from_black_alpha(38),
+    nav_rail_active: egui::Color32::from_black_alpha(64), // rgba(0, 0, 0, 0.25)
+    nav_rail_hover: egui::Color32::from_black_alpha(38),  // rgba(0, 0, 0, 0.15)
     auth_bg: egui::Color32::from_rgb(0xE5, 0xF1, 0xFF),
-    bg_canvas: egui::Color32::from_rgb(0xE8, 0xEC, 0xF2), // --layer-background-CSC
+    bg_canvas: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0), // --layer-background-CSC
     sidebar: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
     surface: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
     elevated: egui::Color32::from_rgb(0xF1, 0xF2, 0xF4),
-    input_bg: egui::Color32::from_rgb(0xEA, 0xED, 0xF0),
+    input_bg: egui::Color32::from_rgb(0xF1, 0xF2, 0xF4),  // --input-field-bg-filled
     row_active: egui::Color32::from_rgb(0xE5, 0xF1, 0xFF),
     row_hover: egui::Color32::from_rgb(0xF1, 0xF2, 0xF4),
-    border: egui::Color32::from_rgb(0xD4, 0xD7, 0xDE),
+    border: egui::Color32::from_black_alpha(38),          // rgba(0, 0, 0, 0.15)
     border_soft: egui::Color32::from_rgb(0xE5, 0xE7, 0xEB),
     text: egui::Color32::from_rgb(0x08, 0x1B, 0x3A),
     subtext: egui::Color32::from_rgb(0x5A, 0x69, 0x81),
@@ -338,10 +346,10 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     primary: egui::Color32::from_rgb(0x00, 0x68, 0xFF),
     primary_soft: egui::Color32::from_rgb(0xE5, 0xF1, 0xFF),
     selection_bg: egui::Color32::from_rgb(0xC7, 0xE0, 0xFF),
-    self_bubble: egui::Color32::from_rgb(0xDB, 0xEB, 0xFF),
-    self_border: egui::Color32::from_rgb(0xC2, 0xDC, 0xFF),
-    peer_bubble: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    peer_border: egui::Color32::from_rgb(0xDC, 0xE2, 0xEC),
+    self_bubble: egui::Color32::from_rgb(0xE5, 0xF1, 0xFF), // --blue-message
+    self_border: egui::Color32::from_rgb(0xC7, 0xE0, 0xFF),
+    peer_bubble: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF), // --white-message
+    peer_border: egui::Color32::from_rgb(0xE5, 0xE7, 0xEB),
     date_pill_bg: egui::Color32::from_black_alpha(51), // rgba(0, 0, 0, 0.2)
     date_pill_text: egui::Color32::WHITE,
     self_quote_bg: egui::Color32::from_rgb(0xC7, 0xE0, 0xFF),
@@ -356,11 +364,12 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     danger: egui::Color32::from_rgb(0xC3, 0x18, 0x18),
     danger_bg: egui::Color32::from_rgb(0xFD, 0xF1, 0xF1),
     danger_border: egui::Color32::from_rgb(0xF3, 0x9B, 0x9B),
-    modal_backdrop: egui::Color32::from_black_alpha(95),
+    modal_backdrop: egui::Color32::from_black_alpha(140), // --curtain rgba(0,0,0,0.55)
     code_bg: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0),
-    search_hit_bg: egui::Color32::from_rgb(0xFF, 0xE5, 0x8F),
+    search_hit_bg: egui::Color32::from_rgb(0xFF, 0xCD, 0x29), // --text-search-highlight
     jump_highlight_bg: egui::Color32::from_rgb(0xE5, 0xF8, 0xFF),
     status_pill_bg: egui::Color32::from_rgb(0x77, 0x85, 0x9C),
+    subtle_bg: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0), // --layer-background-subtle
     titlebar_bg: egui::Color32::from_rgb(0xE5, 0xE7, 0xEB),
 };
 
@@ -370,33 +379,33 @@ pub const ZALO_DARK: ThemePalette = ThemePalette {
     nav_blue: egui::Color32::from_rgb(0x00, 0x68, 0xFF),
     nav_blue_active: egui::Color32::from_rgb(0x00, 0x5A, 0xE0),
     nav_rail_bg: egui::Color32::from_rgb(0x12, 0x14, 0x16),
-    nav_rail_active: egui::Color32::from_rgb(0x28, 0x2D, 0x33),
-    nav_rail_hover: egui::Color32::from_rgb(0x1D, 0x20, 0x25),
+    nav_rail_active: egui::Color32::from_rgba_premultiplied(20, 20, 20, 20),  // subtle active tile on #121416
+    nav_rail_hover: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),   // rgba(255,255,255,0.1)
     auth_bg: egui::Color32::from_rgb(0x12, 0x14, 0x16),
-    bg_canvas: egui::Color32::from_rgb(0x16, 0x19, 0x1D),
-    sidebar: egui::Color32::from_rgb(0x22, 0x26, 0x2B),
+    bg_canvas: egui::Color32::from_rgb(0x16, 0x19, 0x1D),  // --layer-background-CSC
+    sidebar: egui::Color32::from_rgb(0x22, 0x26, 0x2B),    // --layer-background
     surface: egui::Color32::from_rgb(0x22, 0x26, 0x2B),
-    elevated: egui::Color32::from_rgb(0x28, 0x2D, 0x33),
-    input_bg: egui::Color32::from_rgb(0x16, 0x19, 0x1D),
-    row_active: egui::Color32::from_rgb(0x1F, 0x34, 0x4D),
-    row_hover: egui::Color32::from_rgb(0x2C, 0x32, 0x3A),
+    elevated: egui::Color32::from_rgb(0x1D, 0x20, 0x25),   // --layer-background-subtle
+    input_bg: egui::Color32::from_rgb(0x16, 0x19, 0x1D),   // --input-field-bg-filled
+    row_active: egui::Color32::from_rgb(0x1F, 0x34, 0x4D), // --layer-background-selected
+    row_hover: egui::Color32::from_rgba_premultiplied(13, 13, 13, 13),        // rgba(255,255,255,0.05)
     border: egui::Color32::from_rgb(0x38, 0x40, 0x4A),
-    border_soft: egui::Color32::from_rgb(0x2C, 0x32, 0x3A),
+    border_soft: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),      // --divider rgba(255,255,255,0.1)
     text: egui::Color32::from_rgb(0xDF, 0xE2, 0xE7),
     subtext: egui::Color32::from_rgb(0x9F, 0xAC, 0xBC),
     muted: egui::Color32::from_rgb(0x73, 0x82, 0x96),
     primary: egui::Color32::from_rgb(0x66, 0xA6, 0xFF),
     primary_soft: egui::Color32::from_rgb(0x00, 0x21, 0x52),
     selection_bg: egui::Color32::from_rgb(0x00, 0x45, 0xAD),
-    self_bubble: egui::Color32::from_rgb(0x1F, 0x34, 0x4D),
+    self_bubble: egui::Color32::from_rgb(0x1F, 0x34, 0x4D), // --blue-message
     self_border: egui::Color32::from_rgb(0x27, 0x43, 0x62),
-    peer_bubble: egui::Color32::from_rgb(0x28, 0x2D, 0x33),
+    peer_bubble: egui::Color32::from_rgb(0x28, 0x2D, 0x33), // --white-message
     peer_border: egui::Color32::from_rgb(0x38, 0x40, 0x4A),
-    date_pill_bg: egui::Color32::from_rgb(0x28, 0x2D, 0x33),
-    date_pill_text: egui::Color32::from_rgb(0x9F, 0xAC, 0xBC),
-    self_quote_bg: egui::Color32::from_rgb(0x17, 0x28, 0x3B),
-    peer_quote_bg: egui::Color32::from_rgb(0x2C, 0x32, 0x3A),
-    reaction_bg: egui::Color32::from_rgb(0x28, 0x2D, 0x33),
+    date_pill_bg: egui::Color32::from_rgb(0x2C, 0x32, 0x3A),
+    date_pill_text: egui::Color32::from_rgb(0xDF, 0xE2, 0xE7),
+    self_quote_bg: egui::Color32::from_black_alpha(76),     // --blue-quote rgba(0,0,0,0.3)
+    peer_quote_bg: egui::Color32::from_rgb(0x22, 0x26, 0x2B), // --white-quote
+    reaction_bg: egui::Color32::from_rgb(0x1D, 0x20, 0x25),   // --reaction-background
     reaction_border: egui::Color32::from_rgb(0x38, 0x40, 0x4A),
     online: egui::Color32::from_rgb(0x6A, 0xCD, 0x8B),
     warn: egui::Color32::from_rgb(0xFF, 0xCD, 0x29),
@@ -406,11 +415,12 @@ pub const ZALO_DARK: ThemePalette = ThemePalette {
     danger: egui::Color32::from_rgb(0xE9, 0x49, 0x49),
     danger_bg: egui::Color32::from_rgb(0x36, 0x07, 0x07),
     danger_border: egui::Color32::from_rgb(0x7B, 0x0F, 0x0F),
-    modal_backdrop: egui::Color32::from_black_alpha(135),
+    modal_backdrop: egui::Color32::from_black_alpha(140),
     code_bg: egui::Color32::from_rgb(0x16, 0x19, 0x1D),
     search_hit_bg: egui::Color32::from_rgb(0x8A, 0x6A, 0x00),
     jump_highlight_bg: egui::Color32::from_rgb(0x00, 0x2E, 0x3D),
-    status_pill_bg: egui::Color32::from_rgb(0x28, 0x2D, 0x33),
+    status_pill_bg: egui::Color32::from_rgb(0x2C, 0x32, 0x3A),
+    subtle_bg: egui::Color32::from_rgb(0x16, 0x19, 0x1D), // matches live Zalo PC dark band
     titlebar_bg: egui::Color32::from_rgb(0x12, 0x14, 0x16), // --DN0 (--title-bar)
 };
 
@@ -452,19 +462,19 @@ pub fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
 
     style.text_styles.insert(
         egui::TextStyle::Heading,
-        egui::FontId::new(17.5, egui::FontFamily::Proportional),
+        egui::FontId::new(19.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Body,
-        egui::FontId::new(13.8, egui::FontFamily::Proportional),
+        egui::FontId::new(15.8, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+        egui::FontId::new(14.5, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+        egui::FontId::new(12.8, egui::FontFamily::Proportional),
     );
 
     let mut visuals = if p.is_dark {
@@ -782,10 +792,10 @@ pub fn underline_tab(
 ) -> egui::Response {
     let fg = if selected { p.primary } else { p.subtext };
     let resp = ui.add(
-        egui::Button::new(egui::RichText::new(label).color(fg).size(12.8).strong())
+        egui::Button::new(egui::RichText::new(label).color(fg).size(14.5).strong())
             .fill(egui::Color32::TRANSPARENT)
             .stroke(egui::Stroke::NONE)
-            .min_size(egui::vec2(0.0, 26.0)),
+            .min_size(egui::vec2(0.0, 28.0)),
     );
     if selected {
         let bar = egui::Rect::from_min_size(
@@ -838,7 +848,7 @@ pub fn drawer_band_divider(ui: &mut egui::Ui, p: &ThemePalette) {
         egui::pos2(r.left() - 14.0, r.top()),
         egui::pos2(r.right() + 14.0, r.bottom()),
     );
-    ui.painter().rect_filled(full, 0.0, p.titlebar_bg);
+    ui.painter().rect_filled(full, 0.0, p.subtle_bg);
     ui.add_space(4.0);
 }
 

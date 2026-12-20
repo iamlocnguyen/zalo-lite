@@ -1099,8 +1099,12 @@ fn handle_binary_frame(
         if let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) {
             if let Some(controls) = decoded.pointer("/data/controls").and_then(|v| v.as_array()) {
                 // Coalesce multiple control items inside a single `cmd 601` frame so bursts
-                // trigger at most one `reload_conversations` + `get_messages` pass on the UI.
+                // emit at most one targeted event per domain instead of reloading everything.
                 let mut contacts_synced_this_frame = false;
+                let mut todo_changed_this_frame = false;
+                let mut labels_changed_this_frame = false;
+                let mut quick_msgs_changed_this_frame = false;
+                let mut board_changed_gids: Vec<String> = Vec::new();
                 let mut need_repaint = false;
                 for ctrl in controls {
                     let act_type = ctrl
@@ -1145,15 +1149,41 @@ fn handle_binary_frame(
                             .unwrap_or("");
                         if act != "join_reject" {
                             contacts_synced_this_frame = true;
-                            let gid = value_to_string(
+                            if let Some(gid) = value_to_string(
                                 ctrl.pointer("/content/data/gid")
                                     .or_else(|| ctrl.pointer("/content/data/groupId"))
                                     .or_else(|| ctrl.pointer("/content/gid")),
                             )
-                            .unwrap_or_default();
-                            if !gid.is_empty() {
+                            .filter(|s| !s.is_empty() && s != "0")
+                            {
                                 let _ = ui_tx.send(UiEvent::GroupBoardChanged { group_id: gid });
                             }
+                            need_repaint = true;
+                        }
+                    } else if matches!(act_type, "todo" | "task") {
+                        todo_changed_this_frame = true;
+                        need_repaint = true;
+                    } else if matches!(act_type, "label" | "labels" | "tag" | "classify") {
+                        labels_changed_this_frame = true;
+                        need_repaint = true;
+                    } else if matches!(act_type, "quick_msg" | "quick_message") {
+                        quick_msgs_changed_this_frame = true;
+                        need_repaint = true;
+                    } else if matches!(act_type, "board" | "poll" | "reminder" | "note") {
+                        if let Some(gid) = value_to_string(
+                            ctrl.pointer("/content/data/gid")
+                                .or_else(|| ctrl.pointer("/content/data/groupId"))
+                                .or_else(|| ctrl.pointer("/content/gid")),
+                        )
+                        .filter(|s| !s.is_empty() && s != "0")
+                        {
+                            // Pure board updates only affect the matching group's drawer/banner; coalesce per gid.
+                            if !board_changed_gids.iter().any(|x| x == &gid) {
+                                board_changed_gids.push(gid);
+                            }
+                            need_repaint = true;
+                        } else {
+                            contacts_synced_this_frame = true;
                             need_repaint = true;
                         }
                     } else if matches!(
@@ -1165,10 +1195,6 @@ fn handle_binary_frame(
                             | "pin"
                             | "pin_msg"
                             | "conversation"
-                            | "label"
-                            | "labels"
-                            | "tag"
-                            | "classify"
                             | "mute"
                             | "unmute"
                             | "archive"
@@ -1177,27 +1203,16 @@ fn handle_binary_frame(
                             | "unhide"
                             | "conversation_flag"
                             | "conv_setting"
-                            | "quick_msg"
-                            | "quick_message"
-                            | "todo"
-                            | "task"
-                            | "board"
-                            | "poll"
-                            | "reminder"
-                            | "note"
                             | "group_setting"
                     ) {
                         contacts_synced_this_frame = true;
-                        if matches!(
-                            act_type,
-                            "pin" | "pin_msg" | "board" | "poll" | "reminder" | "note" | "group_setting"
-                        ) {
+                        if matches!(act_type, "pin" | "pin_msg" | "group_setting") {
                             if let Some(gid) = value_to_string(
                                 ctrl.pointer("/content/data/gid")
                                     .or_else(|| ctrl.pointer("/content/data/groupId"))
                                     .or_else(|| ctrl.pointer("/content/gid")),
                             )
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty() && s != "0")
                             {
                                 let _ = ui_tx.send(UiEvent::GroupBoardChanged { group_id: gid });
                             }
@@ -1220,7 +1235,7 @@ fn handle_binary_frame(
                             contacts_synced_this_frame = true;
                             need_repaint = true;
                         }
-                    } else if matches!(act_type, "undo" | "recall" | "delete") {
+                    } else if matches!(act_type, "undo" | "recall") {
                         if let Some(target_id) = value_to_string(
                             ctrl.pointer("/content/data/globalMsgId")
                                 .or_else(|| ctrl.pointer("/content/data/gMsgID"))
@@ -1236,6 +1251,28 @@ fn handle_binary_frame(
                             });
                             need_repaint = true;
                         }
+                    } else if act_type == "delete" {
+                        // Delete-for-me removes the row locally rather than stamping it as recalled.
+                        let target_id = value_to_string(
+                            ctrl.pointer("/content/data/globalMsgId")
+                                .or_else(|| ctrl.pointer("/content/data/gMsgID"))
+                                .or_else(|| ctrl.pointer("/content/globalMsgId")),
+                        )
+                        .filter(|s| !s.is_empty() && s != "0");
+                        let tid = value_to_string(
+                            ctrl.pointer("/content/data/threadId")
+                                .or_else(|| ctrl.pointer("/content/data/gid"))
+                                .or_else(|| ctrl.pointer("/content/data/uid")),
+                        )
+                        .filter(|s| !s.is_empty() && s != "0");
+                        if let (Some(mid), Some(tid)) = (target_id, tid) {
+                            let tt = if ctrl.pointer("/content/data/gid").is_some() { 1 } else { 0 };
+                            if let Ok(db) = store.lock() {
+                                let _ = db.delete_message_local(&session.uid, tt, &tid, &mid);
+                            }
+                            contacts_synced_this_frame = true;
+                            need_repaint = true;
+                        }
                     } else if !act_type.is_empty() {
                         let act = ctrl
                             .pointer("/content/act")
@@ -1243,6 +1280,18 @@ fn handle_binary_frame(
                             .unwrap_or("");
                         ws_log_error(&format!("unhandled cmd=601 act_type={act_type} act={act}"));
                     }
+                }
+                for gid in board_changed_gids {
+                    let _ = ui_tx.send(UiEvent::GroupBoardChanged { group_id: gid });
+                }
+                if todo_changed_this_frame {
+                    let _ = ui_tx.send(UiEvent::TodoChanged);
+                }
+                if labels_changed_this_frame {
+                    let _ = ui_tx.send(UiEvent::LabelsChanged);
+                }
+                if quick_msgs_changed_this_frame {
+                    let _ = ui_tx.send(UiEvent::QuickMessagesChanged);
                 }
                 if contacts_synced_this_frame {
                     let _ = ui_tx.send(UiEvent::ContactsSynced);
@@ -1442,6 +1491,9 @@ fn process_ws_message_list(
 ) -> (usize, usize) {
     let mut saved_count = 0usize;
     let mut skipped_count = 0usize;
+    let mut backfill_batch: Vec<IncomingMessage> = Vec::new();
+    let mut backfill_touches: Vec<(i32, String, i64)> = Vec::new();
+    let mut any_ui_event = false;
     for raw_msg in msgs {
         let mt_undo = raw_msg
             .get("msgType")
@@ -1467,7 +1519,7 @@ fn process_ws_message_list(
                 let _ = ui_tx.send(UiEvent::Undo {
                     global_msg_id: target_id,
                 });
-                ctx.request_repaint();
+                any_ui_event = true;
                 continue;
             }
         }
@@ -1477,6 +1529,11 @@ fn process_ws_message_list(
             &session.uid,
             &session.self_aliases,
         ) {
+            if !is_live_msg && msgs.len() > 1 {
+                backfill_touches.push((inc.thread_type, inc.thread_id.clone(), inc.ts));
+                backfill_batch.push(inc);
+                continue;
+            }
             let save_res = store
                 .lock()
                 .map_err(|_| "DB lock poisoned".to_string())
@@ -1502,7 +1559,7 @@ fn process_ws_message_list(
                             group_id: thread_id_for_board,
                         });
                     }
-                    ctx.request_repaint();
+                    any_ui_event = true;
                 }
                 Ok(false) => {}
                 Err(e) => ws_log_error(&format!("save_message failed: {e}")),
@@ -1510,6 +1567,31 @@ fn process_ws_message_list(
         } else {
             skipped_count += 1;
         }
+    }
+    if !backfill_batch.is_empty() {
+        // Commit multi-message backfill frames in a single SQLite transaction instead of N commits.
+        let batch_res = store
+            .lock()
+            .map_err(|_| "DB lock poisoned".to_string())
+            .and_then(|mut db| db.save_synced_batch(&session.uid, &backfill_touches, &backfill_batch));
+        match batch_res {
+            Ok(inserted) => {
+                saved_count += inserted;
+                if inserted > 0 {
+                    let chat_msgs: Vec<ChatMessage> =
+                        backfill_batch.iter().map(incoming_to_chat_message).collect();
+                    let _ = ui_tx.send(UiEvent::IncomingMessagesBatch {
+                        messages: chat_msgs,
+                        live: false,
+                    });
+                    any_ui_event = true;
+                }
+            }
+            Err(e) => ws_log_error(&format!("save_synced_batch failed: {e}")),
+        }
+    }
+    if any_ui_event {
+        ctx.request_repaint();
     }
     (saved_count, skipped_count)
 }
@@ -2867,6 +2949,8 @@ fn incoming_to_chat_message(inc: &IncomingMessage) -> ChatMessage {
         attachments: inc.attachments.clone(),
         reactions: Vec::new(),
         poll_id,
+        client_msg_id: (!inc.cli_msg_id.is_empty() && inc.cli_msg_id != "0")
+            .then(|| inc.cli_msg_id.clone()),
         rich,
         ..Default::default()
     }
@@ -2936,8 +3020,24 @@ fn maybe_toast_notification(msg: &ChatMessage, shared_notify: &Arc<Mutex<SharedN
     if let Some((title, conv_name, avatar_url, play_sound, use_zalo_popup, is_dark)) = notify_info {
         let preview = if !msg.text.trim().is_empty() {
             msg.text.clone()
+        } else if !msg.file_name.trim().is_empty() {
+            format!("[Tệp] {}", msg.file_name)
         } else {
-            format!("[{}]", msg.kind)
+            match msg.kind.as_str() {
+                "image" => "[Hình ảnh]".to_string(),
+                "album" => "[Bộ ảnh]".to_string(),
+                "sticker" => "[Sticker]".to_string(),
+                "gif" => "[GIF]".to_string(),
+                "video" => "[Video]".to_string(),
+                "voice" => "[Tin nhắn thoại]".to_string(),
+                "location" => "[Vị trí]".to_string(),
+                "card" => "[Danh thiếp]".to_string(),
+                "poll" => "[Bình chọn]".to_string(),
+                "note" => "[Ghi chú]".to_string(),
+                "reminder" => "[Nhắc hẹn]".to_string(),
+                "zinstant" => "[Thẻ thông báo]".to_string(),
+                _ => "[Tin nhắn mới]".to_string(),
+            }
         };
         crate::win_tray::notify_global_rich(
             &title,

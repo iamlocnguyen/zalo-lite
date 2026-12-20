@@ -402,20 +402,34 @@ pub fn render_settings_modal(
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(theme::modal_window_frame(ctx, p))
-        .default_width(648.0)
+        .default_width(808.0)
         .show(ctx, |ui| {
-            // 168px rail + 12px frame margin + 10px spacer + 16px item_spacing + 420px content = 626px.
-            ui.set_min_width(630.0);
+            // Zalo PC 26.12.10 geometry: 228px left setting-menu + gap + 28px card pad + >=480px content = 768px inner min.
+            ui.set_min_width(768.0);
             ui.horizontal_top(|ui| {
-                // Left category rail (matching official Zalo PC 2-column Settings layout)
+                // Left category rail (matching official Zalo PC 26.12.10 2-column Settings layout)
                 egui::Frame::NONE
                     .fill(if p.is_dark { p.sidebar } else { p.elevated })
                     .corner_radius(8.0)
-                    .inner_margin(egui::Margin::same(6))
+                    .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.set_width(168.0);
-                            ui.set_min_height(412.0);
+                            ui.set_width(theme::SETTINGS_MENU_W - 16.0);
+                            ui.set_min_height(460.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 44.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new("Cài đặt")
+                                            .strong()
+                                            .size(18.0)
+                                            .color(p.text),
+                                    );
+                                },
+                            );
+                            ui.add_space(4.0);
                         for (tab, lbl) in [
                             (SettingsTab::General, "Cài đặt chung"),
                             (SettingsTab::Security, "Tài khoản & Bảo mật"),
@@ -428,7 +442,7 @@ pub fn render_settings_modal(
                         ] {
                             let selected = state.tab == tab;
                             let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 34.0),
+                                egui::vec2(ui.available_width(), theme::SETTINGS_ITEM_H),
                                 egui::Sense::click(),
                             );
                             let bg = if selected {
@@ -441,18 +455,11 @@ pub fn render_settings_modal(
                             if bg != egui::Color32::TRANSPARENT {
                                 ui.painter().rect_filled(rect, 6.0, bg);
                             }
-                            if selected {
-                                let bar = egui::Rect::from_min_size(
-                                    egui::pos2(rect.left() + 2.0, rect.top() + 7.0),
-                                    egui::vec2(3.0, rect.height() - 14.0),
-                                );
-                                ui.painter().rect_filled(bar, 1.5, p.primary);
-                            }
                             ui.painter().text(
                                 egui::pos2(rect.left() + 12.0, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 lbl,
-                                egui::FontId::proportional(13.2),
+                                egui::FontId::proportional(14.0),
                                 if selected { p.primary } else { p.text },
                             );
                             if resp
@@ -484,13 +491,18 @@ pub fn render_settings_modal(
                         });
                     });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
+                egui::Frame::NONE
+                    .fill(p.bg_canvas)
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.set_min_width(420.0);
+                    ui.set_min_width(480.0);
                     egui::ScrollArea::vertical()
-                        .min_scrolled_height(412.0)
-                        .max_height(430.0)
+                        .min_scrolled_height(460.0)
+                        .max_height(515.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
             match state.tab {
@@ -1708,6 +1720,7 @@ pub fn render_settings_modal(
             }
             });
                 });
+                    });
             });
         });
 

@@ -23,8 +23,8 @@ pub enum AuthScreenAction {
     SwitchAccount(String),
 }
 
-/// Renders the 32px Zalo PC custom titlebar with integrated 64px blue nav-rail cap,
-/// window drag/double-click maximize, and Windows-style Minimize/Maximize/Close controls.
+/// Renders the 40px Zalo PC custom titlebar with integrated blue nav-rail cap,
+/// window drag/double-click maximize, and enlarged Windows-style Minimize/Maximize/Close controls.
 pub fn render_custom_titlebar(
     ctx: &egui::Context,
     p: &ThemePalette,
@@ -70,7 +70,7 @@ pub fn render_custom_titlebar(
                 egui::Stroke::new(1.0_f32, p.border_soft),
             );
 
-            let btn_w = 44.0_f32;
+            let btn_w = 56.0_f32;
             let controls_w = btn_w * 3.0;
             let drag_rect = egui::Rect::from_min_max(
                 egui::pos2(right_start, bar_rect.top()),
@@ -90,23 +90,22 @@ pub fn render_custom_titlebar(
             // Title text matching Zalo PC (`Zalo` or `Zalo - AccountName`)
             let title_x = right_start + 12.0;
             if !is_logged_in {
-                let badge_c = egui::pos2(title_x + 9.0, bar_rect.center().y);
-                icons::paint_zalo_badge(ui.painter(), badge_c, 18.0);
+                let badge_c = egui::pos2(title_x + 10.0, bar_rect.center().y);
+                icons::paint_zalo_badge(ui.painter(), badge_c, 20.0);
                 ui.painter().text(
-                    egui::pos2(title_x + 24.0, bar_rect.center().y),
+                    egui::pos2(title_x + 26.0, bar_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "Zalo",
-                    egui::FontId::proportional(13.0),
+                    egui::FontId::proportional(14.5),
                     p.text,
                 );
             } else {
-                let badge_c = egui::pos2(title_x + 8.0, bar_rect.center().y);
-                icons::paint_zalo_badge(ui.painter(), badge_c, 16.0);
+                // Match live Zalo PC 26.12.10: clean text title without redundant mini icon when logged in.
                 ui.painter().text(
-                    egui::pos2(title_x + 22.0, bar_rect.center().y),
+                    egui::pos2(title_x, bar_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     account_title,
-                    egui::FontId::proportional(13.0),
+                    egui::FontId::proportional(14.5),
                     p.text,
                 );
             }
@@ -152,7 +151,7 @@ pub fn render_custom_titlebar(
                 } else {
                     p.subtext
                 };
-                icons::paint_icon(ui.painter(), r.center(), 10.5, icon, fg);
+                icons::paint_icon(ui.painter(), r.center(), 14.5, icon, fg);
                 if resp.clicked() {
                     action = Some(match idx {
                         0 => TitlebarAction::Minimize,
@@ -504,7 +503,7 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                                     egui::RichText::new(
                                         "Khám phá những tiện ích hỗ trợ làm việc và trò chuyện cùng người thân, bạn bè được tối ưu hóa cho máy tính của bạn.",
                                     )
-                                    .size(13.8)
+                                    .size(15.0)
                                     .color(p.subtext),
                                 )
                                 .wrap(),

@@ -1,6 +1,6 @@
-//! Official Zalo PC 26.12.10 far-left Navigation Rail (64px, `#005AE0` Light / `#121416` Dark).
+//! Official Zalo PC 26.12.10 far-left Navigation Rail (70px, `#005AE0` Light / `#121416` Dark).
 //! Uses pure `Painter` vector icons (0 GPU textures, 0 extra RAM) for Chat, Contacts,
-//! My Cloud, Quick Messages, and Settings, plus 48px user avatar with online status dot.
+//! My Cloud, To-Do, Quick Messages, and Settings, plus 40px user avatar with online status dot.
 use egui;
 
 use crate::models::SavedAccountSummary;
@@ -28,7 +28,7 @@ pub enum NavRailAction {
     QuitApp,
 }
 
-/// Renders the fixed 64px Zalo Blue left Navigation Rail matching official Zalo PC 26.12.10 geometry.
+/// Renders the fixed 70px Zalo Blue left Navigation Rail matching official Zalo PC 26.12.10 geometry.
 #[allow(clippy::too_many_arguments)]
 pub fn render_nav_rail(
     ctx: &egui::Context,
@@ -86,36 +86,28 @@ pub fn render_nav_rail(
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_else(|| "Z".to_string());
                 let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::click());
-                ui.painter().circle_stroke(
-                    rect.center(),
-                    25.0,
-                    egui::Stroke::new(
-                        if resp.hovered() { 2.0_f32 } else { 1.0_f32 },
-                        egui::Color32::from_white_alpha(if resp.hovered() { 210 } else { 115 }),
-                    ),
-                );
+                    ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
                 if let Some(tex) = own_avatar {
                     let img_rect = egui::Rect::from_center_size(
                         rect.center(),
-                        egui::vec2(theme::AVATAR_L, theme::AVATAR_L),
+                        egui::vec2(theme::AVATAR_M, theme::AVATAR_M),
                     );
                     ui.put(
                         img_rect,
                         egui::Image::new((tex.id(), img_rect.size()))
-                            .corner_radius(theme::AVATAR_L * 0.5),
+                            .corner_radius(theme::AVATAR_M * 0.5),
                     );
                 } else {
                     ui.painter().circle_filled(
                         rect.center(),
-                        theme::AVATAR_L * 0.5,
+                        theme::AVATAR_M * 0.5,
                         egui::Color32::WHITE,
                     );
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         initial,
-                        egui::FontId::proportional(18.0),
+                        egui::FontId::proportional(16.0),
                         p.nav_blue,
                     );
                 }
@@ -185,30 +177,9 @@ pub fn render_nav_rail(
                 {
                     action = Some(NavRailAction::SwitchNav(ActiveNav::Contacts));
                 }
-
-                let todo_badge = if open_todos > 99 {
-                    Some("99+".to_string())
-                } else if open_todos > 0 {
-                    Some(open_todos.to_string())
-                } else {
-                    None
-                };
-                ui.add_space(6.0);
-                if rail_icon_button(
-                    ui,
-                    p,
-                    Icon::Todo,
-                    "Việc cần làm (To-Do)",
-                    active == ActiveNav::Todo && !settings_open,
-                    todo_badge.as_deref(),
-                )
-                .clicked()
-                {
-                    action = Some(NavRailAction::SwitchNav(ActiveNav::Todo));
-                }
             });
 
-            // Bottom utility rail icons matching Zalo PC (Cloud, Quick Messages, Settings)
+            // Bottom utility rail icons matching Zalo PC 26.12.10 (no extra divider line; To-Do stays 1 click away)
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                 let gear_resp = rail_icon_button(
                     ui,
@@ -243,6 +214,26 @@ pub fn render_nav_rail(
                     action = Some(NavRailAction::OpenQuickMessages);
                 }
                 ui.add_space(4.0);
+                let todo_badge = if open_todos > 99 {
+                    Some("99+".to_string())
+                } else if open_todos > 0 {
+                    Some(open_todos.to_string())
+                } else {
+                    None
+                };
+                if rail_icon_button(
+                    ui,
+                    p,
+                    Icon::Todo,
+                    "Việc cần làm (To-Do)",
+                    active == ActiveNav::Todo && !settings_open,
+                    todo_badge.as_deref(),
+                )
+                .clicked()
+                {
+                    action = Some(NavRailAction::SwitchNav(ActiveNav::Todo));
+                }
+                ui.add_space(4.0);
                 if rail_icon_button(
                     ui,
                     p,
@@ -255,16 +246,6 @@ pub fn render_nav_rail(
                 {
                     action = Some(NavRailAction::OpenMyCloud);
                 }
-                ui.add_space(6.0);
-                let (div_r, _) =
-                    ui.allocate_exact_size(egui::vec2(28.0, 1.0), egui::Sense::hover());
-                let div_col = if p.is_dark {
-                    p.border
-                } else {
-                    egui::Color32::from_white_alpha(64)
-                };
-                ui.painter()
-                    .hline(div_r.left()..=div_r.right(), div_r.center().y, egui::Stroke::new(1.0_f32, div_col));
             });
         });
 
@@ -308,14 +289,16 @@ pub fn render_nav_rail(
                             ui.separator();
                             ui.add_space(2.0);
                             let item = |ui: &mut egui::Ui, label: &str, color: egui::Color32| -> bool {
-                                ui.add_sized(
-                                    [ui.available_width(), 30.0],
-                                    egui::Button::new(egui::RichText::new(label).color(color))
-                                        .fill(egui::Color32::TRANSPARENT)
-                                        .stroke(egui::Stroke::NONE),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
+                                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                                    ui.add_sized(
+                                        [ui.available_width(), 32.0],
+                                        egui::Button::new(egui::RichText::new(label).color(color))
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::NONE),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                }).inner
                             };
                             if item(ui, "Hồ sơ của bạn", p.text) {
                                 action = Some(NavRailAction::OpenProfile);
@@ -388,14 +371,16 @@ pub fn render_nav_rail(
                         .show(ui, |ui| {
                             ui.set_width(214.0);
                             let item = |ui: &mut egui::Ui, label: &str, color: egui::Color32| -> bool {
-                                ui.add_sized(
-                                    [ui.available_width(), 30.0],
-                                    egui::Button::new(egui::RichText::new(label).color(color))
-                                        .fill(egui::Color32::TRANSPARENT)
-                                        .stroke(egui::Stroke::NONE),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
+                                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                                    ui.add_sized(
+                                        [ui.available_width(), 32.0],
+                                        egui::Button::new(egui::RichText::new(label).color(color))
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::NONE),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                }).inner
                             };
                             if item(ui, "Thông tin tài khoản", p.text) {
                                 action = Some(NavRailAction::OpenProfile);
@@ -443,7 +428,7 @@ pub fn render_nav_rail(
     action
 }
 
-/// Renders a single rounded Zalo PC rail button (44x44) centered in the 64px rail.
+/// Renders a single rounded Zalo PC rail button (`54x48` tile inside `70x56` row, `6px` radius).
 fn rail_icon_button(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -453,8 +438,11 @@ fn rail_icon_button(
     badge: Option<&str>,
 ) -> egui::Response {
     let (row_rect, resp) =
-        ui.allocate_exact_size(egui::vec2(theme::NAV_RAIL_W, 50.0), egui::Sense::click());
-    let tile_rect = egui::Rect::from_center_size(row_rect.center(), egui::vec2(44.0, 44.0));
+        ui.allocate_exact_size(egui::vec2(theme::NAV_RAIL_W, 56.0), egui::Sense::click());
+    let tile_rect = egui::Rect::from_center_size(
+        row_rect.center(),
+        egui::vec2(theme::NAV_RAIL_W - 16.0, 48.0),
+    );
     let bg = if selected {
         p.nav_rail_active
     } else if resp.hovered() {
@@ -463,7 +451,7 @@ fn rail_icon_button(
         egui::Color32::TRANSPARENT
     };
     if bg != egui::Color32::TRANSPARENT {
-        ui.painter().rect_filled(tile_rect, 10.0, bg);
+        ui.painter().rect_filled(tile_rect, 6.0, bg);
     }
 
     let icon_color = if selected || resp.hovered() {
@@ -485,7 +473,7 @@ fn rail_icon_button(
     icons::paint_icon_ex(
         ui.painter(),
         tile_rect.center(),
-        23.0,
+        30.0,
         icon,
         icon_color,
         selected,

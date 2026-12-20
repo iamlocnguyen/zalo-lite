@@ -48,20 +48,20 @@ impl ZaloLiteApp {
                 egui::Frame::NONE
                     .fill(p.surface)
                     .inner_margin(egui::Margin {
-                        left: 14,
-                        right: 14,
-                        top: 6,
-                        bottom: 10,
+                        left: 12,
+                        right: 12,
+                        top: 4,
+                        bottom: 6,
                     }),
             )
             .show(ctx, |ui| {
-                let comp_rect = ui.max_rect().expand2(egui::vec2(14.0, 8.0));
+                let comp_rect = ui.max_rect().expand2(egui::vec2(12.0, 8.0));
                 comp_top_y = comp_rect.top();
                 comp_panel_rect = comp_rect;
                 ui.painter().hline(
                     comp_rect.x_range(),
-                    comp_rect.top() + 2.0,
-                    egui::Stroke::new(1.0_f32, p.border),
+                    comp_rect.top(),
+                    egui::Stroke::new(1.0_f32, p.border_soft),
                 );
 
                 if self.multi_select_mode {
@@ -684,14 +684,16 @@ impl ZaloLiteApp {
                 }
 
                 ui.add_enabled_ui(can_send, |ui| {
-                    // Tier 1: Zalo PC rich-media icon toolbar (Sticker, Photo, File, Card, Link, QuickMsg)
+                    // Tier 1: Zalo PC 26.12.10 rich-media icon toolbar (40px height, 12px gap, 20px icons)
                     toolbar_rect = ui.horizontal(|ui| {
+                        ui.set_min_height(theme::COMPOSER_BAR_H - 10.0);
+                        ui.spacing_mut().item_spacing.x = 12.0;
                         if icons::icon_button(
                             ui,
                             &p,
                             Icon::Sticker,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
+                            23.0,
+                            egui::vec2(32.0, 32.0),
                             p.subtext,
                             self.composer_popup.active == ComposerPopup::Sticker,
                             "Tìm & gửi Sticker",
@@ -735,8 +737,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::Gif,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
+                            23.0,
+                            egui::vec2(32.0, 32.0),
                             p.subtext,
                             self.composer_popup.active == ComposerPopup::Gif,
                             "Tìm & gửi ảnh GIF động",
@@ -764,8 +766,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::Image,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
+                            23.0,
+                            egui::vec2(32.0, 32.0),
                             p.subtext,
                             false,
                             "Gửi Hình ảnh (tối đa 5 ảnh, ≤25MB)",
@@ -799,8 +801,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::Attach,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
+                            23.0,
+                            egui::vec2(32.0, 32.0),
                             p.subtext,
                             false,
                             "Đính kèm Tệp & Video (tối đa 5 mục, ≤25MB)",
@@ -838,8 +840,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::Screenshot,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
+                            23.0,
+                            egui::vec2(32.0, 32.0),
                             p.subtext,
                             self.screenshot_overlay.open,
                             "Chụp màn hình & Chú thích (Ctrl+Alt+S / Alt+A • Chuột phải để tùy chọn ẩn cửa sổ)",
@@ -865,8 +867,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::Mic,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
+                            23.0,
+                            egui::vec2(32.0, 32.0),
                             if self.voice_recording {
                                 p.danger
                             } else {
@@ -905,8 +907,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::Card,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
+                            23.0,
+                            egui::vec2(32.0, 32.0),
                             p.subtext,
                             self.show_card_modal,
                             "Gửi danh thiếp bạn bè",
@@ -922,8 +924,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::Link,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
+                            23.0,
+                            egui::vec2(32.0, 32.0),
                             p.subtext,
                             self.show_link_modal,
                             "Gửi liên kết có xem trước",
@@ -948,8 +950,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::Important,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
+                            23.0,
+                            egui::vec2(32.0, 32.0),
                             urg_color,
                             self.composer_urgency != 0,
                             urg_tip,
@@ -962,8 +964,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::More,
-                            17.0,
-                            egui::vec2(30.0, 28.0),
+                            23.0,
+                            egui::vec2(32.0, 32.0),
                             p.subtext,
                             self.composer_popup.active == ComposerPopup::More,
                             "Bình chọn, Nhắc hẹn, Ghi chú",
@@ -1093,8 +1095,8 @@ impl ZaloLiteApp {
                     let tb_div = ui.available_rect_before_wrap();
                     ui.painter().line_segment(
                         [
-                            egui::pos2(tb_div.left() - 14.0, tb_div.top() + 2.0),
-                            egui::pos2(tb_div.right() + 14.0, tb_div.top() + 2.0),
+                            egui::pos2(tb_div.left() - 12.0, tb_div.top() + 2.0),
+                            egui::pos2(tb_div.right() + 12.0, tb_div.top() + 2.0),
                         ],
                         egui::Stroke::new(1.0_f32, p.border_soft),
                     );
@@ -1178,7 +1180,7 @@ impl ZaloLiteApp {
                     // Tier 2: borderless Zalo PC text input + quick 👍 / Send action
                     egui::Frame::NONE
                         .fill(p.surface)
-                        .inner_margin(egui::Margin::symmetric(2, 2))
+                        .inner_margin(egui::Margin::symmetric(0, 2))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let hint = if !self.staged_attachments.is_empty() {
@@ -1342,9 +1344,9 @@ impl ZaloLiteApp {
                                             icons::paint_icon_ex(
                                                 ui.painter(),
                                                 send_rect.center(),
-                                                17.5,
+                                                22.0,
                                                 Icon::ThumbUp,
-                                                p.primary,
+                                                egui::Color32::from_rgb(0xFA, 0xC0, 0x00),
                                                 true,
                                                 p.surface,
                                             );
@@ -1360,8 +1362,8 @@ impl ZaloLiteApp {
                                             ui,
                                             &p,
                                             Icon::Emoji,
-                                            17.0,
-                                            egui::vec2(30.0, 30.0),
+                                            21.0,
+                                            egui::vec2(32.0, 32.0),
                                             p.subtext,
                                             self.composer_popup.active == ComposerPopup::Emoji,
                                             "Chèn biểu cảm nhanh (hoặc gõ :từ_khóa)",

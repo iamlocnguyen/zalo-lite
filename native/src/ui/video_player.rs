@@ -322,6 +322,7 @@ pub fn render_video_player_modal(
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(theme::modal_window_frame(ctx, p))
         .default_size([720.0, 520.0])
         .show(ctx, |ui| {
             let canvas_h = (ui.available_height() - 62.0).max(200.0);
@@ -343,7 +344,8 @@ pub fn render_video_player_modal(
                 ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
-                            ui.colored_label(p.danger, err);
+                            // Always-dark video canvas needs the dark-palette danger red for readable contrast.
+                            ui.colored_label(theme::ZALO_DARK.danger, err);
                             ui.add_space(8.0);
                             if state.url.starts_with("https://")
                                 && theme::secondary_button(ui, p, "Mở bằng trình duyệt").clicked()
@@ -480,7 +482,9 @@ pub fn render_video_player_modal(
     if !open {
         state.close();
     } else if state.playing {
-        ctx.request_repaint_after(Duration::from_millis(33));
+        // The background decoder thread already triggers `request_repaint()` on each decoded frame;
+        // keep a lightweight 250ms fallback timer solely to advance UI status if decoding stalls.
+        ctx.request_repaint_after(Duration::from_millis(250));
     }
 
     actions

@@ -163,6 +163,7 @@ const FLASHW_TIMERNOFG: u32 = 0x0000_000C;
 
 #[link(name = "user32")]
 extern "system" {
+    fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
     fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
     fn CreateWindowExW(
         dw_ex_style: u32,
@@ -724,6 +725,7 @@ struct SharedTrayBus {
 static TRAY_BUS: OnceLock<Arc<SharedTrayBus>> = OnceLock::new();
 static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 static TRAY_HICON: AtomicUsize = AtomicUsize::new(0);
+static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRAY_BASE_HICON: AtomicUsize = AtomicUsize::new(0);
 static TRAY_UNREAD_HICON: AtomicUsize = AtomicUsize::new(0);
 static TRAY_BADGE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -957,6 +959,8 @@ impl TrayHandle {
                 lpsz_class_name: class_name.as_ptr(),
             };
             let _ = RegisterClassW(&wc);
+            let tbc_name = to_wide("TaskbarCreated");
+            TASKBAR_CREATED_MSG.store(RegisterWindowMessageW(tbc_name.as_ptr()), Ordering::Relaxed);
 
             let title = to_wide(TRAY_WINDOW_TITLE);
             let hwnd = CreateWindowExW(
@@ -1065,11 +1069,10 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_TRAYICON => {
             let ev = (lparam as u32) & 0xFFFF;
             match ev {
-                WM_LBUTTONUP => {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                     dispatch_tray_cmd(TrayCommand::ShowWindow);
                     focus_current_process_main_window(hwnd);
                 }
-                WM_LBUTTONDBLCLK => {}
                 NIN_BALLOONUSERCLICK => {
                     let target = TRAY_BUS.get().and_then(|b| {
                         b.last_notif_target
@@ -1189,7 +1192,28 @@ unsafe extern "system" fn tray_wnd_proc(
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            // Re-add tray icon after `explorer.exe` restarts so the app stays reachable.
+            let tbc = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+            if tbc != 0 && msg == tbc {
+                let mut nid = make_base_nid(hwnd);
+                nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.u_callback_message = WM_TRAYICON;
+                let unread_h = TRAY_UNREAD_HICON.load(Ordering::Relaxed) as *mut c_void;
+                let base_h = TRAY_BASE_HICON.load(Ordering::Relaxed) as *mut c_void;
+                nid.h_icon = if TRAY_BADGE_ACTIVE.load(Ordering::Acquire) && !unread_h.is_null() {
+                    unread_h
+                } else if !base_h.is_null() {
+                    base_h
+                } else {
+                    LoadIconW(std::ptr::null_mut(), IDI_APPLICATION as *const u16)
+                };
+                write_wide_buf(&mut nid.sz_tip, "Zalo Lite");
+                let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 

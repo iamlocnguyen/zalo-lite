@@ -37,6 +37,43 @@ pub fn send_text_message(
 /// Sends a text message with optional `@mentions`, reply `quote`, and Zalo `urgency`
 /// (`0` = normal, `1` = Important, `2` = Urgent).
 #[allow(clippy::too_many_arguments)]
+/// Returns a strictly increasing millisecond-like client message ID so rapid back-to-back
+/// sends within the same millisecond never collide when reconciling optimistic bubbles.
+pub fn next_client_id() -> i64 {
+    static LAST_CLIENT_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut cur = LAST_CLIENT_ID.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let next = now.max(cur + 1);
+        match LAST_CLIENT_ID.compare_exchange_weak(
+            cur,
+            next,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Maps a stored message kind to Zalo's `qmsgType` integer code for rich reply quotes.
+fn quote_msg_type_for_kind(kind: &str) -> i32 {
+    match kind {
+        "image" | "album" | "gif" => 2,
+        "sticker" => 36,
+        "voice" => 3,
+        "video" => 44,
+        "file" => 1,
+        "link" => 38,
+        "location" => 33,
+        "card" => 6,
+        _ => 1,
+    }
+}
+
+/// Sends a text message with optional `@mentions`, quote reply, urgency tag, and per-thread TTL.
+#[allow(clippy::too_many_arguments)]
 pub fn send_text_message_with_urgency(
     agent: &ureq::Agent,
     session: &ZaloSession,
@@ -47,6 +84,35 @@ pub fn send_text_message_with_urgency(
     quote: Option<&StoredMessageMeta>,
     urgency: i32,
 ) -> Result<(String, String), String> {
+    send_text_message_with_options(
+        agent,
+        session,
+        thread_type,
+        thread_id,
+        text,
+        mentions,
+        quote,
+        urgency,
+        0,
+        None,
+    )
+}
+
+/// Sends a text message with full wire options including per-conversation auto-delete `ttl_ms`
+/// and an optional caller-supplied monotonic `explicit_client_id` for exact echo correlation.
+#[allow(clippy::too_many_arguments)]
+pub fn send_text_message_with_options(
+    agent: &ureq::Agent,
+    session: &ZaloSession,
+    thread_type: i32,
+    thread_id: &str,
+    text: &str,
+    mentions: &[MentionSpan],
+    quote: Option<&StoredMessageMeta>,
+    urgency: i32,
+    ttl_ms: i64,
+    explicit_client_id: Option<i64>,
+) -> Result<(String, String), String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Nội dung tin nhắn không được để trống".to_string());
@@ -56,7 +122,7 @@ pub fn send_text_message_with_urgency(
     }
     let is_group = thread_type == 1;
     let target_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
-    let client_id = chrono::Utc::now().timestamp_millis();
+    let client_id = explicit_client_id.filter(|&id| id > 0).unwrap_or_else(next_client_id);
 
     let mention_info = if is_group && !mentions.is_empty() {
         let arr: Vec<Value> = mentions
@@ -79,7 +145,7 @@ pub fn send_text_message_with_urgency(
     let mut params = serde_json::Map::new();
     params.insert("message".to_string(), json!(trimmed));
     params.insert("clientId".to_string(), json!(client_id));
-    params.insert("ttl".to_string(), json!(0));
+    params.insert("ttl".to_string(), json!(ttl_ms.max(0)));
     if urgency == 1 || urgency == 2 {
         params.insert("urgency".to_string(), json!(urgency));
     }
@@ -97,7 +163,20 @@ pub fn send_text_message_with_urgency(
         params.insert("qmsgOwner".to_string(), json!(q.sender_id));
         params.insert("qmsgId".to_string(), json!(q.msg_id));
         params.insert("qmsgCliId".to_string(), json!(q.cli_msg_id));
-        params.insert("qmsgType".to_string(), json!(1));
+        params.insert("qmsgType".to_string(), json!(quote_msg_type_for_kind(&q.kind)));
+        if q.kind != "text" && (!q.url.is_empty() || !q.thumb.is_empty() || !q.file_name.is_empty()) {
+            let mut attach = serde_json::Map::new();
+            if !q.url.is_empty() {
+                attach.insert("href".to_string(), json!(q.url));
+            }
+            if !q.thumb.is_empty() {
+                attach.insert("thumb".to_string(), json!(q.thumb));
+            }
+            if !q.file_name.is_empty() {
+                attach.insert("title".to_string(), json!(q.file_name));
+            }
+            params.insert("qmsgAttach".to_string(), json!(Value::Object(attach).to_string()));
+        }
         params.insert("qmsgTs".to_string(), json!(q.ts));
         params.insert("qmsg".to_string(), json!(q.text));
         params.insert("qmsgTTL".to_string(), json!(q.ttl));
@@ -762,7 +841,8 @@ fn post_single_forward(
     Ok(())
 }
 
-/// Forwards text, image, file, sticker, link, or contact-card messages to 1..=5 target threads.
+/// Forwards text, image, gif, file, sticker, link, contact-card, voice, video, or location messages
+/// to 1..=5 target threads.
 pub fn forward_rich_message(
     agent: &ureq::Agent,
     session: &ZaloSession,
@@ -778,7 +858,7 @@ pub fn forward_rich_message(
 
     match meta.kind.as_str() {
         "text" | "" => forward_message(agent, session, &meta.text, dst_type, dst_ids),
-        "image" => {
+        "image" | "gif" => {
             if meta.url.trim().is_empty() && meta.thumb.trim().is_empty() {
                 return Err("Không tìm thấy đường dẫn ảnh để chuyển tiếp".to_string());
             }
@@ -924,6 +1004,127 @@ pub fn forward_rich_message(
             }
             for dst in dst_ids {
                 send_card(agent, session, dst_type, dst, &uid)?;
+            }
+            Ok(dst_ids.len() as i64)
+        }
+        "voice" => {
+            let voice_url = if !meta.url.trim().is_empty() {
+                meta.url.trim()
+            } else {
+                raw_params
+                    .get("voiceUrl")
+                    .or_else(|| raw_params.get("m4aUrl"))
+                    .or_else(|| raw_params.get("href"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+            };
+            if voice_url.is_empty() {
+                return Err("Không tìm thấy đường dẫn tin nhắn thoại để chuyển tiếp".to_string());
+            }
+            let file_size = raw_params
+                .get("fileSize")
+                .or_else(|| raw_params.get("size"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            let dur_ms = raw_params
+                .get("duration")
+                .or_else(|| raw_params.get("voiceDuration"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            // Match `upload_and_send_voice` wire contract (`msgType = 3`).
+            let msg_info = json!({
+                "voiceUrl": voice_url,
+                "m4aUrl": voice_url,
+                "fileSize": file_size.max(0),
+                "duration": dur_ms.max(0),
+            });
+            for (idx, dst) in dst_ids.iter().enumerate() {
+                post_single_forward(agent, session, dst_type, dst, 3, &msg_info, base_ts + idx as i64)?;
+            }
+            Ok(dst_ids.len() as i64)
+        }
+        "video" => {
+            let video_url = if !meta.url.trim().is_empty() {
+                meta.url.trim()
+            } else {
+                raw_params
+                    .get("fileUrl")
+                    .or_else(|| raw_params.get("href"))
+                    .or_else(|| raw_params.get("oriUrl"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+            };
+            if video_url.is_empty() {
+                return Err("Không tìm thấy đường dẫn video để chuyển tiếp".to_string());
+            }
+            let fname = if meta.file_name.trim().is_empty() {
+                "video.mp4".to_string()
+            } else {
+                meta.file_name.trim().to_string()
+            };
+            let ext = Path::new(&fname)
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mp4");
+            let size = raw_params
+                .get("fileSize")
+                .or_else(|| raw_params.get("size"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            let checksum = raw_params
+                .get("checksum")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            // Forward via the verified file forward contract (`msgType = 1`) so recipients get a
+            // valid playable/downloadable video attachment without relying on unverified type codes.
+            let msg_info = json!({
+                "url": video_url,
+                "fileName": fname,
+                "extension": ext,
+                "checksum": checksum,
+                "size": size.max(0),
+                "fType": raw_params.get("fType").and_then(|v| v.as_i64()).unwrap_or(1),
+            });
+            for (idx, dst) in dst_ids.iter().enumerate() {
+                post_single_forward(agent, session, dst_type, dst, 1, &msg_info, base_ts + idx as i64)?;
+            }
+            Ok(dst_ids.len() as i64)
+        }
+        "location" => {
+            let parse_f64 = |v: &Value| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+            };
+            let lat = raw_params
+                .get("lat")
+                .or_else(|| raw_params.get("latitude"))
+                .and_then(parse_f64)
+                .ok_or_else(|| "Thiếu vĩ độ của vị trí để chuyển tiếp".to_string())?;
+            let lon = raw_params
+                .get("lon")
+                .or_else(|| raw_params.get("lng"))
+                .or_else(|| raw_params.get("longitude"))
+                .and_then(parse_f64)
+                .ok_or_else(|| "Thiếu kinh độ của vị trí để chuyển tiếp".to_string())?;
+            if !lat.is_finite()
+                || !lon.is_finite()
+                || !(-90.0..=90.0).contains(&lat)
+                || !(-180.0..=180.0).contains(&lon)
+            {
+                return Err("Tọa độ vị trí không hợp lệ (vĩ độ -90..90, kinh độ -180..180).".to_string());
+            }
+            let label = raw_params
+                .get("locationName")
+                .or_else(|| raw_params.get("address"))
+                .or_else(|| raw_params.get("name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(meta.text.trim());
+            for dst in dst_ids {
+                let _ = send_location(agent, session, dst_type, dst, lat, lon, label)?;
             }
             Ok(dst_ids.len() as i64)
         }

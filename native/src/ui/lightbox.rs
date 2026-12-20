@@ -113,10 +113,10 @@ pub enum LightboxAction {
     Next,
     SelectUrl(String),
     CopyBytes(Vec<u8>),
-    Toast(String),
+    SaveBytes(Vec<u8>),
 }
 
-fn guess_image_filename(bytes: &[u8]) -> &'static str {
+pub fn guess_image_filename(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         "zalo_image.png"
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
@@ -162,6 +162,7 @@ pub fn render_lightbox(
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(theme::modal_window_frame(ctx, p))
         .default_size([760.0, 580.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -286,19 +287,7 @@ pub fn render_lightbox(
                     if !state.raw_bytes.is_empty()
                         && theme::primary_button(ui, p, "Lưu về máy").clicked()
                     {
-                        let bytes = state.raw_bytes.clone();
-                        let fname = guess_image_filename(&bytes);
-                        std::thread::spawn(move || {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name(fname)
-                                .save_file()
-                            {
-                                let _ = std::fs::write(&path, &bytes);
-                            }
-                        });
-                        actions.push(LightboxAction::Toast(
-                            "Đang mở hộp thoại lưu ảnh...".to_string(),
-                        ));
+                        actions.push(LightboxAction::SaveBytes(state.raw_bytes.clone()));
                     }
                     if !state.raw_bytes.is_empty()
                         && theme::secondary_button(ui, p, "Sao chép ảnh").clicked()
@@ -351,7 +340,8 @@ pub fn render_lightbox(
                             .error
                             .as_deref()
                             .unwrap_or("Không thể hiển thị ảnh.");
-                        ui.colored_label(p.danger, msg);
+                        // Always-dark canvas needs the dark-palette danger red for readable contrast in Light Mode.
+                        ui.colored_label(theme::ZALO_DARK.danger, msg);
                     }
                 });
             if filmstrip.len() > 1 {

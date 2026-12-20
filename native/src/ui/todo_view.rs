@@ -86,14 +86,13 @@ pub fn render_todo_workspace(
     let mut actions = Vec::new();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    egui::SidePanel::left("todo_sidebar")
+    let sb_resp = egui::SidePanel::left("todo_sidebar")
         .exact_width(theme::SIDEBAR_W)
         .resizable(false)
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
                 .fill(p.sidebar)
-                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
                 .inner_margin(egui::Margin::symmetric(12, 12)),
         )
         .show(ctx, |ui| {
@@ -141,14 +140,14 @@ pub fn render_todo_workspace(
                     egui::pos2(rect.left() + 12.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     label,
-                    egui::FontId::proportional(13.8),
+                    egui::FontId::proportional(15.0),
                     if selected { p.primary } else { p.text },
                 );
                 ui.painter().text(
                     egui::pos2(rect.right() - 12.0, rect.center().y),
                     egui::Align2::RIGHT_CENTER,
                     count.to_string(),
-                    egui::FontId::proportional(12.5),
+                    egui::FontId::proportional(13.5),
                     if selected { p.primary } else { p.muted },
                 );
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -162,6 +161,16 @@ pub fn render_todo_workspace(
                 actions.push(TodoAction::Refresh);
             }
         });
+    let sb_rect = sb_resp.response.rect;
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("todo_sidebar_divider"),
+    ))
+    .vline(
+        sb_rect.right(),
+        sb_rect.y_range(),
+        egui::Stroke::new(1.0_f32, p.border_soft),
+    );
 
     egui::CentralPanel::default()
         .frame(
@@ -341,6 +350,7 @@ pub fn render_create_todo_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(theme::modal_window_frame(ctx, p))
         .default_width(400.0)
         .show(ctx, |ui| {
             ui.set_min_width(384.0);
@@ -418,8 +428,21 @@ pub fn render_create_todo_modal(
                         let due_ts = if state.draft_due_days <= 0 {
                             0
                         } else {
-                            let days_add = if state.draft_due_days == 1 { 0 } else { state.draft_due_days - 1 };
-                            chrono::Utc::now().timestamp_millis() + (days_add * 86_400 + 3600 * 4) * 1000
+                            let days_add = if state.draft_due_days == 1 {
+                                0
+                            } else {
+                                state.draft_due_days - 1
+                            };
+                            let target_date = chrono::Local::now().date_naive()
+                                + chrono::Duration::days(days_add);
+                            target_date
+                                .and_hms_opt(23, 59, 0)
+                                .and_then(|dt| dt.and_local_timezone(chrono::Local).single())
+                                .map(|dt| dt.timestamp_millis())
+                                .unwrap_or_else(|| {
+                                    chrono::Utc::now().timestamp_millis()
+                                        + (days_add * 86_400 + 3600 * 4) * 1000
+                                })
                         };
                         emit = Some(TodoAction::CreateTask(Box::new(TodoItem {
                             id: String::new(),

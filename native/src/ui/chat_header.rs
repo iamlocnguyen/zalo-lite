@@ -137,7 +137,7 @@ impl ZaloLiteApp {
                                 egui::Label::new(
                                     egui::RichText::new(&active_name)
                                         .strong()
-                                        .size(16.2)
+                                        .size(18.5)
                                         .color(p.text),
                                 )
                                 .truncate(),
@@ -707,15 +707,37 @@ impl ZaloLiteApp {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let (sr, _) =
-                            ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                        icons::paint_icon(ui.painter(), sr.center(), 13.5, Icon::Search, p.muted);
-                        let input_w = (ui.available_width() - 236.0).clamp(120.0, 380.0);
-                        let te = ui.add(
-                            egui::TextEdit::singleline(&mut self.drawer.search_query)
-                                .hint_text("Tìm tin nhắn trong hội thoại...")
-                                .desired_width(input_w),
-                        );
+                        let input_w = (ui.available_width() - 220.0).clamp(120.0, 380.0);
+                        let mut te_opt = None;
+                        egui::Frame::NONE
+                            .fill(p.input_bg)
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.set_height(theme::SEARCH_INPUT_H - 8.0);
+                                ui.horizontal(|ui| {
+                                    let (sr, _) = ui.allocate_exact_size(
+                                        egui::vec2(14.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    icons::paint_icon(
+                                        ui.painter(),
+                                        sr.center(),
+                                        13.0,
+                                        Icon::Search,
+                                        p.muted,
+                                    );
+                                    let te = ui.add(
+                                        egui::TextEdit::singleline(&mut self.drawer.search_query)
+                                            .frame(false)
+                                            .font(egui::FontId::proportional(14.0))
+                                            .hint_text("Tìm tin nhắn trong hội thoại...")
+                                            .desired_width(input_w),
+                                    );
+                                    te_opt = Some(te);
+                                });
+                            });
+                        let te = te_opt.expect("search TextEdit rendered");
                         if self.inline_search_focus_next {
                             te.request_focus();
                             self.inline_search_focus_next = false;

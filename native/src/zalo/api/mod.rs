@@ -506,7 +506,8 @@ pub fn store_cached_rgba_thumb(
     let norm = jxl_to_jpg_url(remote_url);
     let key = sha256_hex(&format!("{max_dim}:{norm}"));
     let target = thumbs_dir.join(format!("{key}.thb"));
-    let part = thumbs_dir.join(format!("{key}.{}.part", std::process::id()));
+    let seq = THUMB_CACHE_WRITES.fetch_add(1, Ordering::Relaxed);
+    let part = thumbs_dir.join(format!("{key}.{}.{}.part", std::process::id(), seq));
 
     let write_ok = if w <= 96 && h <= 96 {
         let mut buf = Vec::with_capacity(12 + rgba.len());
@@ -599,7 +600,8 @@ pub fn fetch_zalo_cdn_image_cached(
 
     let bytes = fetch_zalo_cdn_image(agent, session, &fetch_url)?;
     if std::fs::create_dir_all(media_dir).is_ok() {
-        let part_path = media_dir.join(format!("{key}.{}.part", std::process::id()));
+        let seq = MEDIA_CACHE_WRITES.fetch_add(1, Ordering::Relaxed);
+        let part_path = media_dir.join(format!("{key}.{}.{}.part", std::process::id(), seq));
         if std::fs::write(&part_path, &bytes).is_ok() {
             if cache_path.exists() {
                 let _ = std::fs::remove_file(&cache_path);

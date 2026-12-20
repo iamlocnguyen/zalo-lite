@@ -82,6 +82,93 @@ pub trait SwApp {
 
     /// Releases idle backend/SQLite buffers when the UI has been inactive for several seconds.
     fn on_idle_trim(&mut self) {}
+
+    /// Returns `true` when an active animation, indicator, or capture requires sub-160ms background repaints.
+    fn has_visible_animation(&self) -> bool {
+        false
+    }
+}
+
+/// Returns `true` when opt-in software-render frame timing telemetry is enabled via `ZALO_LITE_PERF_LOG=1`.
+fn perf_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ZALO_LITE_PERF_LOG")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// Aggregated software-render timing metrics logged every 60 frames when `ZALO_LITE_PERF_LOG=1`.
+#[derive(Default)]
+struct PerfStats {
+    rendered_frames: u32,
+    skipped_frames: u32,
+    egui_us: u64,
+    hash_us: u64,
+    tess_us: u64,
+    render_us: u64,
+    present_us: u64,
+    max_total_us: u64,
+}
+
+impl PerfStats {
+    fn record_skip(&mut self, egui_us: u64, hash_us: u64) {
+        self.skipped_frames += 1;
+        self.egui_us += egui_us;
+        self.hash_us += hash_us;
+        let total = egui_us + hash_us;
+        if total > self.max_total_us {
+            self.max_total_us = total;
+        }
+        self.maybe_flush();
+    }
+
+    fn record_render(
+        &mut self,
+        egui_us: u64,
+        hash_us: u64,
+        tess_us: u64,
+        render_us: u64,
+        present_us: u64,
+    ) {
+        self.rendered_frames += 1;
+        self.egui_us += egui_us;
+        self.hash_us += hash_us;
+        self.tess_us += tess_us;
+        self.render_us += render_us;
+        self.present_us += present_us;
+        let total = egui_us + hash_us + tess_us + render_us + present_us;
+        if total > self.max_total_us {
+            self.max_total_us = total;
+        }
+        self.maybe_flush();
+    }
+
+    fn maybe_flush(&mut self) {
+        let total_frames = self.rendered_frames + self.skipped_frames;
+        if total_frames < 60 {
+            return;
+        }
+        let n_all = total_frames.max(1) as f64;
+        let n_ren = self.rendered_frames.max(1) as f64;
+        crate::append_error_log(
+            "perf",
+            &format!(
+                "frames={} (ren={}, skip={}) avg_ms: egui={:.2} hash={:.2} tess={:.2} render={:.2} present={:.2} max_total={:.2}",
+                total_frames,
+                self.rendered_frames,
+                self.skipped_frames,
+                self.egui_us as f64 / 1000.0 / n_all,
+                self.hash_us as f64 / 1000.0 / n_all,
+                self.tess_us as f64 / 1000.0 / n_ren,
+                self.render_us as f64 / 1000.0 / n_ren,
+                self.present_us as f64 / 1000.0 / n_ren,
+                self.max_total_us as f64 / 1000.0,
+            ),
+        );
+        *self = Self::default();
+    }
 }
 
 #[derive(Debug)]
@@ -147,6 +234,7 @@ where
         window_focused: true,
         pending_image_paste: false,
         init_error: None,
+        perf: PerfStats::default(),
     };
 
     event_loop
@@ -221,6 +309,7 @@ struct SoftwareHost<A: SwApp> {
     window_focused: bool,
     pending_image_paste: bool,
     init_error: Option<String>,
+    perf: PerfStats,
 }
 
 impl<A: SwApp> SoftwareHost<A> {
@@ -259,6 +348,22 @@ impl<A: SwApp> SoftwareHost<A> {
             self.app_requested_redraw = true;
             win.request_redraw();
         }
+    }
+
+    /// Schedules the next repaint, clamping unfocused idle animations to `>= 160ms`.
+    fn schedule_throttled_repaint(&mut self, repaint_delay: Duration) {
+        if repaint_delay >= Duration::from_secs(3600) {
+            return;
+        }
+        let effective_delay = if !self.window_focused
+            && !self.app.has_visible_animation()
+            && repaint_delay > Duration::ZERO
+        {
+            repaint_delay.max(Duration::from_millis(160))
+        } else {
+            repaint_delay
+        };
+        self.schedule_repaint(effective_delay);
     }
 
     fn schedule_repaint(&mut self, delay: Duration) {
@@ -359,9 +464,12 @@ impl<A: SwApp> SoftwareHost<A> {
             d.insert_temp(egui::Id::new("sw_host_idle_secs"), idle_secs);
         });
 
+        let perf_on = perf_log_enabled();
+        let t_egui = if perf_on { Some(Instant::now()) } else { None };
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             self.app.update_frame(ctx);
         });
+        let egui_us = t_egui.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
         self.ime_commit_this_frame = false;
         self.egui_ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("sw_host_paste_action"), false);
@@ -491,10 +599,12 @@ impl<A: SwApp> SoftwareHost<A> {
         if !minimized && size.width > 0 && size.height > 0 {
             if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
                 let dims = (w.get(), h.get());
+                let t_hash = if perf_on { Some(Instant::now()) } else { None };
                 let next_fp = compute_shapes_fingerprint(
                     &full_output.shapes,
                     full_output.pixels_per_point,
                 );
+                let hash_us = t_hash.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
                 let shapes_unchanged = self.surface.is_some()
                     && self.last_surface_size == Some(dims)
                     && full_output.textures_delta.is_empty()
@@ -517,9 +627,10 @@ impl<A: SwApp> SoftwareHost<A> {
                         }
                     }
                     if presented_cached {
-                        if repaint_delay < Duration::from_secs(3600) {
-                            self.schedule_repaint(repaint_delay);
+                        if perf_on {
+                            self.perf.record_skip(egui_us, hash_us);
                         }
+                        self.schedule_throttled_repaint(repaint_delay);
                         if self.next_idle_trim_at.is_none() {
                             self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(30));
                         }
@@ -528,9 +639,11 @@ impl<A: SwApp> SoftwareHost<A> {
                 }
 
                 // Consume `full_output.shapes` directly into tessellation (zero deep Vec<ClippedShape> clone).
+                let t_tess = if perf_on { Some(Instant::now()) } else { None };
                 let clipped = self
                     .egui_ctx
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
+                let tess_us = t_tess.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
                 if let Ok(surface) = Self::ensure_surface(&mut self.surface, &self.window, &self.sb_ctx) {
                     // Why: `softbuffer::Surface::resize` reallocates/re-binds the backing DIB on
                     // Windows even when dimensions are unchanged; skip it when size matches to cut
@@ -545,6 +658,7 @@ impl<A: SwApp> SoftwareHost<A> {
                     };
                     if resized_ok {
                         if let Ok(mut buf) = surface.buffer_mut() {
+                            let t_ren = if perf_on { Some(Instant::now()) } else { None };
                             // Clear stale pixels from previous frames/views before alpha-blending tiles.
                             buf.fill(0);
                             // Why: softbuffer exposes `&mut [u32]` BGRA pixels; `[u8; 4]` has matching
@@ -565,9 +679,15 @@ impl<A: SwApp> SoftwareHost<A> {
                                 &full_output.textures_delta,
                                 full_output.pixels_per_point,
                             );
+                            let render_us = t_ren.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+                            let t_pres = if perf_on { Some(Instant::now()) } else { None };
                             if buf.present().is_ok() {
                                 self.last_shapes_fp = next_fp;
                                 self.last_ppp = full_output.pixels_per_point;
+                            }
+                            let present_us = t_pres.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+                            if perf_on {
+                                self.perf.record_render(egui_us, hash_us, tess_us, render_us, present_us);
                             }
                         }
                     }
@@ -583,9 +703,7 @@ impl<A: SwApp> SoftwareHost<A> {
             self.flush_texture_delta(&full_output.textures_delta);
         }
 
-        if repaint_delay < Duration::from_secs(3600) {
-            self.schedule_repaint(repaint_delay);
-        }
+        self.schedule_throttled_repaint(repaint_delay);
         if !minimized && self.next_idle_trim_at.is_none() {
             self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(30));
         }

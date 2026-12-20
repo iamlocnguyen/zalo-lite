@@ -398,22 +398,22 @@ pub fn render_sidebar(
             egui::Frame::NONE
                 .fill(p.sidebar)
                 .inner_margin(egui::Margin {
-                    left: 10,
-                    right: 10,
-                    top: 12,
+                    left: 8,
+                    right: 8,
+                    top: 16,
                     bottom: 8,
                 }),
         )
         .show(ctx, |ui| {
             // Draw a single clean 1px right-edge divider so the sidebar meets the chat panel seamlessly.
-            let panel_rect = ui.max_rect().expand2(egui::vec2(10.0, 12.0));
+            let panel_rect = ui.max_rect().expand2(egui::vec2(8.0, 16.0));
             ui.expand_to_include_rect(ui.max_rect());
             ui.painter().vline(
                 panel_rect.right() - 0.5,
                 panel_rect.y_range(),
-                egui::Stroke::new(1.0_f32, p.border),
+                egui::Stroke::new(1.0_f32, p.border_soft),
             );
-            let sidebar_inner_w = ui.available_width().min(theme::SIDEBAR_W - 20.0);
+            let sidebar_inner_w = ui.available_width().min(theme::SIDEBAR_W - 16.0);
             ui.set_min_width(sidebar_inner_w);
             ui.set_max_width(sidebar_inner_w);
 
@@ -530,8 +530,9 @@ pub fn render_sidebar(
                 ui.add_space(8.0);
             }
 
-            // Official Zalo PC Search Pill + Add Friend & Create Group icon buttons
+            // Official Zalo PC 26.12.10 Search Input (`32px` height, `5px` radius, `16px` outer inset) + Add Friend & Group icons
             ui.horizontal(|ui| {
+                ui.add_space(8.0);
                 let search_focused_id = egui::Id::new("zalo_sidebar_search_focused");
                 let was_focused =
                     ctx.data(|d| d.get_temp::<bool>(search_focused_id).unwrap_or(false));
@@ -542,12 +543,17 @@ pub fn render_sidebar(
                     } else {
                         egui::Stroke::NONE
                     })
-                    .corner_radius(15.0)
-                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
-                        let search_w = (sidebar_inner_w - 94.0).max(100.0);
+                        ui.spacing_mut().interact_size.y = 22.0;
+                        // Reserve inset (8) + item_spacing (3*8=24) + inner padding (20) + 2 icon buttons (60) + safety (4) = 116px.
+                        let search_w = (sidebar_inner_w - 116.0).max(100.0);
                         ui.set_width(search_w);
-                        ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(search_w, theme::SEARCH_INPUT_H - 8.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
                             let (icon_r, _) = ui.allocate_exact_size(
                                 egui::vec2(14.0, 14.0),
                                 egui::Sense::hover(),
@@ -567,6 +573,7 @@ pub fn render_sidebar(
                             let search_resp = ui.add(
                                 egui::TextEdit::singleline(&mut state.conv_search)
                                     .frame(false)
+                                    .font(egui::FontId::proportional(14.0))
                                     .hint_text("Tìm kiếm")
                                     .desired_width((ui.available_width() - clear_reserve).max(56.0)),
                             );
@@ -605,15 +612,16 @@ pub fn render_sidebar(
                             {
                                 state.conv_search.clear();
                             }
-                        });
+                            },
+                        );
                     });
 
                 if icons::icon_button(
                     ui,
                     p,
                     Icon::UserPlus,
-                    16.0,
-                    egui::vec2(28.0, 28.0),
+                    18.0,
+                    egui::vec2(30.0, 30.0),
                     p.subtext,
                     false,
                     "Tìm & kết bạn qua số điện thoại",
@@ -626,8 +634,8 @@ pub fn render_sidebar(
                     ui,
                     p,
                     Icon::UsersPlus,
-                    16.0,
-                    egui::vec2(28.0, 28.0),
+                    18.0,
+                    egui::vec2(30.0, 30.0),
                     p.subtext,
                     false,
                     "Tạo nhóm trò chuyện mới",
@@ -638,7 +646,7 @@ pub fn render_sidebar(
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(10.0);
 
             let q_trimmed = state.conv_search.trim().to_string();
             let q_folded = theme::fold_vietnamese_ascii(&q_trimmed);
@@ -797,6 +805,19 @@ pub fn render_sidebar(
                             "Tùy chọn hiển thị, Lưu trữ & Đồng bộ",
                         );
                         egui::Popup::menu(&more_resp).show(|ui| {
+                            if sctx.priority_other_split {
+                                let unread_lbl = if state.conv_unread_only {
+                                    "✓ Chỉ hiện chưa đọc"
+                                } else {
+                                    "Chỉ hiện chưa đọc"
+                                };
+                                if ui.button(unread_lbl).clicked() {
+                                    state.conv_unread_only = !state.conv_unread_only;
+                                    state.conv_filter = ConvFilter::Priority;
+                                    state.stranger_folder_open = false;
+                                    ui.close();
+                                }
+                            }
                             if ui.button("Đánh dấu đã đọc").clicked() {
                                 actions.push(SidebarAction::MarkAllRead);
                                 ui.close();
@@ -874,7 +895,7 @@ pub fn render_sidebar(
                             ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
                             ui.menu_button(
                                 egui::RichText::new(lbl_text)
-                                    .size(12.2)
+                                    .size(14.0)
                                     .color(if active_label_count > 0 {
                                         p.primary
                                     } else {
@@ -951,19 +972,17 @@ pub fn render_sidebar(
                                 },
                             );
                         });
-                        if sctx.priority_other_split
-                            && theme::pill_tab(
-                                ui,
-                                p,
-                                state.conv_unread_only && !state.stranger_folder_open,
-                                "Chưa đọc",
-                            )
-                            .on_hover_text("Lọc nhanh hội thoại chưa đọc")
-                            .clicked()
-                        {
-                            state.conv_unread_only = !state.conv_unread_only;
-                            state.conv_filter = ConvFilter::Priority;
-                            state.stranger_folder_open = false;
+                        // Move quick unread filter into the `•••` menu when Priority/Other split is on,
+                        // matching Zalo PC 26.12.10's clean `Tất cả/Ưu tiên | ... | Phân loại ▾ | •••` bar.
+                        if sctx.priority_other_split {
+                            if state.conv_unread_only && !state.stranger_folder_open {
+                                if theme::pill_tab(ui, p, true, "Chưa đọc ×")
+                                    .on_hover_text("Bỏ lọc chưa đọc")
+                                    .clicked()
+                                {
+                                    state.conv_unread_only = false;
+                                }
+                            }
                         }
                     });
                 });
@@ -1107,7 +1126,7 @@ pub fn render_sidebar(
                                         ui.painter().circle_filled(
                                             av_r.center(),
                                             theme::AVATAR_L * 0.5,
-                                            egui::Color32::from_rgb(27, 116, 228),
+                                            p.nav_blue,
                                         );
                                         icons::paint_icon(
                                             ui.painter(),
@@ -1132,7 +1151,7 @@ pub fn render_sidebar(
                                                                     latest_ts, now_ms, today,
                                                                 ),
                                                             )
-                                                            .size(11.0),
+                                                            .size(11.5),
                                                         );
                                                         ui.with_layout(
                                                             egui::Layout::left_to_right(
@@ -1147,7 +1166,7 @@ pub fn render_sidebar(
                                                                         egui::RichText::new(
                                                                             "Tin nhắn từ người lạ",
                                                                         )
-                                                                        .size(14.0)
+                                                                        .size(15.5)
                                                                         .color(p.text),
                                                                     )
                                                                     .truncate(),
@@ -1181,7 +1200,7 @@ pub fn render_sidebar(
                                                                         egui::RichText::new(
                                                                             format!("Chưa có trong danh bạ ({count})"),
                                                                         )
-                                                                        .size(12.3)
+                                                                        .size(13.5)
                                                                         .color(p.subtext),
                                                                     )
                                                                     .truncate(),
@@ -1421,21 +1440,13 @@ pub fn render_sidebar(
                                             paths: dropped_file_paths.clone(),
                                         });
                                     }
-                                    if is_active {
-                                        let accent = egui::Rect::from_min_size(
-                                            egui::pos2(row_rect.left() + 1.0, row_rect.top() + 8.0),
-                                            egui::vec2(3.0, (row_rect.height() - 16.0).max(12.0)),
-                                        );
-                                        ui.painter().rect_filled(accent, 1.5, p.primary);
-                                    }
-
-                                    let inner = row_rect.shrink2(egui::vec2(8.0, 11.0));
+                                    let inner = row_rect.shrink2(egui::vec2(8.0, 12.0));
                                     ui.scope_builder(
                                         egui::UiBuilder::new().max_rect(inner),
                                         |ui| {
                                             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
                                             ui.spacing_mut().interact_size.y = 18.0;
-                                            ui.spacing_mut().item_spacing = egui::vec2(10.0, 4.0);
+                                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 4.0);
                                             ui.horizontal(|ui| {
                                                 if c.thread_type == 1 {
                                                     theme::draw_group_avatar(
@@ -1546,7 +1557,7 @@ pub fn render_sidebar(
                                                                             );
                                                                         }
                                                                         let name_rt = egui::RichText::new(conv_disp)
-                                                                            .size(14.0)
+                                                                            .size(15.5)
                                                                             .color(p.text);
                                                                         ui.add(
                                                                             egui::Label::new(
@@ -1641,7 +1652,7 @@ pub fn render_sidebar(
                                                                             ui.add(
                                                                                 egui::Label::new(
                                                                                     egui::RichText::new("Đang soạn tin...")
-                                                                                        .size(12.3)
+                                                                                        .size(13.5)
                                                                                         .italics()
                                                                                         .color(p.primary),
                                                                                 )
@@ -1658,7 +1669,7 @@ pub fn render_sidebar(
                                                                                 ui.add(
                                                                                     egui::Label::new(
                                                                                         egui::RichText::new(draft)
-                                                                                            .size(12.3)
+                                                                                            .size(13.5)
                                                                                             .color(p.subtext),
                                                                                     )
                                                                                     .truncate()
@@ -1693,7 +1704,7 @@ pub fn render_sidebar(
                                                                                     ui.add(
                                                                                         egui::Label::new(
                                                                                             egui::RichText::new(preview_txt)
-                                                                                                .size(12.3)
+                                                                                                .size(13.5)
                                                                                                 .color(if c.unread_count > 0 { p.text } else { p.subtext }),
                                                                                         )
                                                                                         .truncate()
@@ -1704,7 +1715,7 @@ pub fn render_sidebar(
                                                                                 ui.add(
                                                                                     egui::Label::new(
                                                                                         egui::RichText::new(preview_txt)
-                                                                                            .size(12.3)
+                                                                                            .size(13.5)
                                                                                             .color(if c.unread_count > 0 { p.text } else { p.subtext }),
                                                                                     )
                                                                                     .truncate()

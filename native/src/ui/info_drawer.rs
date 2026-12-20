@@ -307,22 +307,32 @@ pub fn render_info_drawer(
                         }
                     });
                 } else {
-                    ui.add_space(26.0);
-                    ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                        ui.label(
-                            egui::RichText::new("Thông tin hội thoại")
-                                .strong()
-                                .size(15.0)
-                                .color(p.text),
-                        );
-                    });
+                    let info_title = if conv.thread_type == 1 {
+                        "Thông tin nhóm"
+                    } else {
+                        "Thông tin hội thoại"
+                    };
+                    let close_btn_w = 26.0;
+                    ui.add_space(close_btn_w);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2((ui.available_width() - close_btn_w - 8.0).max(40.0), 32.0),
+                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(info_title)
+                                    .strong()
+                                    .size(18.0)
+                                    .color(p.text),
+                            );
+                        },
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::icon_button(
                             ui,
                             p,
                             Icon::Close,
                             14.0,
-                            egui::vec2(26.0, 26.0),
+                            egui::vec2(close_btn_w, 26.0),
                             p.subtext,
                             false,
                             "Đóng bảng thông tin",

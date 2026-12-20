@@ -34,6 +34,7 @@ pub fn render_create_group_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(theme::modal_window_frame(ctx, p))
         .default_width(390.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {

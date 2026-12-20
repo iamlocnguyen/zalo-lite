@@ -120,6 +120,9 @@ impl MediaWorkerPool {
         let img_queue = Arc::new(PriorityQueue::<(u64, String)>::new(MAX_PENDING_IMAGES));
         let avatar_queue = Arc::new(PriorityQueue::<String>::new(MAX_PENDING_AVATARS));
         let decode_gate = Arc::new(Mutex::new(()));
+        // Keep a separate gate for tiny 64x64 avatars so sidebar/header avatars never stall
+        // behind multi-megapixel inline photos or animated GIF frame decodes.
+        let avatar_decode_gate = Arc::new(Mutex::new(()));
 
         for _ in 0..IMAGE_WORKERS {
             let q = Arc::clone(&img_queue);
@@ -239,7 +242,7 @@ impl MediaWorkerPool {
 
         for _ in 0..AVATAR_WORKERS {
             let q = Arc::clone(&avatar_queue);
-            let gate = Arc::clone(&decode_gate);
+            let gate = Arc::clone(&avatar_decode_gate);
             let av_api = api.clone();
             let av_tx = tx.clone();
             let av_ctx = egui_ctx.clone();

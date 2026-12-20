@@ -326,9 +326,12 @@ pub struct DecodedVideoFrame {
 }
 
 /// Pure Windows Media Foundation video frame reader for local MP4 files.
+///
+/// Field declaration order is load-bearing: `reader` MUST be dropped before `_api`
+/// so `IMFSourceReader::Release` executes prior to `MFShutdown()` and `FreeLibrary()`.
 pub struct VideoFrameDecoder {
-    _api: MfApi,
     reader: ComPtr,
+    _api: MfApi,
     src_width: usize,
     src_height: usize,
     stride: i32,
@@ -346,136 +349,113 @@ impl VideoFrameDecoder {
             let co_hr = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             let com_inited = co_hr == 0 || co_hr == 1;
 
-            let api = match MfApi::load() {
-                Ok(a) => a,
-                Err(e) => {
-                    if com_inited {
-                        CoUninitialize();
+            // Isolate MF setup inside a closure so every `ComPtr` and `MfApi` drops
+            // before `CoUninitialize()` runs on error paths.
+            let init_res = (|| -> Result<Self, String> {
+                let api = MfApi::load()?;
+
+                let mut attrs_raw: *mut c_void = null_mut();
+                let hr = (api.create_attributes)(&mut attrs_raw, 1);
+                if hr < 0 || attrs_raw.is_null() {
+                    return Err(format!("MFCreateAttributes thất bại (0x{hr:08X})."));
+                }
+                let attrs = ComPtr(attrs_raw);
+                let attrs_vtbl = attrs.vtbl::<IMFAttributesVtbl>();
+                let _ =
+                    (attrs_vtbl.set_uint32)(attrs.0, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+
+                let wide_path: Vec<u16> = path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let mut reader_raw: *mut c_void = null_mut();
+                let hr = (api.create_source_reader_from_url)(
+                    wide_path.as_ptr(),
+                    attrs.0,
+                    &mut reader_raw,
+                );
+                if hr < 0 || reader_raw.is_null() {
+                    return Err(format!("Không mở được luồng video (0x{hr:08X})."));
+                }
+                let reader = ComPtr(reader_raw);
+                let reader_vtbl = reader.vtbl::<IMFSourceReaderVtbl>();
+
+                let mut mt_raw: *mut c_void = null_mut();
+                let hr = (api.create_media_type)(&mut mt_raw);
+                if hr < 0 || mt_raw.is_null() {
+                    return Err(format!("MFCreateMediaType thất bại (0x{hr:08X})."));
+                }
+                let mt = ComPtr(mt_raw);
+                let mt_vtbl = mt.vtbl::<IMFAttributesVtbl>();
+                let _ = (mt_vtbl.set_guid)(mt.0, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
+                let _ = (mt_vtbl.set_guid)(mt.0, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_RGB32);
+
+                let hr = (reader_vtbl.set_current_media_type)(
+                    reader.0,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    null_mut(),
+                    mt.0,
+                );
+                if hr < 0 {
+                    return Err(format!("Không cấu hình được giải mã RGB32 (0x{hr:08X})."));
+                }
+
+                let mut cur_mt_raw: *mut c_void = null_mut();
+                let hr = (reader_vtbl.get_current_media_type)(
+                    reader.0,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    &mut cur_mt_raw,
+                );
+                if hr < 0 || cur_mt_raw.is_null() {
+                    return Err("Không đọc được kích thước khung hình video.".to_string());
+                }
+                let cur_mt = ComPtr(cur_mt_raw);
+                let cur_vtbl = cur_mt.vtbl::<IMFAttributesVtbl>();
+                let mut frame_size: u64 = 0;
+                if (cur_vtbl.get_uint64)(cur_mt.0, &MF_MT_FRAME_SIZE, &mut frame_size) < 0 {
+                    return Err("Video không có kích thước khung hình hợp lệ.".to_string());
+                }
+                let src_width = ((frame_size >> 32) & 0xFFFF_FFFF) as usize;
+                let src_height = (frame_size & 0xFFFF_FFFF) as usize;
+                if src_width == 0 || src_height == 0 || src_width > 7680 || src_height > 4320 {
+                    return Err("Kích thước video vượt quá giới hạn hỗ trợ.".to_string());
+                }
+
+                let mut stride_u32: u32 = (src_width * 4) as u32;
+                let _ = (cur_vtbl.get_uint32)(cur_mt.0, &MF_MT_DEFAULT_STRIDE, &mut stride_u32);
+                let stride = stride_u32 as i32;
+
+                let mut dur_var = PropVariant::default();
+                let mut duration_ms = 0u64;
+                if (reader_vtbl.get_presentation_attribute)(
+                    reader.0,
+                    MF_SOURCE_READER_MEDIASOURCE,
+                    &MF_PD_DURATION,
+                    &mut dur_var,
+                ) >= 0
+                {
+                    if dur_var.vt == 21 || dur_var.vt == 20 {
+                        duration_ms = dur_var.data[0] / 10_000;
                     }
-                    return Err(e);
+                    let _ = PropVariantClear(&mut dur_var);
                 }
-            };
 
-            let mut attrs_raw: *mut c_void = null_mut();
-            let hr = (api.create_attributes)(&mut attrs_raw, 1);
-            if hr < 0 || attrs_raw.is_null() {
-                if com_inited {
-                    CoUninitialize();
-                }
-                return Err(format!("MFCreateAttributes thất bại (0x{hr:08X})."));
-            }
-            let attrs = ComPtr(attrs_raw);
-            let attrs_vtbl = attrs.vtbl::<IMFAttributesVtbl>();
-            let _ = (attrs_vtbl.set_uint32)(attrs.0, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+                Ok(Self {
+                    reader,
+                    _api: api,
+                    src_width,
+                    src_height,
+                    stride,
+                    duration_ms,
+                    com_inited,
+                })
+            })();
 
-            let wide_path: Vec<u16> = path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut reader_raw: *mut c_void = null_mut();
-            let hr = (api.create_source_reader_from_url)(wide_path.as_ptr(), attrs.0, &mut reader_raw);
-            if hr < 0 || reader_raw.is_null() {
-                if com_inited {
-                    CoUninitialize();
-                }
-                return Err(format!("Không mở được luồng video (0x{hr:08X})."));
+            if init_res.is_err() && com_inited {
+                CoUninitialize();
             }
-            let reader = ComPtr(reader_raw);
-            let reader_vtbl = reader.vtbl::<IMFSourceReaderVtbl>();
-
-            let mut mt_raw: *mut c_void = null_mut();
-            let hr = (api.create_media_type)(&mut mt_raw);
-            if hr < 0 || mt_raw.is_null() {
-                drop(reader);
-                if com_inited {
-                    CoUninitialize();
-                }
-                return Err(format!("MFCreateMediaType thất bại (0x{hr:08X})."));
-            }
-            let mt = ComPtr(mt_raw);
-            let mt_vtbl = mt.vtbl::<IMFAttributesVtbl>();
-            let _ = (mt_vtbl.set_guid)(mt.0, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
-            let _ = (mt_vtbl.set_guid)(mt.0, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_RGB32);
-
-            let hr = (reader_vtbl.set_current_media_type)(
-                reader.0,
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-                null_mut(),
-                mt.0,
-            );
-            if hr < 0 {
-                drop(mt);
-                drop(reader);
-                if com_inited {
-                    CoUninitialize();
-                }
-                return Err(format!("Không cấu hình được giải mã RGB32 (0x{hr:08X})."));
-            }
-
-            let mut cur_mt_raw: *mut c_void = null_mut();
-            let hr = (reader_vtbl.get_current_media_type)(
-                reader.0,
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-                &mut cur_mt_raw,
-            );
-            if hr < 0 || cur_mt_raw.is_null() {
-                drop(reader);
-                if com_inited {
-                    CoUninitialize();
-                }
-                return Err("Không đọc được kích thước khung hình video.".to_string());
-            }
-            let cur_mt = ComPtr(cur_mt_raw);
-            let cur_vtbl = cur_mt.vtbl::<IMFAttributesVtbl>();
-            let mut frame_size: u64 = 0;
-            if (cur_vtbl.get_uint64)(cur_mt.0, &MF_MT_FRAME_SIZE, &mut frame_size) < 0 {
-                drop(cur_mt);
-                drop(reader);
-                if com_inited {
-                    CoUninitialize();
-                }
-                return Err("Video không có kích thước khung hình hợp lệ.".to_string());
-            }
-            let src_width = ((frame_size >> 32) & 0xFFFF_FFFF) as usize;
-            let src_height = (frame_size & 0xFFFF_FFFF) as usize;
-            if src_width == 0 || src_height == 0 || src_width > 7680 || src_height > 4320 {
-                drop(cur_mt);
-                drop(reader);
-                if com_inited {
-                    CoUninitialize();
-                }
-                return Err("Kích thước video vượt quá giới hạn hỗ trợ.".to_string());
-            }
-
-            let mut stride_u32: u32 = (src_width * 4) as u32;
-            let _ = (cur_vtbl.get_uint32)(cur_mt.0, &MF_MT_DEFAULT_STRIDE, &mut stride_u32);
-            let stride = stride_u32 as i32;
-
-            let mut dur_var = PropVariant::default();
-            let mut duration_ms = 0u64;
-            if (reader_vtbl.get_presentation_attribute)(
-                reader.0,
-                MF_SOURCE_READER_MEDIASOURCE,
-                &MF_PD_DURATION,
-                &mut dur_var,
-            ) >= 0
-            {
-                if dur_var.vt == 21 || dur_var.vt == 20 {
-                    duration_ms = dur_var.data[0] / 10_000;
-                }
-                let _ = PropVariantClear(&mut dur_var);
-            }
-
-            Ok(Self {
-                _api: api,
-                reader,
-                src_width,
-                src_height,
-                stride,
-                duration_ms,
-                com_inited,
-            })
+            init_res
         }
     }
 

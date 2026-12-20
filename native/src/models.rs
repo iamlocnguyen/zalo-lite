@@ -788,6 +788,11 @@ pub enum UiEvent {
         message: ChatMessage,
         live: bool,
     },
+    /// Batched backfill messages committed in a single SQLite transaction to avoid O(N^2) UI sorts.
+    IncomingMessagesBatch {
+        messages: Vec<ChatMessage>,
+        live: bool,
+    },
     Undo {
         global_msg_id: String,
     },
@@ -931,6 +936,12 @@ pub enum UiEvent {
     },
     PhoneFound(FoundUser),
     ContactsSynced,
+    /// Emitted when a `cmd 601` control frame reports To-Do changes without requiring full contact reload.
+    TodoChanged,
+    /// Emitted when a `cmd 601` control frame reports conversation label changes.
+    LabelsChanged,
+    /// Emitted when a `cmd 601` control frame reports quick-message template changes.
+    QuickMessagesChanged,
     ConversationRead {
         thread_type: i32,
         thread_id: String,

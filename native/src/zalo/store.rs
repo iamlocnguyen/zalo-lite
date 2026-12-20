@@ -131,9 +131,6 @@ impl ChatStore {
                 PRIMARY KEY (account_id, thread_type, thread_id)
             );
 
-            CREATE INDEX IF NOT EXISTS ix_conversations_sort
-                ON conversations(account_id, last_message_ts DESC, name ASC);
-
             CREATE TABLE IF NOT EXISTS messages (
                 account_id TEXT NOT NULL,
                 thread_type INTEGER NOT NULL,
@@ -153,9 +150,6 @@ impl ChatStore {
                 raw_json TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY (account_id, thread_type, thread_id, msg_id)
             );
-
-            CREATE INDEX IF NOT EXISTS ix_messages_thread_ts
-                ON messages(account_id, thread_type, thread_id, ts DESC);
 
             CREATE INDEX IF NOT EXISTS ix_messages_msgid
                 ON messages(account_id, msg_id);
@@ -547,14 +541,24 @@ impl ChatStore {
         }
 
         let _ = self.conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS ix_conversations_pinned_sort
+            "DROP INDEX IF EXISTS ix_messages_thread_ts;
+             DROP INDEX IF EXISTS ix_conversations_sort;
+             CREATE INDEX IF NOT EXISTS ix_conversations_pinned_sort
                 ON conversations(account_id, pinned DESC, last_message_ts DESC, name ASC);
+             CREATE INDEX IF NOT EXISTS ix_messages_thread_ts_len
+                ON messages(account_id, thread_type, thread_id, ts DESC, length(msg_id) DESC, msg_id DESC);
+             CREATE INDEX IF NOT EXISTS ix_messages_account_ts
+                ON messages(account_id, ts DESC);
              CREATE INDEX IF NOT EXISTS ix_messages_media_url
                 ON messages(account_id, url, ts DESC) WHERE url != '';
              CREATE INDEX IF NOT EXISTS ix_messages_media_thumb
                 ON messages(account_id, thumb, ts DESC) WHERE thumb != '';
              CREATE INDEX IF NOT EXISTS ix_messages_shared_media
-                ON messages(account_id, thread_type, thread_id, kind, ts DESC) WHERE deleted = 0;",
+                ON messages(account_id, thread_type, thread_id, kind, ts DESC) WHERE deleted = 0;
+             CREATE INDEX IF NOT EXISTS ix_group_members_user
+                ON group_members(account_id, user_id, group_id);
+             CREATE INDEX IF NOT EXISTS ix_group_members_av
+                ON group_members(account_id, group_id, user_id, avatar_url) WHERE avatar_url LIKE 'https://%';",
         );
         self.fts_enabled = self
             .conn
@@ -1870,31 +1874,58 @@ impl ChatStore {
     /// Lists conversations for `account_id`, optionally filtered by case-insensitive `query`.
     pub fn list_conversations(&self, account_id: &str, query: &str) -> Result<Vec<Conversation>, String> {
         let q = query.trim();
-        let like = format!("%{q}%");
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
-                        last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
-                        is_friend, resolve_status,
-                        last_delivered_ts, last_seen_ts, last_seen_uids, is_oa, hidden
-                 FROM conversations
-                 WHERE account_id = ?1
-                   AND (?2 = '' OR name LIKE ?3 OR thread_id LIKE ?3 OR last_message_preview LIKE ?3)
-                 ORDER BY pinned DESC, last_message_ts DESC, name ASC
-                 LIMIT 5000",
-            )
-            .map_err(|e| format!("Prepare list_conversations failed: {e}"))?;
-
-        let rows = stmt
-            .query_map(params![account_id, q, like], map_conversation_row)
-            .map_err(|e| format!("Query list_conversations failed: {e}"))?;
-
         let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(|e| format!("Read conversation row failed: {e}"))?);
+        if q.is_empty() {
+            // Fast path without `OR ... LIKE` lets SQLite stream straight from
+            // `ix_conversations_pinned_sort` with zero temp B-tree sort.
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
+                            last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
+                            is_friend, resolve_status,
+                            last_delivered_ts, last_seen_ts, last_seen_uids, is_oa, hidden
+                     FROM conversations
+                     WHERE account_id = ?1
+                     ORDER BY pinned DESC, last_message_ts DESC, name ASC
+                     LIMIT 5000",
+                )
+                .map_err(|e| format!("Prepare list_conversations failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![account_id], map_conversation_row)
+                .map_err(|e| format!("Query list_conversations failed: {e}"))?;
+            for item in rows {
+                out.push(item.map_err(|e| format!("Read conversation row failed: {e}"))?);
+            }
+        } else {
+            let like = format!("%{q}%");
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT thread_type, thread_id, name, avatar_url, last_message_preview,
+                            last_message_ts, unread_count, pinned, muted, archived, auto_delete_ms,
+                            is_friend, resolve_status,
+                            last_delivered_ts, last_seen_ts, last_seen_uids, is_oa, hidden
+                     FROM conversations
+                     WHERE account_id = ?1
+                       AND (name LIKE ?2 OR thread_id LIKE ?2 OR last_message_preview LIKE ?2)
+                     ORDER BY pinned DESC, last_message_ts DESC, name ASC
+                     LIMIT 5000",
+                )
+                .map_err(|e| format!("Prepare list_conversations(filter) failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![account_id, like], map_conversation_row)
+                .map_err(|e| format!("Query list_conversations(filter) failed: {e}"))?;
+            for item in rows {
+                out.push(item.map_err(|e| format!("Read conversation row failed: {e}"))?);
+            }
         }
-        // Always include the user's personal Cloud row when present even if >500 conversations exist.
+        // Always include the user's personal Cloud row when present even if >5000 conversations exist.
+        let like = if q.is_empty() {
+            String::new()
+        } else {
+            format!("%{q}%")
+        };
         if !account_id.trim().is_empty()
             && !out
                 .iter()
@@ -2417,16 +2448,24 @@ impl ChatStore {
             .map_err(|e| format!("get_latest_message failed: {e}"))
     }
 
-    /// Marks a message as recalled (`deleted = 1`) and refreshes the conversation's sidebar
-    /// `last_message_preview` when the recalled message is the latest message in its thread.
+    /// Marks a message as recalled (`deleted = 1`), clears cached attachments/quotes/raw payload
+    /// and orphaned reactions, and refreshes the conversation's sidebar `last_message_preview`
+    /// when the recalled message is the latest message in its thread.
     pub fn mark_message_deleted(&self, account_id: &str, msg_id: &str) -> Result<(), String> {
         self.conn
             .execute(
-                "UPDATE messages SET deleted = 1, text = 'Tin nhắn đã được thu hồi', url = '', thumb = '', search_folded = ''
+                "UPDATE messages
+                 SET deleted = 1, text = 'Tin nhắn đã được thu hồi', url = '', thumb = '',
+                     file_name = '', quote_json = '', attachments_json = '[]', raw_json = '{}',
+                     search_folded = ''
                  WHERE account_id = ?1 AND msg_id = ?2",
                 params![account_id, msg_id],
             )
             .map_err(|e| format!("mark_message_deleted failed: {e}"))?;
+        let _ = self.conn.execute(
+            "DELETE FROM message_reactions WHERE account_id = ?1 AND msg_id = ?2",
+            params![account_id, msg_id],
+        );
 
         if let Ok(Some((thread_type, thread_id, sender_name, is_self))) = self
             .conn
@@ -2450,7 +2489,7 @@ impl ChatStore {
                 .query_row(
                     "SELECT msg_id FROM messages
                      WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
-                     ORDER BY ts DESC LIMIT 1",
+                     ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC LIMIT 1",
                     params![account_id, thread_type, &thread_id],
                     |row| row.get(0),
                 )
@@ -2474,19 +2513,97 @@ impl ChatStore {
         Ok(())
     }
 
-    /// Permanently removes a message from local SQLite only.
+    /// Permanently removes a message from local SQLite only, cleans orphaned reactions, and
+    /// recomputes the conversation's sidebar preview when the deleted message was the latest one.
     pub fn delete_message_local(&self, account_id: &str, thread_type: i32, thread_id: &str, msg_id: &str) -> Result<(), String> {
+        let was_latest: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT msg_id FROM messages
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                 ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC LIMIT 1",
+                params![account_id, thread_type, thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
         self.conn
             .execute(
                 "DELETE FROM messages WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 AND msg_id = ?4",
                 params![account_id, thread_type, thread_id, msg_id],
             )
             .map_err(|e| format!("delete_message_local failed: {e}"))?;
+        let _ = self.conn.execute(
+            "DELETE FROM message_reactions WHERE account_id = ?1 AND msg_id = ?2",
+            params![account_id, msg_id],
+        );
+        if was_latest.as_deref() == Some(msg_id) {
+            let next_latest: Option<(i64, String, String, bool, String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT ts, sender_name, text, is_self, kind, file_name FROM messages
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+                     ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC LIMIT 1",
+                    params![account_id, thread_type, thread_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1).unwrap_or_default(),
+                            row.get::<_, String>(2).unwrap_or_default(),
+                            row.get::<_, i64>(3).unwrap_or(0) != 0,
+                            row.get::<_, String>(4).unwrap_or_default(),
+                            row.get::<_, String>(5).unwrap_or_default(),
+                        ))
+                    },
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some((ts, sender, text, is_self, kind, fname)) = next_latest {
+                let base = if !text.trim().is_empty() {
+                    text
+                } else if !fname.trim().is_empty() {
+                    format!("[Tệp] {fname}")
+                } else {
+                    match kind.as_str() {
+                        "image" => "[Hình ảnh]".to_string(),
+                        "sticker" => "[Sticker]".to_string(),
+                        "gif" => "[GIF]".to_string(),
+                        "video" => "[Video]".to_string(),
+                        "voice" => "[Tin nhắn thoại]".to_string(),
+                        "location" => "[Vị trí]".to_string(),
+                        "card" => "[Danh thiếp]".to_string(),
+                        _ => "[Tin nhắn]".to_string(),
+                    }
+                };
+                let preview = format_conversation_preview(thread_type, is_self, &sender, &base);
+                let _ = self.conn.execute(
+                    "UPDATE conversations SET last_message_ts = ?1, last_message_preview = ?2
+                     WHERE account_id = ?3 AND thread_type = ?4 AND thread_id = ?5",
+                    params![ts, preview, account_id, thread_type, thread_id],
+                );
+            } else {
+                let _ = self.conn.execute(
+                    "UPDATE conversations SET last_message_preview = ''
+                     WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
+                    params![account_id, thread_type, thread_id],
+                );
+            }
+        }
         Ok(())
     }
 
-    /// Clears all local messages for a conversation.
+    /// Clears all local messages and associated reactions for a conversation.
     pub fn delete_conversation_history_local(&self, account_id: &str, thread_type: i32, thread_id: &str) -> Result<(), String> {
+        let _ = self.conn.execute(
+            "DELETE FROM message_reactions
+             WHERE account_id = ?1 AND msg_id IN (
+                 SELECT msg_id FROM messages
+                 WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
+             )",
+            params![account_id, thread_type, thread_id],
+        );
         self.conn
             .execute(
                 "DELETE FROM messages WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3",
@@ -2718,6 +2835,18 @@ impl ChatStore {
         Ok(())
     }
 
+    /// Reads the persisted auto-delete TTL in milliseconds for a conversation (`0` when disabled).
+    pub fn get_conversation_auto_delete(&self, account_id: &str, thread_type: i32, thread_id: &str) -> i64 {
+        self.conn
+            .query_row(
+                "SELECT auto_delete_ms FROM conversations WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3 LIMIT 1",
+                params![account_id, thread_type, thread_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0)
+    }
+
     /// Updates the display name of a conversation locally (e.g. after group rename or friend alias).
     pub fn rename_conversation(&self, account_id: &str, thread_type: i32, thread_id: &str, name: &str) -> Result<(), String> {
         self.conn
@@ -2935,7 +3064,7 @@ impl ChatStore {
         drop(stmt);
         self.conn
             .execute(
-                "UPDATE conversations SET unread_count = 0 WHERE account_id = ?1 AND unread_count > 0",
+                "UPDATE conversations SET unread_count = 0 WHERE account_id = ?1 AND unread_count > 0 AND archived = 0",
                 params![account_id],
             )
             .map_err(|e| format!("Update mark_all_read failed: {e}"))?;

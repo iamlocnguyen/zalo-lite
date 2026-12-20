@@ -208,8 +208,9 @@ impl ApiClient {
     }
 
     /// Sends a text message with Zalo `urgency` (`0` normal, `1` Important, `2` Urgent)
-    /// without emitting `UiEvent::IncomingMessage`.
-    pub fn send_text_with_urgency(
+    /// and an explicit wire `client_id` so WebSocket self echoes match 1:1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_text_with_client_id(
         &self,
         thread_type: i32,
         thread_id: &str,
@@ -217,14 +218,16 @@ impl ApiClient {
         mentions: &[MentionSpan],
         quote_msg_id: Option<&str>,
         urgency: i32,
+        explicit_client_id: Option<i64>,
     ) -> Result<ChatMessage, String> {
-        self.engine.send_text_with_urgency_quiet(
+        self.engine.send_text_with_urgency_quiet_with_client_id(
             thread_type,
             thread_id,
             text,
             mentions,
             quote_msg_id,
             urgency,
+            explicit_client_id,
         )
     }
 

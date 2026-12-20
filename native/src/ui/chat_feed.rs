@@ -394,48 +394,9 @@ pub fn compute_group_meta(messages: &[ChatMessage]) -> Vec<MessageGroupMeta> {
     out
 }
 
-/// Computes asymmetric Zalo PC corner radii (`8px` / `4px`) for grouped message bubbles.
-pub fn bubble_rounding(pos: BubblePos, is_self: bool) -> egui::CornerRadius {
-    let (lg, sm) = (8u8, 4u8);
-    match (pos, is_self) {
-        (BubblePos::Single, _) => egui::CornerRadius::same(lg),
-        (BubblePos::First, true) => egui::CornerRadius {
-            nw: lg,
-            ne: lg,
-            sw: lg,
-            se: sm,
-        },
-        (BubblePos::Middle, true) => egui::CornerRadius {
-            nw: lg,
-            ne: sm,
-            sw: lg,
-            se: sm,
-        },
-        (BubblePos::Last, true) => egui::CornerRadius {
-            nw: lg,
-            ne: sm,
-            sw: lg,
-            se: lg,
-        },
-        (BubblePos::First, false) => egui::CornerRadius {
-            nw: lg,
-            ne: lg,
-            sw: sm,
-            se: lg,
-        },
-        (BubblePos::Middle, false) => egui::CornerRadius {
-            nw: sm,
-            ne: lg,
-            sw: sm,
-            se: lg,
-        },
-        (BubblePos::Last, false) => egui::CornerRadius {
-            nw: sm,
-            ne: lg,
-            sw: lg,
-            se: lg,
-        },
-    }
+/// Computes Zalo PC 26.12.10 bubble corner radius (uniform `8px` verified from live screenshots).
+pub fn bubble_rounding(_pos: BubblePos, _is_self: bool) -> egui::CornerRadius {
+    egui::CornerRadius::same(8)
 }
 
 /// Returns `(emoji_icon, vietnamese_label)` for a Zalo reaction code.
@@ -929,7 +890,7 @@ fn render_inline_segment(
                     .text_styles
                     .get(&egui::TextStyle::Body)
                     .map(|f| f.size)
-                    .unwrap_or(13.8);
+                    .unwrap_or(15.8);
                 let em_pts = (body_sz * 1.19).clamp(13.5, 22.0);
                 let render_px = ((em_pts * ui.ctx().pixels_per_point()).round() as u16).clamp(18, 48);
                 if let Some(tex) = crate::ui::color_emoji::emoji_texture(ui.ctx(), cluster, render_px) {
@@ -982,7 +943,7 @@ fn render_inline_text_only(
         .text_styles
         .get(&egui::TextStyle::Body)
         .map(|f| f.size)
-        .unwrap_or(13.8);
+        .unwrap_or(15.8);
     let body_font = egui::FontId::proportional(body_sz);
     let mono_font = egui::FontId::monospace((body_sz * 0.90).max(11.0));
     let mut rest = seg;
@@ -1321,36 +1282,6 @@ pub fn compute_image_grid_cells(
     (cols, total_w, cells)
 }
 
-/// Paints a crisp 6px Zalo PC corner tail on the first bubble of each cluster.
-fn paint_bubble_tail(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    is_self: bool,
-    fill: egui::Color32,
-    border: egui::Color32,
-) {
-    let (p_top_inner, p_tip, p_bot_inner) = if is_self {
-        (
-            egui::pos2(rect.right() - 1.5, rect.top() + 5.0),
-            egui::pos2(rect.right() + 5.5, rect.top() + 5.0),
-            egui::pos2(rect.right() - 1.5, rect.top() + 13.0),
-        )
-    } else {
-        (
-            egui::pos2(rect.left() + 1.5, rect.top() + 5.0),
-            egui::pos2(rect.left() - 5.5, rect.top() + 5.0),
-            egui::pos2(rect.left() + 1.5, rect.top() + 13.0),
-        )
-    };
-    painter.add(egui::Shape::convex_polygon(
-        vec![p_top_inner, p_tip, p_bot_inner],
-        fill,
-        egui::Stroke::NONE,
-    ));
-    painter.line_segment([p_top_inner, p_tip], egui::Stroke::new(1.0_f32, border));
-    painter.line_segment([p_tip, p_bot_inner], egui::Stroke::new(1.0_f32, border));
-}
-
 /// Renders a fixed-dimension rounded skeleton box while an image/sticker thumbnail decodes.
 fn render_media_skeleton(
     ui: &mut egui::Ui,
@@ -1411,7 +1342,7 @@ pub fn render_chat_feed(
         && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     let feed_clip = ui.clip_rect();
     let feed_w = ui.available_width().max(240.0);
-    let max_bubble_w = ((feed_w - 40.0) * 0.68).clamp(240.0, 540.0);
+    let max_bubble_w = ((feed_w - 48.0) * 0.80).clamp(240.0, 720.0);
 
     ui_state.scroll_state.ensure_feed_cache(feed.messages);
     ui_state
@@ -2070,21 +2001,19 @@ pub fn render_chat_feed(
                             .fill(bubble_bg)
                             .stroke(if is_highlighted || is_batch_selected {
                                 egui::Stroke::new(1.5_f32, bubble_border)
-                            } else if p.is_dark {
-                                egui::Stroke::new(0.8_f32, bubble_border)
                             } else {
                                 egui::Stroke::NONE
                             })
                             .shadow(theme::bubble_shadow(p))
                             .corner_radius(bubble_rounding(meta.pos, m.is_self))
-                            .inner_margin(egui::Margin::symmetric(12, 9))
+                            .inner_margin(egui::Margin::same(12))
                     };
 
                     let bubble_resp = frame
                         .show(ui, |ui| {
                             ui.style_mut().text_styles.insert(
                                 egui::TextStyle::Body,
-                                egui::FontId::proportional(13.8 * font_scale),
+                                egui::FontId::proportional(15.8 * font_scale),
                             );
                             if m.is_self {
                                 ui.set_width(self_content_w);
@@ -2816,19 +2745,6 @@ pub fn render_chat_feed(
                     } else {
                         bubble_resp
                     };
-                    if !borderless_media
-                        && !m.deleted
-                        && matches!(meta.pos, BubblePos::Single | BubblePos::First)
-                        && bubble_resp.rect.height() >= 24.0
-                    {
-                        paint_bubble_tail(
-                            ui.painter(),
-                            bubble_resp.rect,
-                            m.is_self,
-                            bubble_bg,
-                            bubble_border,
-                        );
-                    }
                     bubble_rect_opt = Some(bubble_resp.rect);
 
                     // Record scroll-anchor position before/after pagination.
@@ -3298,11 +3214,7 @@ pub fn render_chat_feed(
                                             ui.painter(),
                                             rr.center(),
                                             12.5,
-                                            if standalone_img {
-                                                Icon::ThumbUp
-                                            } else {
-                                                Icon::Emoji
-                                            },
+                                            Icon::ThumbUp,
                                             if picker_open || rresp.hovered() {
                                                 p.primary
                                             } else {
@@ -3394,7 +3306,7 @@ pub fn render_chat_feed(
                                     row_cnt += 1;
                                 }
                                 if !m.msg_id.is_empty() {
-                                    row_cnt += 2; // Pin + Detail
+                                    row_cnt += 3; // Pin + To-Do + Detail
                                 }
                                 if bubble_image_url.is_some() {
                                     row_cnt += 3;
@@ -3922,7 +3834,7 @@ fn compute_self_content_width(
         let g = ui.fonts_mut(|f| {
             f.layout(
                 m.text.clone(),
-                egui::FontId::proportional(13.8 * font_scale),
+                egui::FontId::proportional(15.8 * font_scale),
                 p.text,
                 inner_max,
             )
@@ -4145,35 +4057,44 @@ fn render_inline_poll_card(
                             .inner_margin(egui::Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 ui.set_width((card_w - 24.0).max(160.0));
-                                let r = ui.available_rect_before_wrap();
+                                // Reserve a background slot before layout so the vote fraction bar
+                                // matches the exact height of wrapped poll option labels.
+                                let bar_slot = ui.painter().add(egui::Shape::Noop);
+                                let content_r = ui
+                                    .horizontal(|ui| {
+                                        let mark = if opt.voted { "✓ " } else { "" };
+                                        ui.label(
+                                            egui::RichText::new(format!("{mark}{}", opt.content))
+                                                .size(12.5)
+                                                .color(p.text),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.colored_label(
+                                                    p.subtext,
+                                                    egui::RichText::new(opt.votes.to_string())
+                                                        .size(12.0),
+                                                );
+                                            },
+                                        );
+                                    })
+                                    .response
+                                    .rect;
                                 if frac > 0.0 {
                                     let bar = egui::Rect::from_min_size(
-                                        r.min,
-                                        egui::vec2(r.width() * frac, r.height()),
+                                        content_r.min,
+                                        egui::vec2(content_r.width() * frac, content_r.height()),
                                     );
-                                    ui.painter().rect_filled(
-                                        bar,
-                                        4.0,
-                                        p.primary.gamma_multiply(0.16),
+                                    ui.painter().set(
+                                        bar_slot,
+                                        egui::Shape::rect_filled(
+                                            bar,
+                                            4.0,
+                                            p.primary.gamma_multiply(0.16),
+                                        ),
                                     );
                                 }
-                                ui.horizontal(|ui| {
-                                    let mark = if opt.voted { "✓ " } else { "" };
-                                    ui.label(
-                                        egui::RichText::new(format!("{mark}{}", opt.content))
-                                            .size(12.5)
-                                            .color(p.text),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.colored_label(
-                                                p.subtext,
-                                                egui::RichText::new(opt.votes.to_string()).size(12.0),
-                                            );
-                                        },
-                                    );
-                                });
                             })
                             .response
                             .interact(egui::Sense::click())
@@ -5000,7 +4921,8 @@ fn render_typing_indicator_pill(
                     });
                 });
         });
-    ctx.request_repaint_after(Duration::from_millis(90));
+    // 250ms cadence keeps the typing pulse visible without burning ~11 FPS of software CPU render.
+    ctx.request_repaint_after(Duration::from_millis(250));
 }
 
 /// Resolves reaction user IDs into a comma-separated display string (up to 6 names + `+N`).

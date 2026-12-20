@@ -93,6 +93,7 @@ pub fn render_peer_profile_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(theme::modal_window_frame(ctx, p))
         .default_width(396.0)
         .show(ctx, |ui| {
             ui.set_min_width(380.0);

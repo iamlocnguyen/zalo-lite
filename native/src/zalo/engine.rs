@@ -1025,15 +1025,43 @@ impl ZaloEngine {
         quote_msg_id: Option<&str>,
         urgency: i32,
     ) -> Result<ChatMessage, String> {
+        self.send_text_with_urgency_quiet_with_client_id(
+            thread_type,
+            thread_id,
+            text,
+            mentions,
+            quote_msg_id,
+            urgency,
+            None,
+        )
+    }
+
+    /// Sends a text message with an optional caller-supplied monotonic `explicit_client_id`
+    /// so optimistic UI bubbles correlate 1:1 with WebSocket self echoes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_text_with_urgency_quiet_with_client_id(
+        &self,
+        thread_type: i32,
+        thread_id: &str,
+        text: &str,
+        mentions: &[MentionSpan],
+        quote_msg_id: Option<&str>,
+        urgency: i32,
+        explicit_client_id: Option<i64>,
+    ) -> Result<ChatMessage, String> {
         let emit_incoming = false;
         let sess = self.require_session()?;
-        let quote_meta = if let Some(qid) = quote_msg_id {
+        let (quote_meta, thread_ttl_ms) = {
             let db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
-            db.get_message_by_id(&sess.uid, qid)?
-        } else {
-            None
+            let q = if let Some(qid) = quote_msg_id {
+                db.get_message_by_id(&sess.uid, qid)?
+            } else {
+                None
+            };
+            let ttl = db.get_conversation_auto_delete(&sess.uid, thread_type, thread_id);
+            (q, ttl)
         };
-        let (msg_id, cli_msg_id) = messaging::send_text_message_with_urgency(
+        let (msg_id, cli_msg_id) = messaging::send_text_message_with_options(
             &self.http,
             &sess,
             thread_type,
@@ -1042,6 +1070,8 @@ impl ZaloEngine {
             mentions,
             quote_meta.as_ref(),
             urgency,
+            thread_ttl_ms,
+            explicit_client_id,
         )?;
         let ts = chrono::Utc::now().timestamp_millis();
         let quote_info = quote_meta.map(|q| {
@@ -1069,7 +1099,7 @@ impl ZaloEngine {
             thread_type,
             thread_id: thread_id.to_string(),
             msg_id: msg_id.clone(),
-            cli_msg_id,
+            cli_msg_id: cli_msg_id.clone(),
             sender_id: sess.uid.clone(),
             sender_name: "Bạn".to_string(),
             ts,
@@ -1083,7 +1113,7 @@ impl ZaloEngine {
             quote: quote_info.clone(),
             attachments: Vec::new(),
             msg_type: "webchat".to_string(),
-            ttl: 0,
+            ttl: thread_ttl_ms,
             raw_json,
         };
         {
@@ -1107,6 +1137,7 @@ impl ZaloEngine {
             quote: quote_info,
             attachments: Vec::new(),
             reactions: Vec::new(),
+            client_msg_id: (!cli_msg_id.is_empty() && cli_msg_id != "0").then_some(cli_msg_id),
             rich: RichCardMeta {
                 urgency: if urgency == 1 || urgency == 2 { urgency } else { 0 },
                 ..Default::default()

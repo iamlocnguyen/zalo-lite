@@ -655,6 +655,8 @@ struct ZaloLiteApp {
     video_player: VideoPlayerState,
     saved_accounts: Vec<SavedAccountSummary>,
     last_online_refresh: Option<Instant>,
+    contacts_reload_due: Option<Instant>,
+    contacts_reload_include_msgs: bool,
 
     // Auto-updater state (startup gate + background 6h enforcement + Settings -> System)
     backend_started: bool,
@@ -917,6 +919,8 @@ impl ZaloLiteApp {
             video_player: VideoPlayerState::default(),
             saved_accounts,
             last_online_refresh: None,
+            contacts_reload_due: None,
+            contacts_reload_include_msgs: false,
             backend_started: false,
             startup_gate,
             pending_auto_apply: None,
@@ -1143,6 +1147,8 @@ impl ZaloLiteApp {
         self.video_player.close();
         self.peer_profile = PeerProfileModalState::default();
         self.todo_state = TodoWorkspaceState::default();
+        self.contacts_reload_due = None;
+        self.contacts_reload_include_msgs = false;
         self.active_nav = ActiveNav::Messages;
         self.pending_confirm = None;
         self.forward_msg_ids.clear();
@@ -1895,6 +1901,53 @@ impl ZaloLiteApp {
         }
     }
 
+    /// Schedules a coalesced conversation list reload (and optional active-thread reload)
+    /// so bursts of WebSocket sync/control frames trigger a single SQLite pass.
+    pub(crate) fn schedule_contacts_reload(&mut self, ctx: &egui::Context, include_msgs: bool) {
+        self.contacts_reload_include_msgs |= include_msgs;
+        if self.contacts_reload_due.is_none() {
+            let delay = Duration::from_millis(160);
+            self.contacts_reload_due = Some(Instant::now() + delay);
+            ctx.request_repaint_after(delay);
+        }
+    }
+
+    /// Fires any pending coalesced conversation/message reload whose debounce window elapsed.
+    fn flush_coalesced_reloads(&mut self, ctx: &egui::Context) {
+        let Some(due) = self.contacts_reload_due else {
+            return;
+        };
+        let now = Instant::now();
+        if now < due {
+            ctx.request_repaint_after(due - now);
+            return;
+        }
+        self.contacts_reload_due = None;
+        let include_msgs = std::mem::take(&mut self.contacts_reload_include_msgs);
+        self.reload_conversations(ctx);
+        if include_msgs && !self.is_viewing_history_window {
+            if let Some((tt, tid)) = self.active_thread.as_ref().map(|(tt, tid, _)| (*tt, tid.clone())) {
+                let cur_gen = self.nav_gen;
+                self.spawn_task(ctx, move |api, tx| {
+                    if let Ok((messages, has_more)) =
+                        api.get_messages(tt, &tid, None, MAX_UI_MESSAGES as i32)
+                    {
+                        let _ = tx.send(UiEvent::Messages {
+                            thread_type: tt,
+                            thread_id: tid,
+                            messages,
+                            prepend: false,
+                            has_more,
+                            jump_msg_id: None,
+                            is_history_window: false,
+                            nav_gen: Some(cur_gen),
+                        });
+                    }
+                });
+            }
+        }
+    }
+
     fn reload_conversations(&self, ctx: &egui::Context) {
         self.spawn_task(ctx, |api, tx| match api.list_conversations("") {
             Ok(list) => {
@@ -2439,7 +2492,10 @@ impl ZaloLiteApp {
         quote_id: Option<String>,
         urgency: i32,
     ) {
-        let client_id = format!("local_{}", self.client_msg_seq);
+        // Use the same monotonic numeric ID on wire (`clientId`) and in the optimistic bubble
+        // so WebSocket self echoes correlate 1:1 even for identical messages sent back-to-back.
+        let wire_client_id = zalo::api::messaging::next_client_id();
+        let client_id = wire_client_id.to_string();
         self.client_msg_seq = self.client_msg_seq.wrapping_add(1);
         let own_uid = self
             .state
@@ -2496,13 +2552,14 @@ impl ZaloLiteApp {
         self.scroll_to_bottom = true;
 
         self.spawn_task(ctx, move |api, tx| {
-            let res = api.send_text_with_urgency(
+            let res = api.send_text_with_client_id(
                 tt,
                 &tid,
                 &clean,
                 &mentions,
                 quote_id.as_deref(),
                 urgency,
+                Some(wire_client_id),
             );
             let _ = tx.send(UiEvent::SendTextDone {
                 client_msg_id: client_id,
@@ -2558,7 +2615,16 @@ impl ZaloLiteApp {
         }
 
         self.spawn_task(ctx, move |api, tx| {
-            let res = api.send_text_with_urgency(tt, &tid, &text, &[], quote_id.as_deref(), urgency);
+            let wire_cid = client_id.parse::<i64>().ok().filter(|&id| id > 0);
+            let res = api.send_text_with_client_id(
+                tt,
+                &tid,
+                &text,
+                &[],
+                quote_id.as_deref(),
+                urgency,
+                wire_cid,
+            );
             let _ = tx.send(UiEvent::SendTextDone {
                 client_msg_id: client_id,
                 thread_type: tt,
@@ -3273,7 +3339,7 @@ impl ZaloLiteApp {
     ) -> std::sync::Arc<egui::Galley> {
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = wrap_width;
-        let font_id = egui::FontId::proportional(13.8 * theme::clamp_chat_font_scale(font_scale));
+        let font_id = egui::FontId::proportional(15.8 * theme::clamp_chat_font_scale(font_scale));
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for tok in mention_labels {
             if tok.len() < 2 {
@@ -5594,8 +5660,24 @@ impl ZaloLiteApp {
                         ctx_bg.request_repaint();
                     });
                 }
-                LightboxAction::Toast(msg) => {
-                    self.toast(msg);
+                LightboxAction::SaveBytes(bytes) => {
+                    let tx = self.tx.clone();
+                    let ctx_bg = ctx.clone();
+                    let fname = crate::ui::lightbox::guess_image_filename(&bytes);
+                    thread::spawn(move || {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(fname)
+                            .save_file()
+                        {
+                            let msg = match std::fs::write(&path, &bytes) {
+                                Ok(()) => format!("Đã lưu ảnh: {}", path.display()),
+                                Err(e) => format!("Lưu ảnh thất bại: {e}"),
+                            };
+                            let _ = tx.send(UiEvent::Toast(msg));
+                            ctx_bg.request_repaint();
+                        }
+                    });
+                    self.toast("Đang mở hộp thoại lưu ảnh...");
                 }
             }
         }
@@ -7307,6 +7389,22 @@ impl SwApp for ZaloLiteApp {
         self.hidden_to_tray = false;
     }
 
+    fn has_visible_animation(&self) -> bool {
+        // Do not keep unfocused CPU repaints hot for headless background syncs or update downloads.
+        let active_typing = self
+            .active_thread
+            .as_ref()
+            .is_some_and(|(tt, tid, _)| {
+                self.typing_threads
+                    .contains_key(&(*tt, tid.clone()))
+            });
+        (self.window_focused && !self.anim_gifs.is_empty())
+            || self.playing_voice_msg_id.is_some()
+            || self.voice_recording
+            || active_typing
+            || self.pending_screenshot_capture_at.is_some()
+    }
+
     fn on_idle_trim(&mut self) {
         self.evict_image_cache_if_needed();
         self._backend_proc.shrink_memory();
@@ -7504,6 +7602,8 @@ impl SwApp for ZaloLiteApp {
             }
             return;
         }
+
+        self.flush_coalesced_reloads(ctx);
 
         if let Some(cap_at) = self.pending_screenshot_capture_at {
             let now = Instant::now();
@@ -8767,7 +8867,75 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
             && meta[3].pos == chat_feed::BubblePos::Single;
         let r_first_self = chat_feed::bubble_rounding(chat_feed::BubblePos::First, true);
         let r_last_peer = chat_feed::bubble_rounding(chat_feed::BubblePos::Last, false);
-        let rounding_ok = r_first_self.se < r_first_self.nw && r_last_peer.nw < r_last_peer.ne;
+        // Zalo PC 26.12.10 uses uniform 8px bubble corners verified from live screenshots.
+        let rounding_ok = r_first_self.nw == 8
+            && r_first_self.ne == 8
+            && r_first_self.sw == 8
+            && r_first_self.se == 8
+            && r_last_peer.nw == 8
+            && r_last_peer.ne == 8
+            && r_last_peer.sw == 8
+            && r_last_peer.se == 8;
+        // Verify exact wire client_msg_id correlation for rapid duplicate text sends
+        // plus content-match fallback for local_* optimistic media bubbles.
+        let opt_match_ok = {
+            let pending = vec![
+                ChatMessage {
+                    msg_id: "1700000000001".into(),
+                    client_msg_id: Some("1700000000001".into()),
+                    is_self: true,
+                    kind: "text".into(),
+                    text: "ok".into(),
+                    delivery: DeliveryStatus::Sending,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    msg_id: "1700000000002".into(),
+                    client_msg_id: Some("1700000000002".into()),
+                    is_self: true,
+                    kind: "text".into(),
+                    text: "ok".into(),
+                    delivery: DeliveryStatus::Sending,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    msg_id: "local_3".into(),
+                    client_msg_id: Some("local_3".into()),
+                    is_self: true,
+                    kind: "sticker".into(),
+                    url: "https://stk.zdn.vn/1.png".into(),
+                    delivery: DeliveryStatus::Sending,
+                    ..Default::default()
+                },
+            ];
+            let echo_second = ChatMessage {
+                msg_id: "srv_2".into(),
+                client_msg_id: Some("1700000000002".into()),
+                is_self: true,
+                kind: "text".into(),
+                text: "ok".into(),
+                ..Default::default()
+            };
+            let echo_unknown_wire = ChatMessage {
+                msg_id: "srv_9".into(),
+                client_msg_id: Some("1700000000999".into()),
+                is_self: true,
+                kind: "text".into(),
+                text: "ok".into(),
+                ..Default::default()
+            };
+            let echo_stk = ChatMessage {
+                msg_id: "srv_stk".into(),
+                client_msg_id: Some("1700000000555".into()),
+                is_self: true,
+                kind: "sticker".into(),
+                url: "https://stk.zdn.vn/1.png".into(),
+                ..Default::default()
+            };
+            app_events::find_optimistic_match(&pending, &echo_second) == Some(1)
+                && app_events::find_optimistic_match(&pending, &echo_unknown_wire).is_none()
+                && app_events::find_optimistic_match(&pending, &echo_stk) == Some(2)
+        };
         let day_today = chat_feed::format_day_smart(now_ms_check) == "Hôm nay";
         let day_yesterday =
             chat_feed::format_day_smart(now_ms_check - 86_400_000) == "Hôm qua";
@@ -9191,6 +9359,7 @@ fn run_self_check(expect_version: Option<&str>) -> Result<(), String> {
         };
         if grouping_ok
             && rounding_ok
+            && opt_match_ok
             && day_today
             && day_yesterday
             && side_yesterday

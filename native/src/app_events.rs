@@ -60,30 +60,30 @@ impl ZaloLiteApp {
                 }
                 UiEvent::Conversations(list) => {
                     self.conversations = list;
+                    // Rebuild O(1) lookup indices first so active-thread reconciliation avoids linear scans.
+                    self.rebuild_conv_search_index();
                     if let Some(own_uid) = self.state.account.as_ref().map(|a| a.user_id.clone()) {
                         let mut remap_to_cloud = false;
-                        if let Some((at, ref aid, ref mut aname)) = self.active_thread {
-                            if !self
-                                .conversations
-                                .iter()
-                                .any(|c| c.thread_type == at && c.thread_id == *aid)
-                                && at == 0
-                                && !own_uid.is_empty()
+                        let active_lookup = self
+                            .active_thread
+                            .as_ref()
+                            .map(|(at, aid, _)| (*at, aid.clone()));
+                        if let Some((at, aid)) = active_lookup {
+                            if let Some(new_name) = self
+                                .find_conv(at, &aid)
+                                .map(|c| c.display_name(&own_uid).into_owned())
                             {
+                                if let Some((_, _, ref mut aname)) = self.active_thread {
+                                    *aname = new_name;
+                                }
+                            } else if at == 0 && !own_uid.is_empty() {
                                 remap_to_cloud = true;
-                            } else if let Some(c) = self
-                                .conversations
-                                .iter()
-                                .find(|c| c.thread_type == at && c.thread_id == *aid)
-                            {
-                                *aname = c.display_name(&own_uid).into_owned();
                             }
                         }
                         if remap_to_cloud {
                             self.select_conversation(ctx, 0, own_uid, "Cloud của tôi".into());
                         }
                     }
-                    self.rebuild_conv_search_index();
                     self.sync_notify_state(ctx);
                 }
                 UiEvent::Messages {
@@ -163,6 +163,87 @@ impl ZaloLiteApp {
                         }
                     }
                 }
+                UiEvent::IncomingMessagesBatch { messages, live } => {
+                    let active_key = self
+                        .active_thread
+                        .as_ref()
+                        .map(|(at, aid, _)| (*at, aid.clone()));
+                    let mut active_dirty = false;
+                    let mut missing_conv = false;
+                    let mut existing_ids: HashSet<String> = HashSet::new();
+                    if active_key.is_some() {
+                        for m in &self.messages {
+                            existing_ids.insert(m.msg_id.clone());
+                        }
+                    }
+                    for message in messages {
+                        let is_active = active_key
+                            .as_ref()
+                            .is_some_and(|(at, aid)| *at == message.thread_type && aid == &message.thread_id);
+                        if is_active && existing_ids.insert(message.msg_id.clone()) {
+                            self.messages.push(message.clone());
+                            active_dirty = true;
+                        }
+                        let base_preview = if !message.text.is_empty() {
+                            message.text.clone()
+                        } else if !message.file_name.is_empty() {
+                            format!("[Tệp] {}", message.file_name)
+                        } else {
+                            match message.kind.as_str() {
+                                "image" => "[Hình ảnh]".to_string(),
+                                "album" => "[Bộ ảnh]".to_string(),
+                                "sticker" => "[Sticker]".to_string(),
+                                "gif" => "[GIF]".to_string(),
+                                "video" => "[Video]".to_string(),
+                                "voice" => "[Tin nhắn thoại]".to_string(),
+                                "location" => "[Vị trí]".to_string(),
+                                "card" => "[Danh thiếp]".to_string(),
+                                "poll" => "[Bình chọn]".to_string(),
+                                "note" => "[Ghi chú]".to_string(),
+                                "reminder" => "[Nhắc hẹn]".to_string(),
+                                "zinstant" => "[Thẻ thông báo]".to_string(),
+                                _ => "[Tin nhắn mới]".to_string(),
+                            }
+                        };
+                        let preview_str = zalo::store::format_conversation_preview(
+                            message.thread_type,
+                            message.is_self,
+                            &message.sender_name,
+                            &base_preview,
+                        );
+                        if let Some(c) = self.conversations.iter_mut().find(|c| {
+                            c.thread_type == message.thread_type && c.thread_id == message.thread_id
+                        }) {
+                            if message.ts >= c.last_message_ts {
+                                c.last_message_ts = message.ts;
+                                c.last_message_preview = preview_str;
+                            }
+                            if live && !message.is_self && !is_active {
+                                c.unread_count += 1;
+                            }
+                        } else {
+                            missing_conv = true;
+                        }
+                    }
+                    if active_dirty {
+                        self.messages
+                            .sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.msg_id.cmp(&b.msg_id)));
+                        if self.messages.len() > MAX_EXPANDED_MESSAGES {
+                            let excess = self.messages.len() - MAX_EXPANDED_MESSAGES;
+                            self.messages.drain(0..excess);
+                        }
+                    }
+                    self.conversations.sort_by(|a, b| {
+                        b.pinned
+                            .cmp(&a.pinned)
+                            .then_with(|| b.last_message_ts.cmp(&a.last_message_ts))
+                    });
+                    self.rebuild_conv_search_index();
+                    self.sync_notify_state(ctx);
+                    if missing_conv {
+                        self.schedule_contacts_reload(ctx, false);
+                    }
+                }
                 UiEvent::IncomingMessage { message, live } => {
                     let is_active_chat = self
                         .active_thread
@@ -171,20 +252,7 @@ impl ZaloLiteApp {
                         .unwrap_or(false);
 
                     if is_active_chat {
-                        if let Some(opt_idx) = self.messages.iter().position(|m| {
-                            m.delivery == DeliveryStatus::Sending
-                                && m.is_self
-                                && message.is_self
-                                && m.kind == message.kind
-                                && match m.kind.as_str() {
-                                    "sticker" => m.url == message.url || m.thumb == message.thumb,
-                                    "image" | "file" => {
-                                        m.file_name == message.file_name
-                                            && m.text.trim() == message.text.trim()
-                                    }
-                                    _ => m.text.trim() == message.text.trim(),
-                                }
-                        }) {
+                        if let Some(opt_idx) = find_optimistic_match(&self.messages, &message) {
                             if !self.messages.iter().any(|m| m.msg_id == message.msg_id) {
                                 self.messages[opt_idx] = message.clone();
                             } else {
@@ -227,14 +295,30 @@ impl ZaloLiteApp {
                         message.text.clone()
                     } else if message.kind == "image" {
                         "[Hình ảnh]".to_string()
+                    } else if message.kind == "album" {
+                        "[Bộ ảnh]".to_string()
                     } else if message.kind == "sticker" {
                         "[Sticker]".to_string()
+                    } else if message.kind == "gif" {
+                        "[GIF]".to_string()
                     } else if message.kind == "video" {
                         "[Video]".to_string()
                     } else if message.kind == "voice" {
                         "[Tin nhắn thoại]".to_string()
+                    } else if message.kind == "location" {
+                        "[Vị trí]".to_string()
                     } else if message.kind == "card" {
                         "[Danh thiếp]".to_string()
+                    } else if message.kind == "poll" {
+                        "[Bình chọn]".to_string()
+                    } else if message.kind == "note" {
+                        "[Ghi chú]".to_string()
+                    } else if message.kind == "reminder" {
+                        "[Nhắc hẹn]".to_string()
+                    } else if message.kind == "call" {
+                        "[Cuộc gọi]".to_string()
+                    } else if message.kind == "zinstant" {
+                        "[Thẻ thông báo]".to_string()
                     } else if !message.file_name.is_empty() {
                         format!("[Tệp] {}", message.file_name)
                     } else {
@@ -279,12 +363,20 @@ impl ZaloLiteApp {
                     } else {
                         message.thread_id.clone()
                     };
+                    let own_uid = self
+                        .state
+                        .account
+                        .as_ref()
+                        .map(|a| a.user_id.as_str())
+                        .unwrap_or("");
                     let mut found_in_list = false;
+                    let mut conv_muted = false;
                     if let Some(c) = self.conversations.iter_mut().find(|c| {
                         c.thread_type == message.thread_type && c.thread_id == message.thread_id
                     }) {
                         found_in_list = true;
-                        conv_display_name = c.name.clone();
+                        conv_muted = c.muted;
+                        conv_display_name = c.display_name(own_uid).into_owned();
                         if message.ts >= c.last_message_ts {
                             c.last_message_ts = message.ts;
                             c.last_message_preview = preview_str.clone();
@@ -298,10 +390,12 @@ impl ZaloLiteApp {
                             .cmp(&a.pinned)
                             .then_with(|| b.last_message_ts.cmp(&a.last_message_ts))
                     });
+                    // Keep O(1) lookup maps synchronized with the newly sorted order.
+                    self.rebuild_conv_search_index();
                     self.sync_notify_state(ctx);
 
-                    // Interactive in-app toast banner when a live message arrives in another chat while app is open
-                    if live && !message.is_self && !is_active_chat && !self.hidden_to_tray {
+                    // Interactive in-app toast banner when a live message arrives in another unmuted chat while app is open
+                    if live && !message.is_self && !is_active_chat && !conv_muted && !self.hidden_to_tray {
                         self.toast_with_target(
                             format!(
                                 "Tin mới từ {conv_display_name}: {}",
@@ -329,6 +423,13 @@ impl ZaloLiteApp {
                         m.text = "Tin nhắn đã được thu hồi".to_string();
                         m.url.clear();
                         m.thumb.clear();
+                        m.file_name.clear();
+                        m.attachments.clear();
+                        m.quote = None;
+                        m.reactions.clear();
+                        m.poll_id = 0;
+                        m.sticker_meta = None;
+                        m.rich = crate::models::RichCardMeta::default();
                     }
                     // Refresh sidebar preview immediately when a recalled message was the latest one.
                     self.reload_conversations(ctx);
@@ -883,24 +984,59 @@ impl ZaloLiteApp {
                     }
                 }
                 UiEvent::ContactsSynced => {
-                    self.reload_conversations(ctx);
-                    if let Some((tt, tid, _)) = self.active_thread.clone() {
-                        if !self.is_viewing_history_window {
-                            let cur_gen = self.nav_gen;
-                            self.spawn_task(ctx, move |api, tx| {
-                                if let Ok((messages, has_more)) =
-                                    api.get_messages(tt, &tid, None, MAX_UI_MESSAGES as i32)
-                                {
-                                    let _ = tx.send(UiEvent::Messages {
-                                        thread_type: tt,
-                                        thread_id: tid,
-                                        messages,
-                                        prepend: false,
-                                        has_more,
-                                        jump_msg_id: None,
-                                        is_history_window: false,
-                                        nav_gen: Some(cur_gen),
-                                    });
+                    self.schedule_contacts_reload(ctx, true);
+                }
+                UiEvent::TodoChanged => {
+                    if self.state.account.is_some() {
+                        self.spawn_task(ctx, |api, tx| {
+                            if let Ok(todos) = api.list_todos() {
+                                let _ = tx.send(UiEvent::TodosLoaded(todos));
+                            }
+                        });
+                    }
+                }
+                UiEvent::LabelsChanged => {
+                    if self.state.account.is_some() {
+                        // Coalesce bursty `cmd 601` label frames so we issue at most 1 HTTP refetch per 1.5s.
+                        let key = egui::Id::new("last_labels_http_sync");
+                        let should_fetch = ctx.data_mut(|d| {
+                            let now = Instant::now();
+                            let prev = d.get_temp::<Instant>(key);
+                            if prev.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(1500)) {
+                                d.insert_temp(key, now);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if should_fetch {
+                            self.spawn_task(ctx, |api, tx| {
+                                if let Ok(labels) = api.get_labels() {
+                                    let _ = tx.send(UiEvent::LabelsLoaded(labels));
+                                }
+                            });
+                        }
+                        // Label edits only affect sidebar classification badges, not active messages.
+                        self.schedule_contacts_reload(ctx, false);
+                    }
+                }
+                UiEvent::QuickMessagesChanged => {
+                    if self.state.account.is_some() {
+                        let key = egui::Id::new("last_qm_http_sync");
+                        let should_fetch = ctx.data_mut(|d| {
+                            let now = Instant::now();
+                            let prev = d.get_temp::<Instant>(key);
+                            if prev.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(1500)) {
+                                d.insert_temp(key, now);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if should_fetch {
+                            self.spawn_task(ctx, |api, tx| {
+                                if let Ok(qms) = api.get_quick_messages() {
+                                    let _ = tx.send(UiEvent::QuickMessagesLoaded(qms));
                                 }
                             });
                         }
@@ -1288,6 +1424,12 @@ impl ZaloLiteApp {
                     {
                         self.active_thread = None;
                         self.messages.clear();
+                        self.drawer.open = false;
+                        self.drawer.board_items.clear();
+                        self.drawer.mutual_groups.clear();
+                        self.reply_target = None;
+                        self.composer_text.clear();
+                        self.selected_msg_ids.clear();
                     }
                 }
                 UiEvent::OneOnOnePinsLoaded { thread_id, items } => {
@@ -1424,4 +1566,43 @@ impl ZaloLiteApp {
             }
         }
     }
+}
+
+/// Finds the optimistic `DeliveryStatus::Sending` bubble that corresponds to an incoming self echo.
+///
+/// Prefers exact `client_msg_id` equality so identical text messages sent back-to-back reconcile
+/// 1:1 with their matching WebSocket echo. Content fallback is restricted to optimistic bubbles
+/// that still use local non-wire IDs (`local_*`) or echoes missing `client_msg_id`.
+pub(crate) fn find_optimistic_match(messages: &[ChatMessage], incoming: &ChatMessage) -> Option<usize> {
+    if !incoming.is_self {
+        return None;
+    }
+    if let Some(ref cid) = incoming.client_msg_id {
+        if let Some(idx) = messages.iter().position(|m| {
+            m.delivery == DeliveryStatus::Sending
+                && m.is_self
+                && (m.client_msg_id.as_deref() == Some(cid.as_str()) || m.msg_id == *cid)
+        }) {
+            return Some(idx);
+        }
+    }
+    messages.iter().position(|m| {
+        let has_wire_cid = m
+            .client_msg_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && !s.starts_with("local_"));
+        if has_wire_cid && incoming.client_msg_id.is_some() {
+            return false;
+        }
+        m.delivery == DeliveryStatus::Sending
+            && m.is_self
+            && m.kind == incoming.kind
+            && match m.kind.as_str() {
+                "sticker" => m.url == incoming.url || m.thumb == incoming.thumb,
+                "image" | "file" => {
+                    m.file_name == incoming.file_name && m.text.trim() == incoming.text.trim()
+                }
+                _ => m.text.trim() == incoming.text.trim(),
+            }
+    })
 }
