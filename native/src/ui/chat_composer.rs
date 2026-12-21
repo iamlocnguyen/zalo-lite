@@ -974,6 +974,26 @@ impl ZaloLiteApp {
                         {
                             self.composer_popup.toggle(ComposerPopup::More);
                         }
+                        if icons::icon_button(
+                            ui,
+                            &p,
+                            Icon::QuickMsg,
+                            21.0,
+                            egui::vec2(32.0, 32.0),
+                            p.subtext,
+                            false,
+                            "Tin nhắn nhanh (gõ / trong ô chat)",
+                        )
+                        .clicked()
+                        {
+                            self.settings_modal.open = true;
+                            self.settings_modal.tab = SettingsTab::QuickMessages;
+                            self.spawn_task(ctx, |api, tx| {
+                                if let Ok(items) = api.get_quick_messages() {
+                                    let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
+                                }
+                            });
+                        }
                         if self.composer_urgency == 1 || self.composer_urgency == 2 {
                             ui.add_space(6.0);
                             let (lbl, bg) = if self.composer_urgency == 2 {
@@ -1177,7 +1197,17 @@ impl ZaloLiteApp {
                         });
                     }
 
-                    // Tier 2: borderless Zalo PC text input + quick 👍 / Send action
+                    // Full-width subtle divider separating the 40pt media toolbar from the input row
+                    // (matching live Zalo PC 26.12.10 two-line composer chrome).
+                    let tb_div_y = toolbar_rect.bottom() + 4.0;
+                    ui.painter().hline(
+                        comp_panel_rect.x_range(),
+                        tb_div_y,
+                        egui::Stroke::new(1.0_f32, p.border_soft),
+                    );
+                    ui.add_space(6.0);
+
+                    // Tier 2: borderless Zalo PC text input + Emoji + Send/Like action
                     egui::Frame::NONE
                         .fill(p.surface)
                         .inner_margin(egui::Margin::symmetric(0, 2))
@@ -1196,7 +1226,8 @@ impl ZaloLiteApp {
                                         truncate_chars(&active_name, 26)
                                     )
                                 };
-                                let te_width = (ui.available_width() - 120.0).max(160.0);
+                                // Reserve exact width for Emoji + Send/Like so narrow panes never clip them off-screen.
+                                let te_width = (ui.available_width() - 88.0).max(60.0);
                                 let mut mention_hl: Vec<String> = self
                                     .pending_mentions
                                     .iter()
@@ -1374,26 +1405,6 @@ impl ZaloLiteApp {
                                             if self.composer_popup.active != ComposerPopup::None {
                                                 self.focus_composer_next_frame = true;
                                             }
-                                        }
-                                        if icons::icon_button(
-                                            ui,
-                                            &p,
-                                            Icon::QuickMsg,
-                                            16.0,
-                                            egui::vec2(28.0, 30.0),
-                                            p.subtext,
-                                            false,
-                                            "Tin nhắn nhanh (gõ / trong ô chat)",
-                                        )
-                                        .clicked()
-                                        {
-                                            self.settings_modal.open = true;
-                                            self.settings_modal.tab = SettingsTab::QuickMessages;
-                                            self.spawn_task(ctx, |api, tx| {
-                                                if let Ok(items) = api.get_quick_messages() {
-                                                    let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
-                                                }
-                                            });
                                         }
                                     },
                                 );

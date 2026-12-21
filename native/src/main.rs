@@ -238,8 +238,8 @@ fn main() -> Result<(), String> {
             width: 64,
             height: 64,
         }))
-        .with_inner_size([1160.0, 740.0])
-        .with_min_inner_size([860.0, 560.0]);
+        .with_inner_size([1000.0, 720.0])
+        .with_min_inner_size([550.0, 680.0]);
 
     sw_host::run_software_app(viewport, move |ctx| {
         configure_vietnamese_fonts(ctx);
@@ -247,6 +247,7 @@ fn main() -> Result<(), String> {
         let theme_mode = ui_prefs.theme;
         let palette = theme::palette_for(theme_mode);
         theme::apply_theme(ctx, &palette);
+        sw_host::set_native_window_theme(ctx, palette.is_dark, None);
 
         let (tx, rx) = mpsc::channel();
         let notify_state = Arc::new(Mutex::new(SharedNotifyState {
@@ -3481,15 +3482,30 @@ impl ZaloLiteApp {
         }
     }
 
-    /// Renders the 32px Zalo PC custom titlebar and dispatches window control actions.
+    /// Renders the 32pt Zalo PC custom titlebar and dispatches window control actions.
     fn render_custom_titlebar(&mut self, ctx: &egui::Context) {
         let p = self.palette;
         let is_logged_in = self.state.account.is_some()
             && matches!(self.startup_gate, StartupGate::Cleared);
+        sw_host::set_native_window_theme(ctx, p.is_dark, None);
+        if matches!(self.startup_gate, StartupGate::Cleared) {
+            sw_host::request_window_size_mode(ctx, !is_logged_in);
+        }
         let account_name = self.state.account.as_ref().map(|a| a.name.as_str());
         if let Some(act) = render_custom_titlebar_ui(ctx, &p, is_logged_in, account_name) {
             let is_maximized = ctx.input(|i| i.viewport().maximized == Some(true));
             match act {
+                TitlebarAction::LockScreen => {
+                    if self.ui_prefs.app_lock_pin_hash.trim().is_empty() {
+                        self.settings_modal.open = true;
+                        self.settings_modal.tab = SettingsTab::Security;
+                        self.toast("Hãy đặt mã khóa 4–6 số trước khi khóa màn hình.");
+                    } else {
+                        self.app_locked = true;
+                        self.app_lock_input.clear();
+                        self.app_lock_error = None;
+                    }
+                }
                 TitlebarAction::Minimize => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
@@ -3512,8 +3528,16 @@ impl ZaloLiteApp {
         }
     }
 
-    /// Provides native-like edge and corner window resizing on our borderless frameless window.
+    /// Provides edge/corner window resizing on non-Windows platforms where native `WM_NCHITTEST`
+    /// is not available. On Windows, [`sw_host`] handles resizing natively through Win32/DWM.
     fn handle_frameless_resize(&self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            let _ = ctx;
+            return;
+        }
+        #[cfg(not(windows))]
+        {
         let is_maximized = ctx.input(|i| i.viewport().maximized == Some(true));
         if is_maximized {
             return;
@@ -3557,6 +3581,7 @@ impl ZaloLiteApp {
             if ctx.input(|i| i.pointer.primary_pressed()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
             }
+        }
         }
     }
 
@@ -5800,6 +5825,9 @@ impl ZaloLiteApp {
                 NavRailAction::OpenMyCloud => {
                     self.open_my_cloud(ctx);
                 }
+                NavRailAction::OpenScreenshot => {
+                    self.trigger_screenshot_capture(ctx);
+                }
                 NavRailAction::OpenProfile => {
                     self.profile_modal_open = true;
                     self.settings_modal.open = false;
@@ -6352,6 +6380,7 @@ impl ZaloLiteApp {
                     self.theme_mode = mode;
                     self.palette = theme::palette_for(mode);
                     theme::apply_theme(ctx, &self.palette);
+                    sw_host::set_native_window_theme(ctx, self.palette.is_dark, None);
                     if let Err(e) = theme::save_theme_mode(&zalo::dpapi::data_dir(), mode) {
                         self.toast(e);
                     } else {

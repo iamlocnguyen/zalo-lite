@@ -220,24 +220,15 @@ pub fn render_info_drawer(
         return actions;
     }
 
-    egui::SidePanel::right("info_drawer")
-        .resizable(true)
-        .show_separator_line(false)
-        .default_width(theme::DRAWER_W)
-        .min_width(296.0)
-        .max_width(380.0)
-        .frame(
-            egui::Frame::NONE
-                .fill(p.sidebar)
-                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
-                .inner_margin(egui::Margin {
-                    left: 14,
-                    right: 14,
-                    top: 0,
-                    bottom: 10,
-                }),
-        )
-        .show(ctx, |ui| {
+    let vp_rect = ctx.content_rect();
+    // Dock side-by-side on wide/maximized windows (>= 1160pt); float as a right overlay
+    // on compact windows (like default 1000x720) so the chat header, bubbles, and composer
+    // never get crushed to ~240pt.
+    let use_overlay = vp_rect.width() < 1160.0;
+    let draw_contents = |ui: &mut egui::Ui,
+                         state: &mut DrawerState,
+                         queued_avatars: &mut HashSet<String>,
+                         actions: &mut Vec<DrawerAction>| {
             let hdr_resp = ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), theme::HEADER_H),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -366,23 +357,82 @@ pub fn render_info_drawer(
                         own_id,
                         avatar_cache,
                         image_cache,
-                        &mut queued_avatars,
-                        &mut actions,
+                        queued_avatars,
+                        actions,
                     ),
-                    DrawerTab::Media => render_media_tab(ui, p, state, image_cache, &mut actions),
-                    DrawerTab::Board => render_board_tab(ui, p, state, conv, &mut actions),
+                    DrawerTab::Media => render_media_tab(ui, p, state, image_cache, actions),
+                    DrawerTab::Board => render_board_tab(ui, p, state, conv, actions),
                     DrawerTab::Search => render_search_tab(
                         ui,
                         p,
                         state,
                         members,
                         avatar_cache,
-                        &mut queued_avatars,
-                        &mut actions,
+                        queued_avatars,
+                        actions,
                     ),
                 }
             });
-        });
+    };
+
+    if use_overlay {
+        let top_y = vp_rect.top() + theme::TITLEBAR_H;
+        let overlay_w = theme::DRAWER_W.min((vp_rect.width() - theme::NAV_RAIL_W - 40.0).max(260.0));
+        let overlay_h = (vp_rect.bottom() - top_y).max(200.0);
+        let overlay_rect = egui::Rect::from_min_size(
+            egui::pos2(vp_rect.right() - overlay_w, top_y),
+            egui::vec2(overlay_w, overlay_h),
+        );
+        // Subtle left drop shadow separating the floating drawer from the chat feed.
+        egui::Area::new(egui::Id::new("info_drawer_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(overlay_rect.min)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(p.sidebar)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                    .shadow(egui::Shadow {
+                        offset: [-4, 0],
+                        blur: 14,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(if p.is_dark { 96 } else { 28 }),
+                    })
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 0,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        let inner_w = (overlay_w - 28.0).max(200.0);
+                        let inner_h = (overlay_h - 10.0).max(160.0);
+                        ui.set_min_size(egui::vec2(inner_w, inner_h));
+                        ui.set_max_size(egui::vec2(inner_w, inner_h));
+                        draw_contents(ui, state, &mut queued_avatars, &mut actions);
+                    });
+            });
+    } else {
+        egui::SidePanel::right("info_drawer")
+            .resizable(true)
+            .show_separator_line(false)
+            .default_width(theme::DRAWER_W)
+            .min_width(296.0)
+            .max_width(380.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.sidebar)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 0,
+                        bottom: 10,
+                    }),
+            )
+            .show(ctx, |ui| {
+                draw_contents(ui, state, &mut queued_avatars, &mut actions);
+            });
+    }
 
     actions
 }

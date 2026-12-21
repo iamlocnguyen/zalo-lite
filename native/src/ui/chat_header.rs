@@ -45,13 +45,6 @@ impl ZaloLiteApp {
                     egui::Stroke::new(1.0_f32, p.border),
                 );
                 ui.horizontal(|ui| {
-                    // Reserve exact right-cluster width for Add/Group + Search + Drawer + More.
-                    let right_cluster_w = 152.0_f32;
-                    let left_max_w = (ui.available_width() - right_cluster_w).max(110.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(left_max_w, theme::AVATAR_L),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
                     let own_uid = self
                         .state
                         .account
@@ -59,6 +52,19 @@ impl ZaloLiteApp {
                         .map(|a| a.user_id.as_str())
                         .unwrap_or("");
                     let is_cloud_header = active_tt == 0 && !own_uid.is_empty() && own_uid == active_tid;
+                    // Reserve exact right-cluster width (Cloud only renders Search + Drawer).
+                    let right_cluster_w = if is_cloud_header { 80.0_f32 } else { 152.0_f32 };
+                    let left_max_w = (ui.available_width() - right_cluster_w).max(96.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_max_w, theme::AVATAR_L),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                    // Clip horizontally so titles never collide with right-side header icons,
+                    // while leaving full vertical room for title + subtitle text.
+                    let mut clip = ui.max_rect().intersect(ui.clip_rect());
+                    clip.min.y = clip.min.y.min(header_rect.top());
+                    clip.max.y = clip.max.y.max(header_rect.bottom());
+                    ui.set_clip_rect(clip);
                     let header_avatar_url = active_meta
                         .as_ref()
                         .map(|c| c.avatar_url.clone())
@@ -142,7 +148,7 @@ impl ZaloLiteApp {
                                 )
                                 .truncate(),
                             );
-                            if is_pinned {
+                            if is_pinned && !is_cloud_header {
                                 let (pr, _) = ui.allocate_exact_size(
                                     egui::vec2(14.0, 14.0),
                                     egui::Sense::hover(),
@@ -329,6 +335,13 @@ impl ZaloLiteApp {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let is_cloud_header_rt = active_tt == 0
+                            && self
+                                .state
+                                .account
+                                .as_ref()
+                                .is_some_and(|a| !a.user_id.is_empty() && a.user_id == active_tid);
+                        if !is_cloud_header_rt {
                         // Overflow menu (•••): flat borderless trigger matching header icon buttons
                         ui.scope(|ui| {
                             ui.visuals_mut().widgets.inactive.weak_bg_fill =
@@ -445,6 +458,7 @@ impl ZaloLiteApp {
                             },
                         );
                         });
+                        }
 
                         if icons::icon_button(
                             ui,
@@ -561,21 +575,22 @@ impl ZaloLiteApp {
                             }
                         }
 
-                        if icons::icon_button(
-                            ui,
-                            &p,
-                            Icon::UsersPlus,
-                            16.5,
-                            egui::vec2(32.0, 32.0),
-                            p.subtext,
-                            false,
-                            if active_tt == 1 {
-                                "Thêm bạn vào nhóm"
-                            } else {
-                                "Tạo nhóm trò chuyện"
-                            },
-                        )
-                        .clicked()
+                        if !is_cloud_header_rt
+                            && icons::icon_button(
+                                ui,
+                                &p,
+                                Icon::UsersPlus,
+                                16.5,
+                                egui::vec2(32.0, 32.0),
+                                p.subtext,
+                                false,
+                                if active_tt == 1 {
+                                    "Thêm bạn vào nhóm"
+                                } else {
+                                    "Tạo nhóm trò chuyện"
+                                },
+                            )
+                            .clicked()
                         {
                             if active_tt == 1 {
                                 self.drawer.open = true;

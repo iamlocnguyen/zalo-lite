@@ -45,7 +45,6 @@ const AUTO_HIDE_MS: u32 = 5200;
 const TRANSPARENT_BK: i32 = 1;
 const DT_LEFT: u32 = 0x0000;
 const DT_SINGLELINE: u32 = 0x0020;
-const DT_WORDBREAK: u32 = 0x0010;
 const DT_END_ELLIPSIS: u32 = 0x8000;
 const DT_NOPREFIX: u32 = 0x0800;
 const DT_CENTER: u32 = 0x0001;
@@ -293,8 +292,9 @@ pub fn compute_popup_rect(
     dpi: u32,
 ) -> (i32, i32, i32, i32) {
     let scale = (dpi.clamp(96, 288) as f32) / 96.0;
-    let w = (356.0 * scale).round() as i32;
-    let h = (88.0 * scale).round() as i32;
+    // Exact Zalo PC 26.12.10 znoti window dimensions (352 x 82 pt).
+    let w = (352.0 * scale).round() as i32;
+    let h = (82.0 * scale).round() as i32;
     let margin = (14.0 * scale).round() as i32;
     let max_w = (work_right - work_left - margin * 2).max(200);
     let max_h = (work_bottom - work_top - margin * 2).max(64);
@@ -432,7 +432,7 @@ pub fn show_popup(
         (0xFF, 0xFF, 0xFF)
     };
     let dpi = query_system_dpi();
-    let av_dim = ((44.0 * (dpi as f32 / 96.0)).round() as u32).clamp(40, 96);
+    let av_dim = ((52.0 * (dpi as f32 / 96.0)).round() as u32).clamp(44, 112);
     let media_dir = crate::zalo::dpapi::data_dir().join("media_cache");
     let avatar_bgra = avatar_url
         .filter(|u| !u.is_empty())
@@ -623,8 +623,8 @@ unsafe fn paint_popup_card(hwnd: *mut c_void, hdc: *mut c_void) {
     let blue_br = CreateSolidBrush(zalo_blue);
     let _ = FillRect(mem_dc, &accent_rc, blue_br);
 
-    // Avatar (left 44px circle)
-    let av_size = s(44.0);
+    // Avatar (left 52px circle matching Zalo PC znotification.css #zavatar)
+    let av_size = s(52.0);
     let av_x = s(14.0);
     let av_y = (h - av_size) / 2;
     if let Some((dim, ref bgra)) = card.avatar_bgra {
@@ -719,7 +719,7 @@ unsafe fn paint_popup_card(hwnd: *mut c_void, hdc: *mut c_void) {
 
     let face = to_wide_null("Segoe UI");
     let title_font = CreateFontW(
-        -s(14.0),
+        -s(16.0),
         0,
         0,
         0,
@@ -735,7 +735,7 @@ unsafe fn paint_popup_card(hwnd: *mut c_void, hdc: *mut c_void) {
         face.as_ptr(),
     );
     let body_font = CreateFontW(
-        -s(13.0),
+        -s(14.0),
         0,
         0,
         0,
@@ -760,9 +760,9 @@ unsafe fn paint_popup_card(hwnd: *mut c_void, hdc: *mut c_void) {
     SetTextColor(mem_dc, title_col);
     let mut title_rc = Rect {
         left: text_left,
-        top: s(12.0),
+        top: s(17.0),
         right: text_right,
-        bottom: s(34.0),
+        bottom: s(39.0),
     };
     let title_w = to_wide_null(&card.title);
     let _ = DrawTextW(
@@ -773,14 +773,14 @@ unsafe fn paint_popup_card(hwnd: *mut c_void, hdc: *mut c_void) {
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
-    // Body (up to 2 lines)
+    // Body (single line with ellipsis matching Zalo PC #zbody)
     SelectObject(mem_dc, body_font);
     SetTextColor(mem_dc, body_col);
     let mut body_rc = Rect {
         left: text_left,
-        top: s(35.0),
+        top: s(44.0),
         right: w - s(14.0),
-        bottom: h - s(10.0),
+        bottom: h - s(12.0),
     };
     let body_w = to_wide_null(&card.body);
     let _ = DrawTextW(
@@ -788,7 +788,7 @@ unsafe fn paint_popup_card(hwnd: *mut c_void, hdc: *mut c_void) {
         body_w.as_ptr(),
         -1,
         &mut body_rc,
-        DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
     // Dismiss '×'

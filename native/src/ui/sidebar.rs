@@ -390,8 +390,15 @@ pub fn render_sidebar(
         state.focus_conv_search_next_frame = true;
     }
 
+    let vp_w = ctx.content_rect().width();
+    // Scale sidebar down smoothly on narrow windows (down to Zalo PC's 550pt minimum width).
+    let sidebar_w = if vp_w < 720.0 {
+        (vp_w - theme::NAV_RAIL_W - 220.0).clamp(240.0, theme::SIDEBAR_W)
+    } else {
+        theme::SIDEBAR_W
+    };
     egui::SidePanel::left("sidebar")
-        .exact_width(theme::SIDEBAR_W)
+        .exact_width(sidebar_w)
         .resizable(false)
         .show_separator_line(false)
         .frame(
@@ -413,7 +420,7 @@ pub fn render_sidebar(
                 panel_rect.y_range(),
                 egui::Stroke::new(1.0_f32, p.border_soft),
             );
-            let sidebar_inner_w = ui.available_width().min(theme::SIDEBAR_W - 16.0);
+            let sidebar_inner_w = ui.available_width().min(sidebar_w - 16.0);
             ui.set_min_width(sidebar_inner_w);
             ui.set_max_width(sidebar_inner_w);
 
@@ -870,10 +877,11 @@ pub fn render_sidebar(
                         let active_label_count = state.selected_label_ids.len()
                             + usize::from(state.filter_strangers_only)
                             + usize::from(state.conv_unread_only);
+                        // Thin baseline-aligned chevron matching live Zalo PC 26.12.10 `Phân loại ⌄`.
                         let lbl_text = if active_label_count == 1 && state.conv_unread_only {
-                            "Chưa đọc ▾".to_string()
+                            "Chưa đọc ⌄".to_string()
                         } else if active_label_count == 1 && state.filter_strangers_only {
-                            "Người lạ ▾".to_string()
+                            "Người lạ ⌄".to_string()
                         } else if state.selected_label_ids.len() == 1
                             && !state.filter_strangers_only
                             && !state.conv_unread_only
@@ -882,12 +890,12 @@ pub fn render_sidebar(
                             sctx.labels
                                 .iter()
                                 .find(|l| l.id == only_id)
-                                .map(|l| format!("{} ▾", truncate_chars(&l.text, 8)))
-                                .unwrap_or_else(|| "Phân loại ▾".to_string())
+                                .map(|l| format!("{} ⌄", truncate_chars(&l.text, 8)))
+                                .unwrap_or_else(|| "Phân loại ⌄".to_string())
                         } else if active_label_count > 1 {
-                            format!("Phân loại ({active_label_count}) ▾")
+                            format!("Phân loại ({active_label_count}) ⌄")
                         } else {
-                            "Phân loại ▾".to_string()
+                            "Phân loại ⌄".to_string()
                         };
                         ui.scope(|ui| {
                             ui.visuals_mut().widgets.inactive.weak_bg_fill =
@@ -986,6 +994,14 @@ pub fn render_sidebar(
                         }
                     });
                 });
+                // Full-width subtle hairline under the sidebar tab strip matching live Zalo PC 26.12.10.
+                let div_y = ui.cursor().top();
+                ui.painter().hline(
+                    (panel_rect.left())..=(panel_rect.right()),
+                    div_y,
+                    egui::Stroke::new(1.0_f32, p.border_soft),
+                );
+                ui.add_space(2.0);
             }
 
             if sctx.hidden_chats_unlocked {
@@ -1541,12 +1557,14 @@ pub fn render_sidebar(
                                                                                 egui::vec2(13.0, 13.0),
                                                                                 egui::Sense::hover(),
                                                                             );
-                                                                            icons::paint_icon(
+                                                                            icons::paint_icon_ex(
                                                                                 ui.painter(),
                                                                                 gr.center(),
-                                                                                11.5,
+                                                                                12.0,
                                                                                 Icon::Contacts,
                                                                                 p.muted,
+                                                                                true,
+                                                                                if is_active { p.row_active } else { p.sidebar },
                                                                             );
                                                                         }
                                                                         if c.is_official_account() {

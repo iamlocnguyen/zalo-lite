@@ -8,6 +8,7 @@ use crate::ui::theme::{self, ThemePalette};
 /// User actions emitted by [`render_custom_titlebar`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitlebarAction {
+    LockScreen,
     Minimize,
     ToggleMaximize,
     CloseWindow,
@@ -23,8 +24,9 @@ pub enum AuthScreenAction {
     SwitchAccount(String),
 }
 
-/// Renders the 40px Zalo PC custom titlebar with integrated blue nav-rail cap,
-/// window drag/double-click maximize, and enlarged Windows-style Minimize/Maximize/Close controls.
+/// Renders the 32pt Zalo PC custom titlebar with integrated 70pt nav-rail cap,
+/// native drag/double-click/Win11 Snap Layouts integration, and 4 right-aligned controls
+/// (`Lock`, `Minimize`, `Maximize/Restore`, `Close`) spaced 52pt apart.
 pub fn render_custom_titlebar(
     ctx: &egui::Context,
     p: &ThemePalette,
@@ -33,11 +35,29 @@ pub fn render_custom_titlebar(
 ) -> Option<TitlebarAction> {
     let mut action = None;
     let is_maximized = ctx.input(|i| i.viewport().maximized == Some(true));
+    let native_frame = crate::sw_host::is_native_frame_active();
+    let max_nc_hovered = native_frame && crate::sw_host::is_native_max_btn_hovered();
     let account_title = account_name
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .map(|n| format!("Zalo - {n}"))
         .unwrap_or_else(|| "Zalo".to_string());
+
+    let btn_w = 52.0_f32;
+    let num_btns = if is_logged_in { 4 } else { 3 };
+    let controls_w = btn_w * num_btns as f32;
+    // Publish live titlebar metrics to the Win32 `WM_NCHITTEST` subclass:
+    // Maximize/Restore is always the 2nd button from the right (`[2*btn_w .. btn_w]`).
+    crate::sw_host::set_native_titlebar_metrics(
+        theme::TITLEBAR_H,
+        controls_w,
+        if is_logged_in {
+            Some((btn_w * 2.0, btn_w))
+        } else {
+            // Compact login window still allows maximize/restore button hit-testing when enabled.
+            Some((btn_w * 2.0, btn_w))
+        },
+    );
 
     egui::TopBottomPanel::top("zalo_custom_titlebar")
         .exact_height(theme::TITLEBAR_H)
@@ -51,118 +71,134 @@ pub fn render_custom_titlebar(
                     egui::pos2(bar_rect.left() + theme::NAV_RAIL_W, bar_rect.bottom()),
                 );
                 ui.painter().rect_filled(rail_cap, 0.0, p.nav_rail_bg);
-                if p.is_dark {
-                    ui.painter().vline(
-                        rail_cap.right(),
-                        rail_cap.y_range(),
-                        egui::Stroke::new(1.0_f32, p.border),
-                    );
-                }
             }
             let right_start = if is_logged_in {
                 bar_rect.left() + theme::NAV_RAIL_W
             } else {
                 bar_rect.left()
             };
-            ui.painter().hline(
-                right_start..=bar_rect.right(),
-                bar_rect.bottom() - 0.5,
-                egui::Stroke::new(1.0_f32, p.border_soft),
-            );
 
-            let btn_w = 56.0_f32;
-            let controls_w = btn_w * 3.0;
-            let drag_rect = egui::Rect::from_min_max(
-                egui::pos2(right_start, bar_rect.top()),
-                egui::pos2((bar_rect.right() - controls_w).max(right_start), bar_rect.bottom()),
-            );
-            let drag_resp = ui.interact(
-                drag_rect,
-                egui::Id::new("zalo_titlebar_drag"),
-                egui::Sense::click_and_drag(),
-            );
-            if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            } else if drag_resp.double_clicked() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            if !native_frame {
+                let drag_rect = egui::Rect::from_min_max(
+                    egui::pos2(right_start, bar_rect.top()),
+                    egui::pos2(
+                        (bar_rect.right() - controls_w).max(right_start),
+                        bar_rect.bottom(),
+                    ),
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    egui::Id::new("zalo_titlebar_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                } else if drag_resp.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                }
             }
 
-            // Title text matching Zalo PC (`Zalo` or `Zalo - AccountName`)
-            let title_x = right_start + 12.0;
+            // Title text matching live Zalo PC 26.12.10 (`16pt` left pad, `13pt` font, clean chrome).
+            let title_x = right_start + 16.0;
             if !is_logged_in {
-                let badge_c = egui::pos2(title_x + 10.0, bar_rect.center().y);
-                icons::paint_zalo_badge(ui.painter(), badge_c, 20.0);
+                let badge_c = egui::pos2(title_x + 8.0, bar_rect.center().y);
+                icons::paint_zalo_badge(ui.painter(), badge_c, 16.0);
                 ui.painter().text(
-                    egui::pos2(title_x + 26.0, bar_rect.center().y),
+                    egui::pos2(title_x + 22.0, bar_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "Zalo",
-                    egui::FontId::proportional(14.5),
+                    egui::FontId::proportional(13.0),
                     p.text,
                 );
             } else {
-                // Match live Zalo PC 26.12.10: clean text title without redundant mini icon when logged in.
                 ui.painter().text(
                     egui::pos2(title_x, bar_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     account_title,
-                    egui::FontId::proportional(14.5),
+                    egui::FontId::proportional(13.0),
                     p.text,
                 );
             }
 
-            // Right-aligned window controls: Minimize, Maximize/Restore, Close-to-Tray
+            // Right-aligned controls: [Lock], Minimize, Maximize/Restore, Close-to-Tray.
             let btns_origin_x = bar_rect.right() - controls_w;
-            let specs = [
-                (0, Icon::WinMinimize, false, "Thu nhỏ"),
-                (
-                    1,
-                    if is_maximized {
-                        Icon::WinRestore
-                    } else {
-                        Icon::WinMaximize
-                    },
-                    false,
-                    if is_maximized { "Khôi phục" } else { "Phóng to" },
-                ),
-                (2, Icon::Close, true, "Đóng"),
-            ];
-            for (idx, icon, is_close, tip) in specs {
+            let specs: &[(usize, Icon, bool, bool, &str)] = if is_logged_in {
+                &[
+                    (0, Icon::Lock, false, false, "Khóa màn hình Zalo (Ctrl+L)"),
+                    (1, Icon::WinMinimize, false, false, "Thu nhỏ"),
+                    (
+                        2,
+                        if is_maximized {
+                            Icon::WinRestore
+                        } else {
+                            Icon::WinMaximize
+                        },
+                        false,
+                        true,
+                        if is_maximized { "Khôi phục" } else { "Phóng to" },
+                    ),
+                    (3, Icon::Close, true, false, "Đóng"),
+                ]
+            } else {
+                &[
+                    (1, Icon::WinMinimize, false, false, "Thu nhỏ"),
+                    (
+                        2,
+                        if is_maximized {
+                            Icon::WinRestore
+                        } else {
+                            Icon::WinMaximize
+                        },
+                        false,
+                        true,
+                        if is_maximized { "Khôi phục" } else { "Phóng to" },
+                    ),
+                    (3, Icon::Close, true, false, "Đóng"),
+                ]
+            };
+            for (slot, &(code, icon, is_close, is_max, tip)) in specs.iter().enumerate() {
                 let r = egui::Rect::from_min_size(
-                    egui::pos2(btns_origin_x + idx as f32 * btn_w, bar_rect.top()),
+                    egui::pos2(btns_origin_x + slot as f32 * btn_w, bar_rect.top()),
                     egui::vec2(btn_w, theme::TITLEBAR_H),
                 );
                 let resp = ui
                     .interact(
                         r,
-                        egui::Id::new(("zalo_title_btn", idx)),
+                        egui::Id::new(("zalo_title_btn", code)),
                         egui::Sense::click(),
                     )
                     .on_hover_text(tip);
-                if resp.hovered() {
+                let is_hovered = resp.hovered() || (is_max && max_nc_hovered);
+                if is_hovered {
                     let fill = if is_close {
                         egui::Color32::from_rgb(0xC4, 0x2B, 0x1C)
+                    } else if p.is_dark {
+                        egui::Color32::from_rgb(0x2B, 0x2E, 0x33)
                     } else {
                         p.row_hover
                     };
                     ui.painter().rect_filled(r, 0.0, fill);
                 }
-                let fg = if is_close && resp.hovered() {
+                let fg = if is_close && is_hovered {
                     egui::Color32::WHITE
                 } else {
                     p.subtext
                 };
-                icons::paint_icon(ui.painter(), r.center(), 14.5, icon, fg);
-                if resp.clicked() {
-                    action = Some(match idx {
-                        0 => TitlebarAction::Minimize,
-                        1 => TitlebarAction::ToggleMaximize,
+                icons::paint_icon(ui.painter(), r.center(), 12.0, icon, fg);
+                // When native HTMAXBUTTON is active, Win32 WM_NCLBUTTONUP toggles maximize
+                // directly so Windows 11 Snap Layouts keep working without double-toggling.
+                if resp.clicked() && !(is_max && native_frame) {
+                    action = Some(match code {
+                        0 => TitlebarAction::LockScreen,
+                        1 => TitlebarAction::Minimize,
+                        2 => TitlebarAction::ToggleMaximize,
                         _ => TitlebarAction::CloseWindow,
                     });
                 }
             }
         });
 
-    if !is_maximized {
+    if !is_maximized && !native_frame {
         let screen = ctx.input(|i| i.viewport_rect());
         ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
@@ -461,9 +497,15 @@ pub fn render_auth_screen(
     action
 }
 
-/// Renders the Zalo PC empty-state welcome slide carousel when no conversation is selected.
+/// Renders the Zalo PC 26.12.10 open-canvas welcome slide carousel when no conversation is selected
+/// (flat background, no bordered card, 6 dots, and far-edge `<` / `>` chevrons).
 pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slide: &mut usize) {
     const WELCOME_SLIDES: &[(&str, &str, Icon)] = &[
+        (
+            "Chụp & chia sẻ màn hình tức thì",
+            "Nhấn Alt+A hoặc nút Chụp màn hình để khoanh vùng, chú thích và gửi thẳng vào cuộc trò chuyện.",
+            Icon::Screenshot,
+        ),
         (
             "Nhắn tin nhiều hơn, soạn thảo ít hơn",
             "Sử dụng Tin nhắn nhanh (gõ /) để lưu sẵn các tin nhắn thường dùng và gửi tức thì trong hội thoại.",
@@ -475,8 +517,18 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
             Icon::Pin,
         ),
         (
+            "Quản lý công việc ngay trên Zalo",
+            "Theo dõi việc cần làm (To-Do) và lời nhắc theo từng cuộc trò chuyện để không bỏ sót đầu việc.",
+            Icon::Todo,
+        ),
+        (
+            "Tìm kiếm không dấu siêu tốc",
+            "Nhấn Ctrl+K để tìm liên hệ, tin nhắn và tệp tin tức thì bằng SQLite FTS5 cục bộ.",
+            Icon::Search,
+        ),
+        (
             "Cloud của tôi & Đồng bộ A–Z",
-            "Lưu trữ tài liệu cá nhân trên Cloud của tôi, tìm kiếm không dấu tức thì và bảo vệ bằng DPAPI.",
+            "Lưu trữ tài liệu cá nhân trên Cloud của tôi, bảo vệ phiên an toàn bằng mã hóa DPAPI.",
             Icon::Cloud,
         ),
     ];
@@ -485,17 +537,77 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(p.surface))
         .show(ctx, |ui| {
+            let pane_rect = ui.max_rect();
+            ui.set_clip_rect(pane_rect);
+            let compact = pane_rect.width() < 360.0;
+            // Far-edge `<` and `>` chevrons matching live Zalo PC 26.12.10 onboarding carousel.
+            if !compact {
+            let left_r = egui::Rect::from_center_size(
+                egui::pos2(pane_rect.left() + 30.0, pane_rect.center().y + 18.0),
+                egui::vec2(44.0, 64.0),
+            );
+            let right_r = egui::Rect::from_center_size(
+                egui::pos2(pane_rect.right() - 30.0, pane_rect.center().y + 18.0),
+                egui::vec2(44.0, 64.0),
+            );
+            let left_resp = ui
+                .interact(
+                    left_r,
+                    egui::Id::new("welcome_prev_slide"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Trang trước");
+            let right_resp = ui
+                .interact(
+                    right_r,
+                    egui::Id::new("welcome_next_slide"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Trang tiếp");
+            let chevron_col = p.primary;
+            icons::paint_icon(
+                ui.painter(),
+                left_r.center(),
+                22.0,
+                Icon::ChevronLeft,
+                if left_resp.hovered() {
+                    chevron_col
+                } else {
+                    chevron_col.gamma_multiply(0.8)
+                },
+            );
+            icons::paint_icon(
+                ui.painter(),
+                right_r.center(),
+                22.0,
+                Icon::ChevronRight,
+                if right_resp.hovered() {
+                    chevron_col
+                } else {
+                    chevron_col.gamma_multiply(0.8)
+                },
+            );
+            if left_resp.clicked() {
+                *welcome_slide = (slide_idx + WELCOME_SLIDES.len() - 1) % WELCOME_SLIDES.len();
+            }
+            if right_resp.clicked() {
+                *welcome_slide = (slide_idx + 1) % WELCOME_SLIDES.len();
+            }
+            }
+
             ui.vertical_centered(|ui| {
-                ui.add_space(((ui.available_height() - 380.0) * 0.36).max(32.0));
+                ui.add_space(((pane_rect.height() - 460.0) * 0.34).max(36.0));
                 ui.label(
                     egui::RichText::new("Chào mừng đến với Zalo PC!")
-                        .size(22.0)
+                        .size(if compact { 18.0 } else { 22.0 })
                         .strong()
                         .color(p.text),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.allocate_ui(
-                    egui::vec2((ui.available_width() - 48.0).clamp(240.0, 480.0), 0.0),
+                    egui::vec2((ui.available_width() - if compact { 24.0 } else { 96.0 }).clamp(160.0, 480.0), 0.0),
                     |ui| {
                         ui.vertical_centered(|ui| {
                             ui.add(
@@ -503,7 +615,7 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                                     egui::RichText::new(
                                         "Khám phá những tiện ích hỗ trợ làm việc và trò chuyện cùng người thân, bạn bè được tối ưu hóa cho máy tính của bạn.",
                                     )
-                                    .size(15.0)
+                                    .size(14.0)
                                     .color(p.subtext),
                                 )
                                 .wrap(),
@@ -511,101 +623,159 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                         });
                     },
                 );
-                ui.add_space(26.0);
+                ui.add_space(46.0);
 
-                let card_inner_w = (ui.available_width() - 160.0).clamp(260.0, 360.0);
-                let row_w =
-                    34.0 * 2.0 + card_inner_w + 56.0 + ui.spacing().item_spacing.x * 2.0;
-                ui.horizontal(|ui| {
-                    ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
-                    if icons::icon_button(
-                        ui,
-                        p,
-                        Icon::ChevronLeft,
-                        18.0,
-                        egui::vec2(34.0, 34.0),
-                        p.subtext,
-                        false,
-                        "Trang trước",
-                    )
-                    .clicked()
-                    {
-                        *welcome_slide =
-                            (slide_idx + WELCOME_SLIDES.len() - 1) % WELCOME_SLIDES.len();
-                    }
+                // Flat open illustration directly on the canvas (no boxed card frame).
+                let ill_scale = (pane_rect.width() / 360.0).clamp(0.58, 1.0);
+                let (ill_r, _) = ui.allocate_exact_size(
+                    egui::vec2(260.0 * ill_scale, 170.0 * ill_scale),
+                    egui::Sense::hover(),
+                );
+                let cx = ill_r.center();
+                let halo_fill = egui::Color32::from_rgba_unmultiplied(
+                    0x00,
+                    0x68,
+                    0xFF,
+                    if p.is_dark { 30 } else { 22 },
+                );
+                ui.painter().circle_filled(cx, 78.0 * ill_scale, halo_fill);
+                ui.painter().circle_filled(
+                    egui::pos2(cx.x - 92.0 * ill_scale, cx.y + 34.0 * ill_scale),
+                    24.0 * ill_scale,
+                    if p.is_dark {
+                        egui::Color32::from_rgb(0xC9, 0xDF, 0xFC)
+                    } else {
+                        egui::Color32::from_rgb(0xE5, 0xF1, 0xFF)
+                    },
+                );
+                icons::paint_icon(
+                    ui.painter(),
+                    egui::pos2(cx.x - 92.0 * ill_scale, cx.y + 34.0 * ill_scale),
+                    20.0 * ill_scale,
+                    s_icon,
+                    p.nav_blue,
+                );
+                let frame_r = egui::Rect::from_center_size(
+                    egui::pos2(cx.x - 8.0 * ill_scale, cx.y + 6.0 * ill_scale),
+                    egui::vec2(148.0 * ill_scale, 102.0 * ill_scale),
+                );
+                ui.painter().rect_filled(
+                    frame_r,
+                    12.0 * ill_scale,
+                    if p.is_dark {
+                        egui::Color32::from_rgb(0x2D, 0x4E, 0x80)
+                    } else {
+                        egui::Color32::from_rgb(0xD8, 0xEA, 0xFF)
+                    },
+                );
+                ui.painter().circle_filled(
+                    egui::pos2(frame_r.left() + 36.0 * ill_scale, frame_r.top() + 32.0 * ill_scale),
+                    11.0 * ill_scale,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+                );
+                let pill_r = egui::Rect::from_min_size(
+                    egui::pos2(frame_r.right() - 40.0 * ill_scale, frame_r.top() - 18.0 * ill_scale),
+                    egui::vec2(88.0 * ill_scale, 82.0 * ill_scale),
+                );
+                ui.painter().rect_filled(
+                    pill_r,
+                    10.0 * ill_scale,
+                    if p.is_dark {
+                        egui::Color32::from_rgb(0xEE, 0xF4, 0xFD)
+                    } else {
+                        egui::Color32::WHITE
+                    },
+                );
+                for (i, w_bar) in [56.0_f32, 64.0, 44.0].iter().enumerate() {
+                    let br = egui::Rect::from_min_size(
+                        egui::pos2(
+                            pill_r.left() + 12.0 * ill_scale,
+                            pill_r.top() + (20.0 + i as f32 * 14.0) * ill_scale,
+                        ),
+                        egui::vec2(*w_bar * ill_scale, 6.0 * ill_scale),
+                    );
+                    ui.painter().rect_filled(
+                        br,
+                        3.0 * ill_scale,
+                        egui::Color32::from_rgb(0x8F, 0xBF, 0xFF),
+                    );
+                }
+                let cta_r = egui::Rect::from_center_size(
+                    egui::pos2(pill_r.center().x + 6.0 * ill_scale, pill_r.bottom() - 2.0 * ill_scale),
+                    egui::vec2(70.0 * ill_scale, 24.0 * ill_scale),
+                );
+                ui.painter().rect_filled(cta_r, 6.0 * ill_scale, p.nav_blue);
+                ui.painter().circle_filled(
+                    egui::pos2(frame_r.center().x, frame_r.center().y + 4.0 * ill_scale),
+                    24.0 * ill_scale,
+                    p.nav_blue,
+                );
+                icons::paint_icon_ex(
+                    ui.painter(),
+                    egui::pos2(frame_r.center().x, frame_r.center().y + 4.0 * ill_scale),
+                    22.0 * ill_scale,
+                    s_icon,
+                    egui::Color32::WHITE,
+                    true,
+                    p.nav_blue,
+                );
 
-                    egui::Frame::NONE
-                        .fill(if p.is_dark { p.elevated } else { p.primary_soft })
-                        .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
-                        .corner_radius(14.0)
-                        .inner_margin(egui::Margin::symmetric(28, 22))
-                        .show(ui, |ui| {
-                            ui.set_width(card_inner_w);
-                            ui.vertical_centered(|ui| {
-                                let (r, _) = ui.allocate_exact_size(
-                                    egui::vec2(64.0, 64.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().circle_filled(r.center(), 31.0, p.nav_blue);
-                                icons::paint_icon_ex(
-                                    ui.painter(),
-                                    r.center(),
-                                    28.0,
-                                    s_icon,
-                                    egui::Color32::WHITE,
-                                    true,
-                                    p.nav_blue,
-                                );
-                                ui.add_space(14.0);
-                                ui.label(
+                ui.add_space(if compact { 20.0 } else { 34.0 });
+                ui.allocate_ui(
+                    egui::vec2(
+                        (ui.available_width() - if compact { 24.0 } else { 96.0 })
+                            .clamp(140.0, 520.0),
+                        0.0,
+                    ),
+                    |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Label::new(
                                     egui::RichText::new(s_title)
-                                        .size(16.0)
+                                        .size(if compact { 15.5 } else { 18.0 })
                                         .strong()
                                         .color(p.primary),
-                                );
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(s_desc)
-                                            .size(13.2)
-                                            .color(p.subtext),
-                                    )
-                                    .wrap(),
-                                );
-                            });
+                                )
+                                .wrap(),
+                            );
                         });
+                    },
+                );
+                ui.add_space(8.0);
+                ui.allocate_ui(
+                    egui::vec2((ui.available_width() - if compact { 24.0 } else { 96.0 }).clamp(160.0, 520.0), 0.0),
+                    |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(s_desc)
+                                        .size(14.0)
+                                        .color(p.subtext),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    },
+                );
 
-                    if icons::icon_button(
-                        ui,
-                        p,
-                        Icon::ChevronRight,
-                        18.0,
-                        egui::vec2(34.0, 34.0),
-                        p.subtext,
-                        false,
-                        "Trang tiếp",
-                    )
-                    .clicked()
-                    {
-                        *welcome_slide = (slide_idx + 1) % WELCOME_SLIDES.len();
-                    }
-                });
-
-                ui.add_space(14.0);
-                let dots_w = WELCOME_SLIDES.len() as f32 * 12.0
-                    + (WELCOME_SLIDES.len().saturating_sub(1) as f32)
-                        * ui.spacing().item_spacing.x;
+                ui.add_space(40.0);
+                let dots_w = WELCOME_SLIDES.len() as f32 * 14.0
+                    + (WELCOME_SLIDES.len().saturating_sub(1) as f32) * 6.0;
                 ui.horizontal(|ui| {
                     ui.add_space(((ui.available_width() - dots_w) * 0.5).max(0.0));
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     for i in 0..WELCOME_SLIDES.len() {
-                        let (dr, dresp) = ui.allocate_exact_size(
-                            egui::vec2(12.0, 12.0),
-                            egui::Sense::click(),
-                        );
+                        let (dr, dresp) = ui
+                            .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+                        let dresp = dresp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         ui.painter().circle_filled(
                             dr.center(),
-                            if i == slide_idx { 4.5 } else { 3.5 },
-                            if i == slide_idx { p.primary } else { p.border },
+                            4.0,
+                            if i == slide_idx {
+                                p.primary
+                            } else {
+                                p.border
+                            },
                         );
                         if dresp.clicked() {
                             *welcome_slide = i;

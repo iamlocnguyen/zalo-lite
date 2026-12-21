@@ -1881,9 +1881,10 @@ pub fn render_chat_feed(
                         }
                     }
                     if m.is_self {
-                        let pad = if borderless_media { 4.0 } else { 26.0 };
+                        // Align self bubbles tightly near the right edge (~8-10pt) matching live Zalo PC 26.12.10.
+                        let pad = if borderless_media { 4.0 } else { 20.0 };
                         let total_w = (self_content_w + pad).min(max_bubble_w);
-                        let spacer = (row_avail_w - total_w - select_gutter - 4.0).max(0.0);
+                        let spacer = (row_avail_w - total_w - select_gutter).max(0.0);
                         ui.add_space(spacer);
                     } else if meta.show_avatar {
                         let resolved_sender = if feed.thread_type == 1 {
@@ -2978,37 +2979,37 @@ pub fn render_chat_feed(
                                     .corner_radius(10.0)
                                     .inner_margin(egui::Margin::symmetric(8, 2))
                                     .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            let (icon, label, tint) = if is_delivered {
-                                                (
-                                                    Icon::DoubleCheck,
-                                                    "Đã nhận".to_string(),
-                                                    egui::Color32::from_rgb(225, 230, 240),
-                                                )
-                                            } else {
-                                                (
-                                                    Icon::Check,
-                                                    "Đã gửi".to_string(),
-                                                    egui::Color32::from_rgb(200, 206, 218),
-                                                )
-                                            };
-                                            let (ir, _) = ui.allocate_exact_size(
-                                                egui::vec2(12.0, 11.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            icons::paint_icon(
-                                                ui.painter(),
-                                                ir.center(),
-                                                10.5,
-                                                icon,
-                                                tint,
-                                            );
-                                            ui.colored_label(
-                                                tint,
-                                                egui::RichText::new(label).size(10.5),
-                                            );
-                                        });
+                                        // Parent layout is right-to-left: emit label first, then icon so
+                                        // the pill stays shrink-wrapped and renders as `✓ Đã gửi`.
+                                        let (icon, label, tint) = if is_delivered {
+                                            (
+                                                Icon::DoubleCheck,
+                                                "Đã nhận".to_string(),
+                                                egui::Color32::from_rgb(225, 230, 240),
+                                            )
+                                        } else {
+                                            (
+                                                Icon::Check,
+                                                "Đã gửi".to_string(),
+                                                egui::Color32::from_rgb(200, 206, 218),
+                                            )
+                                        };
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.colored_label(
+                                            tint,
+                                            egui::RichText::new(label).size(10.5),
+                                        );
+                                        let (ir, _) = ui.allocate_exact_size(
+                                            egui::vec2(12.0, 11.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        icons::paint_icon(
+                                            ui.painter(),
+                                            ir.center(),
+                                            10.5,
+                                            icon,
+                                            tint,
+                                        );
                                     });
                             }
                         });

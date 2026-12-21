@@ -127,7 +127,7 @@ pub fn paint_icon_ex(
     cutout: egui::Color32,
 ) {
     let s = size / 16.0;
-    let stroke = egui::Stroke::new((1.55 * s).clamp(1.2, 2.2), color);
+    let stroke = egui::Stroke::new((1.4 * s).clamp(1.1, 2.0), color);
     let p = |dx: f32, dy: f32| center + egui::vec2(dx * s, dy * s);
     let inner_col = if filled && cutout != egui::Color32::TRANSPARENT {
         cutout
@@ -137,21 +137,21 @@ pub fn paint_icon_ex(
 
     match icon {
         Icon::Chat => {
-            let rect = egui::Rect::from_center_size(p(0.0, -0.8), egui::vec2(12.6 * s, 9.8 * s));
+            let rect = egui::Rect::from_center_size(p(0.0, -0.8), egui::vec2(12.2 * s, 9.6 * s));
             if filled {
-                painter.rect_filled(rect, 3.4 * s, color);
+                painter.rect_filled(rect, 3.6 * s, color);
                 painter.add(egui::Shape::convex_polygon(
-                    vec![p(-3.6, 3.4), p(-5.0, 6.2), p(-0.6, 3.8)],
+                    vec![p(-3.4, 3.3), p(-4.8, 6.0), p(-0.5, 3.7)],
                     color,
                     egui::Stroke::NONE,
                 ));
-                painter.circle_filled(p(-2.8, -0.8), 1.0 * s, inner_col);
-                painter.circle_filled(p(0.0, -0.8), 1.0 * s, inner_col);
-                painter.circle_filled(p(2.8, -0.8), 1.0 * s, inner_col);
+                painter.circle_filled(p(-2.8, -0.8), 1.05 * s, inner_col);
+                painter.circle_filled(p(0.0, -0.8), 1.05 * s, inner_col);
+                painter.circle_filled(p(2.8, -0.8), 1.05 * s, inner_col);
             } else {
-                painter.rect_stroke(rect, 3.4 * s, stroke, egui::StrokeKind::Middle);
-                painter.line_segment([p(-2.6, 4.0), p(-4.8, 6.2)], stroke);
-                painter.line_segment([p(-4.8, 6.2), p(0.2, 4.0)], stroke);
+                painter.rect_stroke(rect, 3.6 * s, stroke, egui::StrokeKind::Middle);
+                painter.line_segment([p(-2.6, 3.9), p(-4.8, 6.0)], stroke);
+                painter.line_segment([p(-4.8, 6.0), p(0.2, 3.9)], stroke);
                 painter.circle_filled(p(-2.8, -0.8), 0.9 * s, color);
                 painter.circle_filled(p(0.0, -0.8), 0.9 * s, color);
                 painter.circle_filled(p(2.8, -0.8), 0.9 * s, color);

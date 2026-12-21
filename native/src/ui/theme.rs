@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Exact Zalo PC 26.12.10 geometry constants (in logical points),
-/// verified against `app.asar` CSS and live 125% DPI screenshots.
-pub const TITLEBAR_H: f32 = 40.0;
+/// verified live against `Zalo PC 26.12.10` at 125% DPI (`app.asar` CSS + screenshots).
+pub const TITLEBAR_H: f32 = 32.0;
 pub const NAV_RAIL_W: f32 = 70.0;
 pub const SIDEBAR_W: f32 = 344.0;
 pub const SEARCH_INPUT_H: f32 = 32.0;
@@ -50,6 +50,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_false() -> bool {
+    false
+}
+
 /// Persisted UI preferences stored in `<data_dir>/ui_prefs.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPreferences {
@@ -63,7 +67,7 @@ pub struct UiPreferences {
     pub show_at_suggest: bool,
     #[serde(default = "default_true")]
     pub show_sticker_suggest: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub priority_other_split: bool,
     /// Selected chat wallpaper preset (`""`, `"ocean"`, `"sky"`, `"mint"`, `"warm"`) or `"file:<path>"`.
     #[serde(default)]
@@ -122,7 +126,7 @@ impl Default for UiPreferences {
             show_link_preview: true,
             show_at_suggest: true,
             show_sticker_suggest: true,
-            priority_other_split: true,
+            priority_other_split: false,
             chat_wallpaper: String::new(),
             download_dir: String::new(),
             launch_at_startup: false,
@@ -379,28 +383,29 @@ pub const ZALO_DARK: ThemePalette = ThemePalette {
     nav_blue: egui::Color32::from_rgb(0x00, 0x68, 0xFF),
     nav_blue_active: egui::Color32::from_rgb(0x00, 0x5A, 0xE0),
     nav_rail_bg: egui::Color32::from_rgb(0x12, 0x14, 0x16),
-    nav_rail_active: egui::Color32::from_rgba_premultiplied(20, 20, 20, 20),  // subtle active tile on #121416
-    nav_rail_hover: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),   // rgba(255,255,255,0.1)
+    // Opaque tile matching `#121416` blended with `hsla(0,0%,100%,0.05)` so icon cutouts stay crisp.
+    nav_rail_active: egui::Color32::from_rgb(0x1E, 0x20, 0x22),
+    nav_rail_hover: egui::Color32::from_rgb(0x28, 0x2A, 0x2C),
     auth_bg: egui::Color32::from_rgb(0x12, 0x14, 0x16),
-    bg_canvas: egui::Color32::from_rgb(0x16, 0x19, 0x1D),  // --layer-background-CSC
-    sidebar: egui::Color32::from_rgb(0x22, 0x26, 0x2B),    // --layer-background
-    surface: egui::Color32::from_rgb(0x22, 0x26, 0x2B),
+    bg_canvas: egui::Color32::from_rgb(0x17, 0x19, 0x1D),  // live Zalo PC 26.12.10 canvas
+    sidebar: egui::Color32::from_rgb(0x23, 0x26, 0x2B),    // live Zalo PC 26.12.10 surface
+    surface: egui::Color32::from_rgb(0x23, 0x26, 0x2B),
     elevated: egui::Color32::from_rgb(0x1D, 0x20, 0x25),   // --layer-background-subtle
-    input_bg: egui::Color32::from_rgb(0x16, 0x19, 0x1D),   // --input-field-bg-filled
+    input_bg: egui::Color32::from_rgb(0x17, 0x19, 0x1D),   // --input-field-bg-filled
     row_active: egui::Color32::from_rgb(0x1F, 0x34, 0x4D), // --layer-background-selected
-    row_hover: egui::Color32::from_rgba_premultiplied(13, 13, 13, 13),        // rgba(255,255,255,0.05)
+    row_hover: egui::Color32::from_rgb(0x2D, 0x31, 0x37),  // crisp subtle hover on #23262B
     border: egui::Color32::from_rgb(0x38, 0x40, 0x4A),
-    border_soft: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),      // --divider rgba(255,255,255,0.1)
+    border_soft: egui::Color32::from_rgb(0x18, 0x1B, 0x1E), // live Zalo PC 26.12.10 hairline divider
     text: egui::Color32::from_rgb(0xDF, 0xE2, 0xE7),
     subtext: egui::Color32::from_rgb(0x9F, 0xAC, 0xBC),
     muted: egui::Color32::from_rgb(0x73, 0x82, 0x96),
     primary: egui::Color32::from_rgb(0x66, 0xA6, 0xFF),
     primary_soft: egui::Color32::from_rgb(0x00, 0x21, 0x52),
     selection_bg: egui::Color32::from_rgb(0x00, 0x45, 0xAD),
-    self_bubble: egui::Color32::from_rgb(0x1F, 0x34, 0x4D), // --blue-message
-    self_border: egui::Color32::from_rgb(0x27, 0x43, 0x62),
+    self_bubble: egui::Color32::from_rgb(0x24, 0x33, 0x4B), // live Zalo PC 26.12.10 --blue-message
+    self_border: egui::Color32::from_rgb(0x2D, 0x40, 0x5A), // subtle inset sheen matching --shadow-bubble
     peer_bubble: egui::Color32::from_rgb(0x28, 0x2D, 0x33), // --white-message
-    peer_border: egui::Color32::from_rgb(0x38, 0x40, 0x4A),
+    peer_border: egui::Color32::from_rgb(0x33, 0x39, 0x42),
     date_pill_bg: egui::Color32::from_rgb(0x2C, 0x32, 0x3A),
     date_pill_text: egui::Color32::from_rgb(0xDF, 0xE2, 0xE7),
     self_quote_bg: egui::Color32::from_black_alpha(76),     // --blue-quote rgba(0,0,0,0.3)
@@ -462,19 +467,19 @@ pub fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
 
     style.text_styles.insert(
         egui::TextStyle::Heading,
-        egui::FontId::new(19.0, egui::FontFamily::Proportional),
+        egui::FontId::new(18.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Body,
-        egui::FontId::new(15.8, egui::FontFamily::Proportional),
+        egui::FontId::new(14.0, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        egui::FontId::new(14.5, egui::FontFamily::Proportional),
+        egui::FontId::new(13.5, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::new(12.8, egui::FontFamily::Proportional),
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
     );
 
     let mut visuals = if p.is_dark {
@@ -692,17 +697,29 @@ pub fn draw_group_avatar(
         }
         if member_count > 0 {
             let cnt_txt = if member_count > 99 {
-                "99+".to_string()
+                "99".to_string()
             } else {
                 member_count.to_string()
             };
-            let badge_pos = egui::pos2(rect.right() - 8.0, rect.bottom() - 7.0);
-            let badge_rect = egui::Rect::from_center_size(badge_pos, egui::vec2(19.0, 14.0));
-            ui.painter().rect_filled(badge_rect, 7.0, p.elevated);
+            let badge_pos = egui::pos2(rect.right() - 9.0, rect.bottom() - 8.5);
+            let badge_r = 9.0_f32;
+            let badge_rect = egui::Rect::from_center_size(
+                badge_pos,
+                egui::vec2(
+                    if cnt_txt.len() >= 2 { 20.0 } else { badge_r * 2.0 },
+                    badge_r * 2.0,
+                ),
+            );
+            let pill_bg = if p.is_dark {
+                egui::Color32::from_rgb(0x16, 0x19, 0x1D)
+            } else {
+                p.elevated
+            };
+            ui.painter().rect_filled(badge_rect, badge_r, pill_bg);
             ui.painter().rect_stroke(
                 badge_rect,
-                7.0,
-                egui::Stroke::new(1.0_f32, p.sidebar),
+                badge_r,
+                egui::Stroke::new(1.5_f32, p.sidebar),
                 egui::StrokeKind::Outside,
             );
             ui.painter().text(
