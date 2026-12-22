@@ -641,7 +641,7 @@ pub fn sync_single_thread_history(
         id_cache.insert(global_uid.clone(), wire_id.to_string());
         let prefix = if thread_type == 1 { "group" } else { "oneone" };
         SyncQuery {
-            partition: format!("{prefix}_{global_uid}"),
+            partition: format!("{prefix}/{global_uid}"),
             from: 0,
             to: MAX_SAFE_JS_INT,
             limit: UNLIMITED,

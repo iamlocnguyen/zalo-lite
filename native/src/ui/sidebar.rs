@@ -119,9 +119,29 @@ impl SidebarState {
 
     /// Rebuilds cached visible sidebar rows only when conversation data, labels, or filters change.
     pub fn ensure_cache(&mut self, ctx: &SidebarContext<'_>, query_folded: &str) {
+        let labels_match = self.cache_key.selected_labels_key.len() == self.selected_label_ids.len()
+            && self
+                .cache_key
+                .selected_labels_key
+                .iter()
+                .all(|id| self.selected_label_ids.contains(id));
+        if self.cache_key.data_rev == ctx.sidebar_data_rev
+            && self.cache_key.conv_filter == Some(self.conv_filter)
+            && self.cache_key.conv_unread_only == self.conv_unread_only
+            && self.cache_key.filter_strangers_only == self.filter_strangers_only
+            && self.cache_key.stranger_folder_open == self.stranger_folder_open
+            && self.cache_key.hidden_chats_unlocked == ctx.hidden_chats_unlocked
+            && self.cache_key.priority_other_split == ctx.priority_other_split
+            && self.cache_key.global_search_tab == self.global_search_tab
+            && labels_match
+            && self.cache_key.query_folded == query_folded
+            && self.cache_key.own_uid == ctx.own_uid
+        {
+            return;
+        }
         let mut selected_labels_key: Vec<i64> = self.selected_label_ids.iter().copied().collect();
         selected_labels_key.sort_unstable();
-        let key = SidebarCacheKey {
+        self.cache_key = SidebarCacheKey {
             data_rev: ctx.sidebar_data_rev,
             conv_filter: Some(self.conv_filter),
             conv_unread_only: self.conv_unread_only,
@@ -134,10 +154,6 @@ impl SidebarState {
             query_folded: query_folded.to_string(),
             own_uid: ctx.own_uid.to_string(),
         };
-        if key == self.cache_key {
-            return;
-        }
-        self.cache_key = key;
         self.cache_rows.clear();
         self.cache_convs.clear();
 
@@ -413,8 +429,12 @@ pub fn render_sidebar(
         )
         .show(ctx, |ui| {
             // Draw a single clean 1px right-edge divider so the sidebar meets the chat panel seamlessly.
-            let panel_rect = ui.max_rect().expand2(egui::vec2(8.0, 16.0));
-            ui.expand_to_include_rect(ui.max_rect());
+            let inner_panel_rect = ui.max_rect();
+            let panel_rect = egui::Rect::from_min_max(
+                egui::pos2(inner_panel_rect.left() - 8.0, inner_panel_rect.top() - 16.0),
+                egui::pos2(inner_panel_rect.right() + 8.0, inner_panel_rect.bottom() + 8.0),
+            );
+            ui.expand_to_include_rect(inner_panel_rect);
             ui.painter().vline(
                 panel_rect.right() - 0.5,
                 panel_rect.y_range(),
@@ -655,9 +675,17 @@ pub fn render_sidebar(
 
             ui.add_space(10.0);
 
-            let q_trimmed = state.conv_search.trim().to_string();
-            let q_folded = theme::fold_vietnamese_ascii(&q_trimmed);
-            state.ensure_cache(sctx, &q_folded);
+            let q_folded_owned = {
+                let qt = state.conv_search.trim();
+                if qt.is_empty() {
+                    String::new()
+                } else {
+                    theme::fold_vietnamese_ascii(qt)
+                }
+            };
+            state.ensure_cache(sctx, &q_folded_owned);
+            let q_folded = q_folded_owned.as_str();
+            let q_trimmed = state.conv_search.trim();
             let mut force_rerun_global_search = false;
             let calc_from_ts = |range_idx: usize| -> Option<i64> {
                 let days: i64 = match range_idx {
@@ -674,7 +702,7 @@ pub fn render_sidebar(
             if !q_trimmed.is_empty() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for (idx, lbl) in ["Tất cả", "Liên hệ", "Tin nhắn", "File"].iter().enumerate() {
+                    for (idx, lbl) in ["Tất cả", "Liên hệ", "Tin nhắn", "Tệp"].iter().enumerate() {
                         if theme::underline_tab(ui, p, state.global_search_tab == idx, lbl).clicked()
                         {
                             state.global_search_tab = idx;
@@ -703,12 +731,12 @@ pub fn render_sidebar(
                     }
                 });
                 if q_trimmed != state.global_search_last_q || force_rerun_global_search {
-                    state.global_search_last_q = q_trimmed.clone();
+                    state.global_search_last_q = q_trimmed.to_string();
                     state.global_search_gen = state.global_search_gen.wrapping_add(1);
                     let sgen = state.global_search_gen;
                     actions.push(SidebarAction::RunGlobalSearch {
                         gen: sgen,
-                        query: q_trimmed.clone(),
+                        query: q_trimmed.to_string(),
                         from_ts: calc_from_ts(state.global_search_date_range),
                     });
                 }
@@ -1049,15 +1077,20 @@ pub fn render_sidebar(
                 });
             }
 
-            ui.add_space(2.0);
-            let div_rect = ui.available_rect_before_wrap();
-            ui.painter().line_segment(
-                [
-                    egui::pos2(div_rect.left() - 10.0, div_rect.top()),
-                    egui::pos2(div_rect.right() + 10.0, div_rect.top()),
-                ],
-                egui::Stroke::new(1.0_f32, p.border_soft),
-            );
+            if sctx.hidden_chats_unlocked
+                || state.conv_filter == ConvFilter::Archived
+                || state.stranger_folder_open
+            {
+                ui.add_space(2.0);
+                let div_rect = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(div_rect.left() - 10.0, div_rect.top()),
+                        egui::pos2(div_rect.right() + 10.0, div_rect.top()),
+                    ],
+                    egui::Stroke::new(1.0_f32, p.border_soft),
+                );
+            }
             ui.add_space(4.0);
 
             let now_typing = Instant::now();
@@ -1132,9 +1165,10 @@ pub fn render_sidebar(
                                     ui.painter().rect_filled(s_rect, 6.0, p.row_hover);
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                let s_inner = s_rect.shrink2(egui::vec2(8.0, 11.0));
+                                let s_inner = s_rect.shrink2(egui::vec2(8.0, 12.0));
                                 ui.scope_builder(egui::UiBuilder::new().max_rect(s_inner), |ui| {
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 12.0;
                                         let (av_r, _) = ui.allocate_exact_size(
                                             egui::vec2(theme::AVATAR_L, theme::AVATAR_L),
                                             egui::Sense::hover(),
@@ -1511,7 +1545,9 @@ pub fn render_sidebar(
                                                                 egui::Align::Center,
                                                             ),
                                                             |ui| {
-                                                                if hovered {
+                                                                let more_popup_id = ui.id().with(("conv_more_menu", c.thread_type, &c.thread_id));
+                                                                let more_menu_open = egui::Popup::is_id_open(ctx, more_popup_id);
+                                                                if hovered || more_menu_open {
                                                                     let more_btn = icons::icon_button(
                                                                         ui,
                                                                         p,
@@ -1519,12 +1555,14 @@ pub fn render_sidebar(
                                                                         13.5,
                                                                         egui::vec2(24.0, 20.0),
                                                                         p.subtext,
-                                                                        false,
+                                                                        more_menu_open,
                                                                         "Tùy chọn hội thoại",
                                                                     );
-                                                                    egui::Popup::menu(&more_btn).show(|ui| {
-                                                                        render_menu(ui, actions);
-                                                                    });
+                                                                    egui::Popup::menu(&more_btn)
+                                                                        .id(more_popup_id)
+                                                                        .show(|ui| {
+                                                                            render_menu(ui, actions);
+                                                                        });
                                                                 } else {
                                                                     ui.colored_label(
                                                                         if c.unread_count > 0 { p.primary } else { p.muted },
@@ -1610,13 +1648,16 @@ pub fn render_sidebar(
                                                                         &badge,
                                                                         if c.muted { p.muted } else { p.badge },
                                                                     );
-                                                                    let has_mention = c.thread_type == 1
+                                                                    let is_all_mention = c.thread_type == 1
                                                                         && (contains_ci(&c.last_message_preview, "@all")
-                                                                            || contains_ci(&c.last_message_preview, "@mọi người")
-                                                                            || (!sctx.own_name_at.is_empty()
-                                                                                && c.last_message_preview.contains(sctx.own_name_at)));
-                                                                    if has_mention {
+                                                                            || contains_ci(&c.last_message_preview, "@mọi người"));
+                                                                    let is_self_mention = c.thread_type == 1
+                                                                        && !sctx.own_name_at.is_empty()
+                                                                        && c.last_message_preview.contains(sctx.own_name_at);
+                                                                    if is_self_mention {
                                                                         theme::badge_pill(ui, "@Bạn", p.badge);
+                                                                    } else if is_all_mention {
+                                                                        theme::badge_pill(ui, "@Tất cả", p.badge);
                                                                     }
                                                                 }
                                                                 if c.pinned {

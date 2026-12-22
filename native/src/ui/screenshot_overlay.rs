@@ -172,7 +172,7 @@ pub fn render_screenshot_overlay(
         return None;
     }
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         state.close_and_release();
         return None;
     }
@@ -370,14 +370,6 @@ pub fn render_screenshot_overlay(
                                 match ann {
                                     ScreenshotAnnotation::Rect { norm_rect, .. }
                                     | ScreenshotAnnotation::Blur { norm_rect } => {
-                                        // Update opposite corner relative to drag origin stored in min/max via interact delta:
-                                        let origin = to_norm(pt - resp.drag_delta());
-                                        let anchor = if (norm_rect.min.x - origin.x).abs() > (norm_rect.max.x - origin.x).abs() {
-                                            norm_rect.min
-                                        } else {
-                                            norm_rect.max
-                                        };
-                                        let _ = anchor;
                                         if let Some(orig) = ctx.input(|i| i.pointer.press_origin()) {
                                             *norm_rect = egui::Rect::from_two_pos(to_norm(orig), np);
                                         }
@@ -393,7 +385,9 @@ pub fn render_screenshot_overlay(
                         }
                     } else if resp.drag_stopped() {
                         state.dragging_crop_start = None;
-                        if state.crop_norm.width() < 0.01 || state.crop_norm.height() < 0.01 {
+                        if state.tool == AnnotateTool::Crop
+                            && (state.crop_norm.width() < 0.01 || state.crop_norm.height() < 0.01)
+                        {
                             state.crop_norm = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                         }
                         if let Some(ann) = state.active_ann.take() {

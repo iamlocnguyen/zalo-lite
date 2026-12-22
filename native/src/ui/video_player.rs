@@ -12,6 +12,8 @@ use crate::ui::theme::{self, ThemePalette};
 
 enum DecoderCmd {
     Seek(u64),
+    Pause,
+    Resume,
     Stop,
 }
 
@@ -39,7 +41,12 @@ impl VideoDecoderHandle {
     fn stop(&mut self) {
         let _ = self.cmd_tx.send(DecoderCmd::Stop);
         if let Some(h) = self.join.take() {
-            let _ = h.join();
+            // Detach thread join so a stalled Media Foundation read_sample never freezes the UI thread.
+            let _ = thread::Builder::new()
+                .name("video-dec-join".into())
+                .spawn(move || {
+                    let _ = h.join();
+                });
         }
     }
 }
@@ -65,6 +72,7 @@ pub struct VideoPlayerState {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub seek_slider_ms: f64,
+    pub dragging_seek: bool,
     pub frame_tex: Option<egui::TextureHandle>,
     pub last_tick: Option<Instant>,
     pub ended: bool,
@@ -89,6 +97,7 @@ impl VideoPlayerState {
         self.local_path = Some(path.clone());
         self.position_ms = 0;
         self.seek_slider_ms = 0.0;
+        self.dragging_seek = false;
         self.ended = false;
         self.playing = true;
         self.last_tick = Some(Instant::now());
@@ -114,14 +123,14 @@ impl VideoPlayerState {
     fn start_decoder_thread(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.decoder = None;
         let (cmd_tx, cmd_rx) = mpsc::channel::<DecoderCmd>();
-        let (ev_tx, ev_rx) = mpsc::channel::<DecoderEvent>();
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<DecoderEvent>(2);
         let ctx_bg = ctx.clone();
 
         let handle = thread::spawn(move || {
             let mut dec = match crate::win_video::VideoFrameDecoder::open(&path) {
                 Ok(d) => d,
                 Err(e) => {
-                    let _ = ev_tx.send(DecoderEvent::Error(e));
+                    let _ = ev_tx.try_send(DecoderEvent::Error(e));
                     ctx_bg.request_repaint();
                     return;
                 }
@@ -133,17 +142,54 @@ impl VideoPlayerState {
 
             let mut play_anchor = Instant::now();
             let mut anchor_pos_ms = 0u64;
+            let mut paused = false;
 
             loop {
+                if paused {
+                    match cmd_rx.recv() {
+                        Ok(DecoderCmd::Stop) | Err(_) => return,
+                        Ok(DecoderCmd::Pause) => continue,
+                        Ok(DecoderCmd::Resume) => {
+                            paused = false;
+                            play_anchor = Instant::now();
+                        }
+                        Ok(DecoderCmd::Seek(target_ms)) => {
+                            let _ = dec.seek_ms(target_ms);
+                            anchor_pos_ms = target_ms;
+                            play_anchor = Instant::now();
+                            if let Ok(Some(frame)) = dec.next_frame() {
+                                let _ = ev_tx.try_send(DecoderEvent::Frame {
+                                    width: frame.width,
+                                    height: frame.height,
+                                    rgba: frame.rgba,
+                                    pos_ms: frame.pos_ms,
+                                });
+                                ctx_bg.request_repaint();
+                            }
+                            continue;
+                        }
+                    }
+                }
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
                         DecoderCmd::Stop => return,
+                        DecoderCmd::Pause => {
+                            anchor_pos_ms = anchor_pos_ms.saturating_add(play_anchor.elapsed().as_millis() as u64);
+                            paused = true;
+                        }
+                        DecoderCmd::Resume => {
+                            paused = false;
+                            play_anchor = Instant::now();
+                        }
                         DecoderCmd::Seek(target_ms) => {
                             let _ = dec.seek_ms(target_ms);
                             anchor_pos_ms = target_ms;
                             play_anchor = Instant::now();
                         }
                     }
+                }
+                if paused {
+                    continue;
                 }
 
                 match dec.next_frame() {
@@ -153,12 +199,23 @@ impl VideoPlayerState {
                             while let Ok(cmd) = cmd_rx.try_recv() {
                                 match cmd {
                                     DecoderCmd::Stop => return,
+                                    DecoderCmd::Pause => {
+                                        anchor_pos_ms = frame.pos_ms;
+                                        paused = true;
+                                    }
+                                    DecoderCmd::Resume => {
+                                        paused = false;
+                                        play_anchor = Instant::now();
+                                    }
                                     DecoderCmd::Seek(target_ms) => {
                                         let _ = dec.seek_ms(target_ms);
                                         anchor_pos_ms = target_ms;
                                         play_anchor = Instant::now();
                                     }
                                 }
+                            }
+                            if paused {
+                                break;
                             }
                             let wall_elapsed = play_anchor.elapsed().as_millis() as u64;
                             if wall_elapsed + 4 >= target_elapsed {
@@ -167,14 +224,16 @@ impl VideoPlayerState {
                             let wait = (target_elapsed - wall_elapsed).min(20);
                             thread::sleep(Duration::from_millis(wait));
                         }
-                        if ev_tx
-                            .send(DecoderEvent::Frame {
+                        if paused {
+                            continue;
+                        }
+                        if let Err(mpsc::TrySendError::Disconnected(_)) =
+                            ev_tx.try_send(DecoderEvent::Frame {
                                 width: frame.width,
                                 height: frame.height,
                                 rgba: frame.rgba,
                                 pos_ms: frame.pos_ms,
                             })
-                            .is_err()
                         {
                             return;
                         }
@@ -188,6 +247,16 @@ impl VideoPlayerState {
                                 let _ = dec.seek_ms(target_ms);
                                 anchor_pos_ms = target_ms;
                                 play_anchor = Instant::now();
+                                paused = false;
+                            }
+                            Ok(DecoderCmd::Resume) => {
+                                let _ = dec.seek_ms(0);
+                                anchor_pos_ms = 0;
+                                play_anchor = Instant::now();
+                                paused = false;
+                            }
+                            Ok(DecoderCmd::Pause) => {
+                                paused = true;
                             }
                             _ => return,
                         }
@@ -289,7 +358,9 @@ pub fn render_video_player_modal(
     if let Some((w, h, rgba, pos_ms)) = pending_frame {
         if state.playing {
             state.position_ms = pos_ms;
-            state.seek_slider_ms = pos_ms as f64;
+            if !state.dragging_seek {
+                state.seek_slider_ms = pos_ms as f64;
+            }
         }
         state.update_frame(ctx, w, h, &rgba);
     }
@@ -305,7 +376,7 @@ pub fn render_video_player_modal(
     }
 
     let mut open = state.open;
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         open = false;
     }
 
@@ -400,14 +471,21 @@ pub fn render_video_player_modal(
                         state.seek_slider_ms = 0.0;
                         if let Some(ref dec) = state.decoder {
                             let _ = dec.cmd_tx.send(DecoderCmd::Seek(0));
+                            let _ = dec.cmd_tx.send(DecoderCmd::Resume);
                         }
                         state.playing = true;
                         crate::win_mem::play_video_audio_from(0, state.muted);
                     } else if state.playing {
                         state.playing = false;
+                        if let Some(ref dec) = state.decoder {
+                            let _ = dec.cmd_tx.send(DecoderCmd::Pause);
+                        }
                         crate::win_mem::pause_video_audio();
                     } else {
                         state.playing = true;
+                        if let Some(ref dec) = state.decoder {
+                            let _ = dec.cmd_tx.send(DecoderCmd::Resume);
+                        }
                         crate::win_mem::play_video_audio_from(state.position_ms, state.muted);
                     }
                 }
@@ -449,7 +527,10 @@ pub fn render_video_player_modal(
                     egui::Slider::new(&mut state.seek_slider_ms, 0.0..=max_ms)
                         .show_value(false),
                 );
-                if slider_resp.changed() {
+                state.dragging_seek = slider_resp.dragged();
+                let commit_seek =
+                    slider_resp.drag_stopped() || (slider_resp.changed() && !slider_resp.dragged());
+                if commit_seek {
                     let target = state.seek_slider_ms.max(0.0) as u64;
                     state.position_ms = target;
                     state.ended = false;

@@ -518,17 +518,17 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
         ),
         (
             "Quản lý công việc ngay trên Zalo",
-            "Theo dõi việc cần làm (To-Do) và lời nhắc theo từng cuộc trò chuyện để không bỏ sót đầu việc.",
+            "Theo dõi việc cần làm và lời nhắc theo từng cuộc trò chuyện để không bỏ sót đầu việc.",
             Icon::Todo,
         ),
         (
             "Tìm kiếm không dấu siêu tốc",
-            "Nhấn Ctrl+K để tìm liên hệ, tin nhắn và tệp tin tức thì bằng SQLite FTS5 cục bộ.",
+            "Nhấn Ctrl+K để tìm liên hệ, tin nhắn và tệp tin tức thì ngay trên máy của bạn.",
             Icon::Search,
         ),
         (
-            "Cloud của tôi & Đồng bộ A–Z",
-            "Lưu trữ tài liệu cá nhân trên Cloud của tôi, bảo vệ phiên an toàn bằng mã hóa DPAPI.",
+            "Cloud của tôi & Đồng bộ tiện lợi",
+            "Lưu trữ tài liệu cá nhân trên Cloud của tôi, bảo mật phiên đăng nhập an toàn trên thiết bị.",
             Icon::Cloud,
         ),
     ];

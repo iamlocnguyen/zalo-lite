@@ -1205,11 +1205,12 @@ pub fn set_pinned_remote(
     thread_id: &str,
     pinned: bool,
 ) -> Result<(), String> {
+    let wire_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let url = format!("{}/api/pinconvers/updatev2", session.service_url("conversation")?);
     let prefix = if thread_type == 1 { "g" } else { "u" };
     let payload = json!({
         "actionType": if pinned { 1 } else { 2 },
-        "conversations": [format!("{prefix}{thread_id}")],
+        "conversations": [format!("{prefix}{wire_id}")],
     });
     let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;
     Ok(())
@@ -1224,10 +1225,11 @@ pub fn set_mute_remote_duration(
     thread_id: &str,
     duration_sec: i64,
 ) -> Result<(), String> {
+    let wire_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let url = format!("{}/api/social/profile/setmute", session.service_url("profile")?);
     let muted = duration_sec != 0;
     let payload = json!({
-        "toid": thread_id,
+        "toid": wire_id,
         "duration": duration_sec,
         "action": if muted { 1 } else { 3 },
         "startTime": chrono::Utc::now().timestamp(),
@@ -1245,11 +1247,12 @@ pub fn add_unread_mark_remote(
     thread_type: i32,
     thread_id: &str,
 ) -> Result<(), String> {
+    let wire_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let url = format!("{}/api/conv/addUnreadMark", session.service_url("conversation")?);
     let now = chrono::Utc::now().timestamp_millis();
     let inner = json!({
-        "convsGroup": if thread_type == 1 { json!([{ "id": thread_id, "cliMsgId": now.to_string(), "fromUid": session.uid, "ts": now }]) } else { json!([]) },
-        "convsUser": if thread_type == 0 { json!([{ "id": thread_id, "cliMsgId": now.to_string(), "fromUid": session.uid, "ts": now }]) } else { json!([]) },
+        "convsGroup": if thread_type == 1 { json!([{ "id": wire_id, "cliMsgId": now.to_string(), "fromUid": session.uid, "ts": now }]) } else { json!([]) },
+        "convsUser": if thread_type == 0 { json!([{ "id": wire_id, "cliMsgId": now.to_string(), "fromUid": session.uid, "ts": now }]) } else { json!([]) },
         "imei": session.imei,
     });
     let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&json!({ "param": inner.to_string() })))?;
@@ -1264,10 +1267,11 @@ pub fn set_archived_remote(
     thread_id: &str,
     archived: bool,
 ) -> Result<(), String> {
+    let wire_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let url = format!("{}/api/archivedchat/update", session.service_url("label")?);
     let payload = json!({
         "actionType": if archived { 0 } else { 1 },
-        "ids": [{ "id": thread_id, "type": thread_type }],
+        "ids": [{ "id": wire_id, "type": thread_type }],
         "version": 0,
         "imei": session.imei,
     });
@@ -1287,9 +1291,10 @@ pub fn set_auto_delete_remote(
     if !ALLOWED_TTL.contains(&ttl_ms) {
         return Err("TTL tự xóa không hợp lệ (chỉ hỗ trợ Tắt / 1 ngày / 7 ngày / 14 ngày)".to_string());
     }
+    let wire_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let url = format!("{}/api/conv/autodelete/updateConvers", session.service_url("conversation")?);
     let payload = json!({
-        "threadId": thread_id,
+        "threadId": wire_id,
         "isGroup": i32::from(thread_type == 1),
         "ttl": ttl_ms,
         "clientLang": session.language,

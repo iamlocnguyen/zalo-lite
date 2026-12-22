@@ -491,6 +491,13 @@ impl ZaloLiteApp {
                     });
                 }
                 UiEvent::StickerCategoryItems { cate_id, items } => {
+                    if self.composer_popup.category_cache.len() >= 24
+                        && !self.composer_popup.category_cache.contains_key(&cate_id)
+                    {
+                        if let Some(evict) = self.composer_popup.category_cache.keys().next().copied() {
+                            self.composer_popup.category_cache.remove(&evict);
+                        }
+                    }
                     self.composer_popup.category_cache.insert(cate_id, items.clone());
                     if self.composer_popup.selected_category_id == Some(cate_id) {
                         self.composer_popup.stickers = items;
@@ -962,6 +969,7 @@ impl ZaloLiteApp {
                     {
                         c.unread_count = 0;
                     }
+                    self.sidebar_data_rev = self.sidebar_data_rev.wrapping_add(1);
                     self.sync_notify_state(ctx);
                 }
                 UiEvent::DeliveryReceiptUpdated {
@@ -1223,8 +1231,10 @@ impl ZaloLiteApp {
                     }
                 }
                 UiEvent::VoiceWaveformReady { msg_id, bars } => {
-                    if self.voice_waveforms.len() >= 48 {
-                        self.voice_waveforms.clear();
+                    if self.voice_waveforms.len() >= 48 && !self.voice_waveforms.contains_key(&msg_id) {
+                        if let Some(evict) = self.voice_waveforms.keys().next().cloned() {
+                            self.voice_waveforms.remove(&evict);
+                        }
                     }
                     self.voice_waveforms.insert(msg_id, bars);
                 }
@@ -1388,8 +1398,11 @@ impl ZaloLiteApp {
                 },
                 UiEvent::AllConversationsRead => {
                     for c in &mut self.conversations {
-                        c.unread_count = 0;
+                        if !c.archived {
+                            c.unread_count = 0;
+                        }
                     }
+                    self.sidebar_data_rev = self.sidebar_data_rev.wrapping_add(1);
                     self.sync_notify_state(ctx);
                     self.toast("Đã đánh dấu tất cả hội thoại là đã đọc.");
                 }

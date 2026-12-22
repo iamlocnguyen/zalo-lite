@@ -330,8 +330,8 @@ pub struct DecodedVideoFrame {
 /// Field declaration order is load-bearing: `reader` MUST be dropped before `_api`
 /// so `IMFSourceReader::Release` executes prior to `MFShutdown()` and `FreeLibrary()`.
 pub struct VideoFrameDecoder {
-    reader: ComPtr,
-    _api: MfApi,
+    reader: Option<ComPtr>,
+    _api: Option<MfApi>,
     src_width: usize,
     src_height: usize,
     stride: i32,
@@ -442,8 +442,8 @@ impl VideoFrameDecoder {
                 }
 
                 Ok(Self {
-                    reader,
-                    _api: api,
+                    reader: Some(reader),
+                    _api: Some(api),
                     src_width,
                     src_height,
                     stride,
@@ -466,6 +466,10 @@ impl VideoFrameDecoder {
 
     /// Seeks the video stream to `pos_ms` milliseconds.
     pub fn seek_ms(&mut self, pos_ms: u64) -> Result<(), String> {
+        let reader = self
+            .reader
+            .as_ref()
+            .ok_or_else(|| "Luồng video đã đóng.".to_string())?;
         const VT_I8: u16 = 20;
         let mut var = PropVariant {
             vt: VT_I8,
@@ -475,8 +479,8 @@ impl VideoFrameDecoder {
             data: [pos_ms.saturating_mul(10_000), 0],
         };
         let hr = unsafe {
-            let vtbl = self.reader.vtbl::<IMFSourceReaderVtbl>();
-            (vtbl.set_current_position)(self.reader.0, &GUID_NULL, &var)
+            let vtbl = reader.vtbl::<IMFSourceReaderVtbl>();
+            (vtbl.set_current_position)(reader.0, &GUID_NULL, &var)
         };
         let _ = unsafe { PropVariantClear(&mut var) };
         if hr < 0 {
@@ -487,15 +491,20 @@ impl VideoFrameDecoder {
 
     /// Reads the next decoded RGBA video frame, or `Ok(None)` at end-of-stream.
     pub fn next_frame(&mut self) -> Result<Option<DecodedVideoFrame>, String> {
+        let reader = self
+            .reader
+            .as_ref()
+            .ok_or_else(|| "Luồng video đã đóng.".to_string())?;
         unsafe {
-            let reader_vtbl = self.reader.vtbl::<IMFSourceReaderVtbl>();
+            let reader_vtbl = reader.vtbl::<IMFSourceReaderVtbl>();
+            let mut empty_reads = 0u32;
             loop {
                 let mut stream_idx: u32 = 0;
                 let mut flags: u32 = 0;
                 let mut timestamp_100ns: i64 = 0;
                 let mut sample_raw: *mut c_void = null_mut();
                 let hr = (reader_vtbl.read_sample)(
-                    self.reader.0,
+                    reader.0,
                     MF_SOURCE_READER_FIRST_VIDEO_STREAM,
                     0,
                     &mut stream_idx,
@@ -513,8 +522,13 @@ impl VideoFrameDecoder {
                     return Ok(None);
                 }
                 if sample_raw.is_null() {
+                    empty_reads += 1;
+                    if empty_reads > 128 {
+                        return Ok(None);
+                    }
                     continue;
                 }
+                empty_reads = 0;
                 let sample = ComPtr(sample_raw);
                 let sample_vtbl = sample.vtbl::<IMFSampleVtbl>();
                 let mut buf_raw: *mut c_void = null_mut();
@@ -551,6 +565,9 @@ impl VideoFrameDecoder {
 
 impl Drop for VideoFrameDecoder {
     fn drop(&mut self) {
+        // Explicit order: release IMFSourceReader -> MFShutdown/FreeLibrary -> CoUninitialize.
+        drop(self.reader.take());
+        drop(self._api.take());
         if self.com_inited {
             unsafe { CoUninitialize() };
         }

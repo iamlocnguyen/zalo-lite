@@ -55,7 +55,11 @@ impl ZaloLiteApp {
                     }),
             )
             .show(ctx, |ui| {
-                let comp_rect = ui.max_rect().expand2(egui::vec2(12.0, 8.0));
+                let inner = ui.max_rect();
+                let comp_rect = egui::Rect::from_min_max(
+                    egui::pos2(inner.left() - 12.0, inner.top() - 4.0),
+                    egui::pos2(inner.right() + 12.0, inner.bottom() + 6.0),
+                );
                 comp_top_y = comp_rect.top();
                 comp_panel_rect = comp_rect;
                 ui.painter().hline(
@@ -1197,16 +1201,6 @@ impl ZaloLiteApp {
                         });
                     }
 
-                    // Full-width subtle divider separating the 40pt media toolbar from the input row
-                    // (matching live Zalo PC 26.12.10 two-line composer chrome).
-                    let tb_div_y = toolbar_rect.bottom() + 4.0;
-                    ui.painter().hline(
-                        comp_panel_rect.x_range(),
-                        tb_div_y,
-                        egui::Stroke::new(1.0_f32, p.border_soft),
-                    );
-                    ui.add_space(6.0);
-
                     // Tier 2: borderless Zalo PC text input + Emoji + Send/Like action
                     egui::Frame::NONE
                         .fill(p.surface)
@@ -1460,7 +1454,7 @@ impl ZaloLiteApp {
                     &inline_candidates,
                     self.popup_nav_idx,
                     comp_top_y,
-                    toolbar_rect.left().max(380.0),
+                    comp_panel_rect.left() + 12.0,
                     &self.avatar_cache,
                 ) {
                     pending_inline_pick = Some((trig, inline_candidates[clicked_idx].clone()));

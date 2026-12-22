@@ -171,13 +171,15 @@ pub fn render_profile_modal(
     }
 
     let mut open = *open_flag;
-    let close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let close_now = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     egui::Window::new("Thông tin tài khoản")
+        .id(egui::Id::new("zalo_profile_modal"))
         .order(egui::Order::Foreground)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(theme::modal_window_frame(ctx, p))
         .default_width(406.0)
         .show(ctx, |ui| {
             ui.set_min_width(390.0);
@@ -394,7 +396,8 @@ pub fn render_settings_modal(
     }
 
     let mut open = state.open;
-    let close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let close_now = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let avail_w = ctx.content_rect().width();
     egui::Window::new("Cài đặt")
         .order(egui::Order::Foreground)
         .open(&mut open)
@@ -402,10 +405,10 @@ pub fn render_settings_modal(
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(theme::modal_window_frame(ctx, p))
-        .default_width(808.0)
+        .default_width(808.0_f32.min((avail_w - 32.0).max(480.0)))
         .show(ctx, |ui| {
             // Zalo PC 26.12.10 geometry: 228px left setting-menu + gap + 28px card pad + >=480px content = 768px inner min.
-            ui.set_min_width(768.0);
+            ui.set_min_width(768.0_f32.min((avail_w - 64.0).max(440.0)));
             ui.horizontal_top(|ui| {
                 // Left category rail (matching official Zalo PC 26.12.10 2-column Settings layout)
                 egui::Frame::NONE
@@ -1316,11 +1319,16 @@ pub fn render_settings_modal(
                     theme::card_frame(p).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         let mut autostart = ui_prefs.launch_at_startup;
+                        let autostart_lbl = if cfg!(target_os = "macos") {
+                            "Khởi động Zalo Lite cùng macOS"
+                        } else {
+                            "Khởi động Zalo Lite cùng Windows"
+                        };
                         if theme::toggle_switch(
                             ui,
                             p,
                             &mut autostart,
-                            "Khởi động Zalo Lite cùng Windows",
+                            autostart_lbl,
                         )
                         .changed()
                         {
@@ -1752,23 +1760,25 @@ pub fn render_shortcuts_modal(
         .frame(theme::modal_window_frame(ctx, p))
         .show(ctx, |ui| {
             ui.set_min_width(430.0);
-            for (keys, desc) in [
-                ("Ctrl + 1 / 2 / 3", "Chuyển nhanh Tin nhắn / Danh bạ / Việc cần làm"),
-                ("Ctrl + 4", "Mở nhanh Cloud của tôi"),
-                ("Ctrl + ,", "Mở Cài đặt"),
-                ("Ctrl + K", "Tìm kiếm nhanh hội thoại, bạn bè, tin nhắn"),
-                ("Ctrl + F", "Tìm kiếm tin nhắn trong hội thoại đang mở"),
-                ("Ctrl + L", "Khóa nhanh màn hình Zalo (khi đã đặt mã khóa)"),
-                ("Ctrl + /", "Mở bảng danh sách phím tắt"),
-                ("Alt + ↑ / ↓", "Chuyển nhanh giữa các cuộc trò chuyện"),
-                ("Alt + A", "Chụp màn hình & chú thích nhanh"),
-                ("Ctrl + Alt + S", "Chụp màn hình (tổ hợp thay thế)"),
-                ("Ctrl + V", "Dán ảnh hoặc văn bản vào ô soạn tin"),
-                ("Enter / Shift + Enter", "Gửi tin nhắn / Xuống dòng"),
-                ("/từ_khóa", "Chèn nhanh mẫu Tin nhắn nhanh"),
-                ("@Tên", "Nhắc tên thành viên trong nhóm"),
-                ("Esc", "Đóng cửa sổ, ảnh xem lớn hoặc hủy trả lời"),
-            ] {
+            let m = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+            let shortcuts = [
+                (format!("{m} + 1 / 2 / 3"), "Chuyển nhanh Tin nhắn / Danh bạ / Việc cần làm"),
+                (format!("{m} + 4"), "Mở nhanh Cloud của tôi"),
+                (format!("{m} + ,"), "Mở Cài đặt"),
+                (format!("{m} + K"), "Tìm kiếm nhanh hội thoại, bạn bè, tin nhắn"),
+                (format!("{m} + F"), "Tìm kiếm tin nhắn trong hội thoại đang mở"),
+                (format!("{m} + L"), "Khóa nhanh màn hình Zalo (khi đã đặt mã khóa)"),
+                (format!("{m} + /"), "Mở bảng danh sách phím tắt"),
+                ("Alt + ↑ / ↓".to_string(), "Chuyển nhanh giữa các cuộc trò chuyện"),
+                ("Alt + A".to_string(), "Chụp màn hình & chú thích nhanh"),
+                (format!("{m} + Alt + S"), "Chụp màn hình (tổ hợp thay thế)"),
+                (format!("{m} + V"), "Dán ảnh hoặc văn bản vào ô soạn tin"),
+                ("Enter / Shift + Enter".to_string(), "Gửi tin nhắn / Xuống dòng"),
+                ("/từ_khóa".to_string(), "Chèn nhanh mẫu Tin nhắn nhanh"),
+                ("@Tên".to_string(), "Nhắc tên thành viên trong nhóm"),
+                ("Esc".to_string(), "Đóng cửa sổ, ảnh xem lớn hoặc hủy trả lời"),
+            ];
+            for (keys, desc) in &shortcuts {
                 ui.horizontal(|ui| {
                     egui::Frame::NONE
                         .fill(p.elevated)
@@ -1785,7 +1795,7 @@ pub fn render_shortcuts_modal(
                             );
                         });
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new(desc).color(p.subtext));
+                    ui.label(egui::RichText::new(*desc).color(p.subtext));
                 });
                 ui.add_space(4.0);
             }

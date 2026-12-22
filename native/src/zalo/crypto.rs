@@ -39,13 +39,13 @@ pub fn md5_hex(input: &[u8]) -> String {
 
 /// Converts bytes to hexadecimal string (`uppercase = true` for uppercase hex).
 pub fn bytes_to_hex(bytes: &[u8], uppercase: bool) -> String {
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let lut = if uppercase { UPPER } else { LOWER };
     let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        if uppercase {
-            out.push_str(&format!("{b:02X}"));
-        } else {
-            out.push_str(&format!("{b:02x}"));
-        }
+    for &b in bytes {
+        out.push(lut[(b >> 4) as usize] as char);
+        out.push(lut[(b & 0x0F) as usize] as char);
     }
     out
 }

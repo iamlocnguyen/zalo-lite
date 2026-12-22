@@ -1171,6 +1171,11 @@ impl ZaloLiteApp {
         self.sticker_suggest_items.clear();
         self.sticker_suggest_in_flight = None;
         self.sticker_suggest_dismissed = None;
+        self.last_auto_seen_sent = None;
+        self.last_online_refresh = None;
+        self.last_typing_sent = None;
+        self.toast_until = None;
+        self.toast_text.clear();
     }
 
     /// Saves a conversation draft to SQLite asynchronously (or synchronously when `ctx` is `None` on exit).
@@ -2360,20 +2365,33 @@ impl ZaloLiteApp {
 
         let mut mentions = Vec::new();
         if tt == 1 && !self.pending_mentions.is_empty() {
-            let mut search_byte = 0usize;
+            let mut claimed: Vec<(usize, usize)> = Vec::with_capacity(self.pending_mentions.len());
             for (uid, label) in &self.pending_mentions {
-                if let Some(rel) = clean[search_byte..].find(label.as_str()) {
-                    let abs_byte = search_byte + rel;
-                    let pos_utf16 = clean[..abs_byte].encode_utf16().count();
-                    let len_utf16 = label.encode_utf16().count();
-                    mentions.push(MentionSpan {
-                        pos: pos_utf16,
-                        uid: uid.clone(),
-                        len: len_utf16,
-                    });
-                    search_byte = abs_byte + label.len();
+                if label.is_empty() {
+                    continue;
+                }
+                let mut offset = 0usize;
+                while let Some(rel) = clean[offset..].find(label.as_str()) {
+                    let abs_byte = offset + rel;
+                    let end_byte = abs_byte + label.len();
+                    let overlaps = claimed
+                        .iter()
+                        .any(|&(cs, ce)| abs_byte < ce && end_byte > cs);
+                    if !overlaps {
+                        let pos_utf16 = clean[..abs_byte].encode_utf16().count();
+                        let len_utf16 = label.encode_utf16().count();
+                        claimed.push((abs_byte, end_byte));
+                        mentions.push(MentionSpan {
+                            pos: pos_utf16,
+                            uid: uid.clone(),
+                            len: len_utf16,
+                        });
+                        break;
+                    }
+                    offset = end_byte;
                 }
             }
+            mentions.sort_by_key(|m| m.pos);
         }
 
         let quote_id = self.reply_target.as_ref().map(|(id, _, _)| id.clone());
@@ -2703,6 +2721,7 @@ impl ZaloLiteApp {
                         .cmp(&a.pinned)
                         .then_with(|| b.last_message_ts.cmp(&a.last_message_ts))
                 });
+                self.rebuild_conv_search_index();
                 self.sidebar_data_rev = self.sidebar_data_rev.wrapping_add(1);
                 true
             }
@@ -3312,8 +3331,12 @@ impl ZaloLiteApp {
                 anim.frame_idx = (anim.frame_idx + 1) % anim.frames.len();
                 let (ref img, delay_ms) = anim.frames[anim.frame_idx];
                 anim.next_frame_at = now + Duration::from_millis(u64::from(delay_ms));
-                let tex = ctx.load_texture(url, img.clone(), egui::TextureOptions::LINEAR);
-                self.image_cache.insert(url.clone(), tex);
+                if let Some(tex) = self.image_cache.get_mut(url) {
+                    tex.set(img.clone(), egui::TextureOptions::LINEAR);
+                } else {
+                    let tex = ctx.load_texture(url, img.clone(), egui::TextureOptions::LINEAR);
+                    self.image_cache.insert(url.clone(), tex);
+                }
             }
             nearest_next = Some(match nearest_next {
                 Some(prev) => prev.min(anim.next_frame_at),
@@ -4437,9 +4460,18 @@ impl ZaloLiteApp {
                                         &txt,
                                         m.ts,
                                     );
-                                    if res.is_ok() && active_tt == 1 {
-                                        if let Ok(items) = api.get_group_board(&tid) {
-                                            let _ = tx.send(UiEvent::GroupBoard(items));
+                                    if res.is_ok() {
+                                        if active_tt == 1 {
+                                            if let Ok(items) = api.get_group_board(&tid) {
+                                                let _ = tx.send(UiEvent::GroupBoard(items));
+                                            }
+                                        } else if active_tt == 0 {
+                                            if let Ok(items) = api.get_one_on_one_pins(&tid) {
+                                                let _ = tx.send(UiEvent::OneOnOnePinsLoaded {
+                                                    thread_id: tid.clone(),
+                                                    items,
+                                                });
+                                            }
                                         }
                                     }
                                     let _ = tx.send(UiEvent::MessagePinDone(

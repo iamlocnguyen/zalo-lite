@@ -199,7 +199,15 @@ impl MediaWorkerPool {
                                 sent_anim = true;
                                 return None;
                             }
-                            let img = image::load_from_memory(&bytes).ok()?;
+                            let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                                .with_guessed_format()
+                                .ok()?;
+                            let mut limits = image::Limits::default();
+                            limits.max_image_width = Some(16_384);
+                            limits.max_image_height = Some(16_384);
+                            limits.max_alloc = Some(128 * 1024 * 1024);
+                            reader.limits(limits);
+                            let img = reader.decode().ok()?;
                             drop(bytes);
                             let thumb = if img.width() > max_thumb_dim || img.height() > max_thumb_dim {
                                 img.thumbnail(max_thumb_dim, max_thumb_dim)
@@ -256,7 +264,15 @@ impl MediaWorkerPool {
                         (|| -> Option<([usize; 2], Vec<u8>)> {
                             let bytes = av_api.fetch_image_bytes(&target_url).ok()?;
                             let _decode_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-                            let img = image::load_from_memory(&bytes).ok()?;
+                            let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                                .with_guessed_format()
+                                .ok()?;
+                            let mut limits = image::Limits::default();
+                            limits.max_image_width = Some(8_192);
+                            limits.max_image_height = Some(8_192);
+                            limits.max_alloc = Some(64 * 1024 * 1024);
+                            reader.limits(limits);
+                            let img = reader.decode().ok()?;
                             drop(bytes);
                             let thumb =
                                 if img.width() > avatar_thumb_dim || img.height() > avatar_thumb_dim {

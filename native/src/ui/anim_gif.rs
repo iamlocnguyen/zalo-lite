@@ -62,7 +62,7 @@ pub fn decode_animated_gif(bytes: &[u8], max_dim: u32) -> Result<Option<DecodedG
     let out_h = ((canvas_h as f32 * scale).round() as u32).max(1);
 
     let mut canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
-    let mut prev_canvas = vec![0u8; canvas.len()];
+    let mut prev_canvas: Option<Vec<u8>> = None;
     let mut out_frames: Vec<(Vec<u8>, u32)> = Vec::new();
     let mut decoded_bytes: usize = 0;
 
@@ -143,9 +143,17 @@ pub fn decode_animated_gif(bytes: &[u8], max_dim: u32) -> Result<Option<DecodedG
                 let (lzw_bytes, next_pos) = read_sub_blocks(bytes, pos);
                 pos = next_pos;
 
-                if img_w > 0 && img_h > 0 && !palette.is_empty() && (2..=8).contains(&min_code_size) {
+                if img_w > 0
+                    && img_h > 0
+                    && img_x < canvas_w
+                    && img_y < canvas_h
+                    && (img_w as u64) * (img_h as u64) <= (canvas_w as u64) * (canvas_h as u64)
+                    && !palette.is_empty()
+                    && (2..=8).contains(&min_code_size)
+                {
                     if gce_disposal == 3 {
-                        prev_canvas.copy_from_slice(&canvas);
+                        let buf = prev_canvas.get_or_insert_with(|| vec![0u8; canvas.len()]);
+                        buf.copy_from_slice(&canvas);
                     }
                     let indices = decode_lzw(&lzw_bytes, min_code_size, (img_w * img_h) as usize)?;
                     paint_frame_indices(
@@ -177,7 +185,11 @@ pub fn decode_animated_gif(bytes: &[u8], max_dim: u32) -> Result<Option<DecodedG
                     // Apply disposal method for the *next* frame.
                     match gce_disposal {
                         2 => clear_rect(&mut canvas, canvas_w, canvas_h, img_x, img_y, img_w, img_h),
-                        3 => canvas.copy_from_slice(&prev_canvas),
+                        3 => {
+                            if let Some(ref prev) = prev_canvas {
+                                canvas.copy_from_slice(prev);
+                            }
+                        }
                         _ => {}
                     }
                     if out_frames.len() >= MAX_GIF_FRAMES
@@ -368,7 +380,10 @@ fn decode_lzw(data: &[u8], min_code_size: u8, expected_pixels: usize) -> Result<
 
         stack.clear();
         let mut cur = code;
-        if cur >= next_code {
+        if cur > next_code {
+            break;
+        }
+        if cur == next_code {
             if let Some(p) = prev_code {
                 // Special KwKwK case
                 let mut walk = p;

@@ -71,6 +71,25 @@ impl LightboxState {
         ));
     }
 
+    /// Returns bytes matching the displayed orientation (re-encoded PNG when rotated).
+    pub fn export_bytes(&self) -> Vec<u8> {
+        if self.rotation_quarters % 4 != 0 {
+            if let Some((size, rgba)) = self.base_rgba.as_ref() {
+                let (rot_sz, rot_rgba) = rotate_rgba_quarters(*size, rgba, self.rotation_quarters);
+                if let Some(img) =
+                    image::RgbaImage::from_raw(rot_sz[0] as u32, rot_sz[1] as u32, rot_rgba)
+                {
+                    let mut out = Vec::new();
+                    let mut cursor = std::io::Cursor::new(&mut out);
+                    if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
+                        return out;
+                    }
+                }
+            }
+        }
+        self.raw_bytes.clone()
+    }
+
     /// Releases the texture handle and raw image buffer immediately.
     pub fn close(&mut self) {
         self.url = None;
@@ -142,8 +161,20 @@ pub fn render_lightbox(
     }
 
     let mut open = true;
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         open = false;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::R) && !i.modifiers.any()) {
+        state.rotate(ctx, true);
+    }
+    if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Num0)) {
+        state.zoom = 1.0;
+    }
+    if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Equals)) {
+        state.zoom = (state.zoom + 0.25).min(6.0);
+    }
+    if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Minus)) {
+        state.zoom = (state.zoom - 0.25).max(0.5);
     }
 
     let (can_prev, can_next) = nav_pos
@@ -287,12 +318,12 @@ pub fn render_lightbox(
                     if !state.raw_bytes.is_empty()
                         && theme::primary_button(ui, p, "Lưu về máy").clicked()
                     {
-                        actions.push(LightboxAction::SaveBytes(state.raw_bytes.clone()));
+                        actions.push(LightboxAction::SaveBytes(state.export_bytes()));
                     }
                     if !state.raw_bytes.is_empty()
                         && theme::secondary_button(ui, p, "Sao chép ảnh").clicked()
                     {
-                        actions.push(LightboxAction::CopyBytes(state.raw_bytes.clone()));
+                        actions.push(LightboxAction::CopyBytes(state.export_bytes()));
                     }
                 });
             });

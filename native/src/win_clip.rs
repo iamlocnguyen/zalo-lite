@@ -1,6 +1,6 @@
 //! Zero-dependency Windows FFI helper to read a clipboard image (`CF_DIB` bitmap or
 //! `CF_HDROP` image file copied from Explorer) for composer paste & upload.
-use image::{GenericImageView, ImageEncoder};
+use image::ImageEncoder;
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -223,9 +223,12 @@ fn load_hdrop_image(path: &PathBuf) -> Result<Option<ClipboardImage>, String> {
         return Err("Ảnh dán vượt quá giới hạn 25 MB.".to_string());
     }
     let bytes = std::fs::read(path).map_err(|e| format!("Đọc tệp ảnh thất bại: {e}"))?;
-    let dyn_img = image::load_from_memory(&bytes)
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Không nhận diện được định dạng ảnh clipboard: {e}"))?;
+    let (width, height) = reader
+        .into_dimensions()
         .map_err(|e| format!("Tệp ảnh clipboard không hợp lệ: {e}"))?;
-    let (width, height) = dyn_img.dimensions();
     if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
         return Err("Kích thước ảnh clipboard không hợp lệ.".to_string());
     }
@@ -309,7 +312,7 @@ fn decode_dib_to_clipboard_image(dib: &[u8]) -> Result<ClipboardImage, String> {
         .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| format!("Nén ảnh PNG thất bại: {e}"))?;
 
-    let file_name = format!("clipboard_{}.png", chrono::Local::now().timestamp());
+    let file_name = format!("clipboard_{}.png", chrono::Local::now().timestamp_millis());
     Ok(ClipboardImage {
         file_name,
         mime: "image/png".to_string(),
@@ -321,14 +324,17 @@ fn decode_dib_to_clipboard_image(dib: &[u8]) -> Result<ClipboardImage, String> {
 
 /// Encodes an RGBA8 buffer into a 32-bit bottom-up Windows `CF_DIB` payload.
 pub fn encode_rgba_to_dib(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let expected = (width as usize)
+    let pixels = (width as usize)
         .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Kích thước ảnh quá lớn.".to_string())?;
+    let expected = pixels
+        .checked_mul(4)
         .ok_or_else(|| "Kích thước ảnh quá lớn.".to_string())?;
     if width == 0
         || height == 0
         || width > MAX_DIM
         || height > MAX_DIM
+        || pixels > MAX_PIXELS
         || rgba.len() != expected
     {
         return Err("Dữ liệu ảnh không hợp lệ để sao chép vào clipboard.".to_string());

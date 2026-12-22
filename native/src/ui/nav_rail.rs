@@ -446,11 +446,11 @@ pub fn render_nav_rail(
                                 gear_menu_open = false;
                             }
                             draw_div(ui);
-                            if gear_row(ui, Some(Icon::Folder), "Dữ liệu", p.text, true) {
+                            if gear_row(ui, Some(Icon::Folder), "Dữ liệu", p.text, false) {
                                 action = Some(NavRailAction::OpenDataStorage);
                                 gear_menu_open = false;
                             }
-                            if gear_row(ui, Some(Icon::Info), "Phím tắt (Ctrl+/)", p.text, true) {
+                            if gear_row(ui, Some(Icon::Info), "Phím tắt (Ctrl+/)", p.text, false) {
                                 action = Some(NavRailAction::OpenShortcuts);
                                 gear_menu_open = false;
                             }
@@ -525,7 +525,7 @@ fn rail_icon_button(
     let cutout_color = if p.is_dark {
         egui::Color32::from_rgb(0x1E, 0x20, 0x22)
     } else {
-        egui::Color32::from_rgb(0x00, 0x45, 0xAD)
+        egui::Color32::from_rgb(0x00, 0x43, 0xA8)
     };
     icons::paint_icon_ex(
         ui.painter(),

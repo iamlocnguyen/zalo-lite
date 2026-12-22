@@ -136,10 +136,22 @@ pub fn render_peer_profile_modal(
                 actions.push(PeerProfileAction::FetchAvatar(detail.avatar.clone()));
             }
             let av_tex = avatar_cache.get(&detail.avatar);
-            let is_online = if detail.online_status.is_empty() {
+            let st_low = detail.online_status.trim().to_ascii_lowercase();
+            let is_online = if st_low.is_empty() {
                 None
-            } else {
+            } else if st_low.contains("offline")
+                || st_low.contains("truy cập")
+                || st_low.contains("trước")
+                || st_low.contains("ago")
+            {
+                Some(false)
+            } else if st_low.contains("online")
+                || st_low.contains("đang hoạt động")
+                || st_low.contains("vừa mới")
+            {
                 Some(true)
+            } else {
+                None
             };
             let title_name = if !detail.alias.trim().is_empty() {
                 detail.alias.clone()
@@ -191,7 +203,8 @@ pub fn render_peer_profile_modal(
                                     .strong()
                                     .color(p.text),
                             );
-                            if detail.user_id != own_uid
+                            if !own_uid.is_empty()
+                                && detail.user_id != own_uid
                                 && !detail.is_oa
                                 && theme::ghost_button(ui, p, "Đổi tên gợi nhớ").clicked()
                             {

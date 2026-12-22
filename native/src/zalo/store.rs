@@ -116,7 +116,7 @@ impl ChatStore {
             PRAGMA cache_size = -4000;
             PRAGMA mmap_size = 0;
             PRAGMA temp_store = MEMORY;
-            PRAGMA wal_autocheckpoint = 100;
+            PRAGMA wal_autocheckpoint = 1000;
 
             CREATE TABLE IF NOT EXISTS conversations (
                 account_id TEXT NOT NULL,
@@ -555,6 +555,8 @@ impl ChatStore {
                 ON messages(account_id, thumb, ts DESC) WHERE thumb != '';
              CREATE INDEX IF NOT EXISTS ix_messages_shared_media
                 ON messages(account_id, thread_type, thread_id, kind, ts DESC) WHERE deleted = 0;
+             CREATE INDEX IF NOT EXISTS ix_messages_cli_msg_id
+                ON messages(account_id, thread_type, thread_id, cli_msg_id) WHERE cli_msg_id != '';
              CREATE INDEX IF NOT EXISTS ix_group_members_user
                 ON group_members(account_id, user_id, group_id);
              CREATE INDEX IF NOT EXISTS ix_group_members_av
@@ -805,7 +807,7 @@ impl ChatStore {
         )
         .map_err(|e| format!("Ensure base Cloud row failed: {e}"))?;
 
-        let (mut base_pinned, base_muted, base_archived, mut base_auto_del): (i64, i64, i64, i64) = tx
+        let (mut base_pinned, mut base_muted, mut base_archived, mut base_auto_del): (i64, i64, i64, i64) = tx
             .query_row(
                 "SELECT pinned, muted, archived, auto_delete_ms
                  FROM conversations
@@ -817,19 +819,21 @@ impl ChatStore {
 
         let mut changed = false;
         for alias in extras {
-            let alias_meta: Option<(i64, i64)> = tx
+            let alias_meta: Option<(i64, i64, i64, i64)> = tx
                 .query_row(
-                    "SELECT pinned, auto_delete_ms
+                    "SELECT pinned, muted, archived, auto_delete_ms
                      FROM conversations
                      WHERE account_id = ?1 AND thread_type = 0 AND thread_id = ?2",
                     params![uid, alias],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(|e| format!("Query alias meta failed: {e}"))?;
-            if let Some((ap, ad)) = alias_meta {
+            if let Some((ap, am, aa, ad)) = alias_meta {
                 changed = true;
                 base_pinned |= ap;
+                base_muted |= am;
+                base_archived |= aa;
                 base_auto_del = match (base_auto_del, ad) {
                     (0, x) | (x, 0) => x,
                     (a, b) => a.min(b),
@@ -2344,41 +2348,46 @@ impl ChatStore {
         if msg_ids.is_empty() {
             return Ok(out);
         }
-        let placeholders = vec!["?"; msg_ids.len()].join(",");
-        let sql = format!(
-            "SELECT msg_id, icon, COUNT(*) AS cnt, group_concat(user_id, '|')
-             FROM message_reactions
-             WHERE account_id = ?1 AND msg_id IN ({placeholders})
-             GROUP BY msg_id, icon"
-        );
-        let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("Prepare reactions failed: {e}"))?;
-        let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(msg_ids.len() + 1);
-        bind_vals.push(&account_id);
-        for id in msg_ids {
-            bind_vals.push(id);
-        }
-        let rows = stmt
-            .query_map(bind_vals.as_slice(), |row| {
-                let raw_uids: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
-                let mut user_ids = Vec::new();
-                for u in raw_uids.split('|').map(str::trim).filter(|s| !s.is_empty()) {
-                    if !user_ids.iter().any(|x| x == u) {
-                        user_ids.push(u.to_string());
+        for chunk in msg_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT msg_id, icon, COUNT(*) AS cnt, group_concat(user_id, '|')
+                 FROM message_reactions
+                 WHERE account_id = ?1 AND msg_id IN ({placeholders})
+                 GROUP BY msg_id, icon"
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("Prepare reactions failed: {e}"))?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bind_vals.push(&account_id);
+            for id in chunk {
+                bind_vals.push(id);
+            }
+            let rows = stmt
+                .query_map(bind_vals.as_slice(), |row| {
+                    let raw_uids: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+                    let mut user_ids = Vec::new();
+                    for u in raw_uids.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !user_ids.iter().any(|x| x == u) {
+                            user_ids.push(u.to_string());
+                        }
                     }
-                }
-                Ok((
-                    row.get::<_, String>(0)?,
-                    ReactionCount {
-                        icon: row.get(1)?,
-                        count: row.get(2)?,
-                        user_ids,
-                    },
-                ))
-            })
-            .map_err(|e| format!("Query reactions failed: {e}"))?;
-        for row in rows {
-            let (msg_id, rc) = row.map_err(|e| format!("Read reaction row failed: {e}"))?;
-            out.entry(msg_id).or_default().push(rc);
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        ReactionCount {
+                            icon: row.get(1)?,
+                            count: row.get(2)?,
+                            user_ids,
+                        },
+                    ))
+                })
+                .map_err(|e| format!("Query reactions failed: {e}"))?;
+            for row in rows {
+                let (msg_id, rc) = row.map_err(|e| format!("Read reaction row failed: {e}"))?;
+                out.entry(msg_id).or_default().push(rc);
+            }
         }
         Ok(out)
     }
@@ -2440,7 +2449,7 @@ impl ChatStore {
                 "SELECT msg_id, cli_msg_id, sender_id, sender_name, is_self, ts, msg_type, kind, text, url, thumb, file_name, ttl, raw_json
                  FROM messages
                  WHERE account_id = ?1 AND thread_type = ?2 AND thread_id = ?3
-                 ORDER BY ts DESC LIMIT 1",
+                 ORDER BY ts DESC, length(msg_id) DESC, msg_id DESC LIMIT 1",
                 params![account_id, thread_type, thread_id],
                 map_stored_message_meta,
             )

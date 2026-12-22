@@ -526,6 +526,10 @@ fn render_forward_modal(
                                     ui_state
                                         .forward_selected
                                         .insert(key, (c.thread_type, c.thread_id.clone()));
+                                } else {
+                                    actions.push(AppModalAction::Toast(
+                                        "Chỉ có thể chuyển tiếp tối đa 5 cuộc trò chuyện cùng lúc.".into(),
+                                    ));
                                 }
                             } else {
                                 ui_state.forward_selected.remove(&key);
@@ -561,9 +565,13 @@ fn render_forward_modal(
             });
         }
         ui_state.forward_msg_ids.clear();
+        ui_state.forward_selected.clear();
+        ui_state.forward_search.clear();
         actions.push(AppModalAction::ClearMultiSelect);
     } else if !open {
         ui_state.forward_msg_ids.clear();
+        ui_state.forward_selected.clear();
+        ui_state.forward_search.clear();
     }
 }
 
@@ -1281,6 +1289,8 @@ fn render_card_modal(
     if send_batch {
         if let Some((tt, tid, _)) = mctx.active_thread {
             let uids: Vec<String> = ui_state.card_selected_uids.drain().collect();
+            ui_state.card_search.clear();
+            *ui_state.card_label_filter = None;
             *ui_state.show_card_modal = false;
             actions.push(AppModalAction::SendCards {
                 thread_type: *tt,
@@ -1292,6 +1302,7 @@ fn render_card_modal(
         let keep_open = open && !cancel;
         if !keep_open {
             ui_state.card_selected_uids.clear();
+            ui_state.card_search.clear();
             *ui_state.card_label_filter = None;
         }
         *ui_state.show_card_modal = keep_open;
@@ -1543,11 +1554,17 @@ fn render_label_modal(
                                 );
                                 if theme::primary_button(ui, p, "Lưu").clicked() {
                                     let next_txt = ui_state.label_edit_text.trim().to_string();
-                                    *ui_state.label_edit_id = None;
-                                    actions.push(AppModalAction::RenameLabel {
-                                        label_id: lbl.id,
-                                        text: next_txt,
-                                    });
+                                    if next_txt.is_empty() {
+                                        actions.push(AppModalAction::Toast(
+                                            "Tên thẻ phân loại không được để trống.".into(),
+                                        ));
+                                    } else {
+                                        *ui_state.label_edit_id = None;
+                                        actions.push(AppModalAction::RenameLabel {
+                                            label_id: lbl.id,
+                                            text: next_txt,
+                                        });
+                                    }
                                 }
                                 if theme::ghost_button(ui, p, "Hủy").clicked() {
                                     *ui_state.label_edit_id = None;

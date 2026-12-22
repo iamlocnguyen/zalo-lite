@@ -56,36 +56,44 @@ pub fn generate_zalo_rgba_badged(size: u32, has_unread: bool) -> Vec<u8> {
             let outside = (fx.max(0.0).hypot(fy.max(0.0)) + fx.max(fy).min(0.0)) - radius;
             let bg_alpha = (0.7 - outside).clamp(0.0, 1.0);
 
-            // 2. White chat bubble (ellipse + bottom-left tail)
-            let bx = (x - 0.50) / 0.36;
-            let by = (y - 0.47) / 0.31;
-            let in_ellipse = bx * bx + by * by <= 1.0;
-            // Small tail pointing bottom-left
-            let in_tail = x >= 0.19 && x <= 0.36 && y >= 0.68 && y <= 0.84 && (y - 0.68) <= (0.36 - x) * 1.15;
-            let in_bubble = in_ellipse || in_tail;
-
-            // 3. Bold Zalo Blue "Z" inside the white bubble
-            let in_z = if in_bubble {
-                let top_bar = y >= 0.33 && y <= 0.415 && x >= 0.34 && x <= 0.66;
-                let bot_bar = y >= 0.535 && y <= 0.62 && x >= 0.34 && x <= 0.66;
-                // Diagonal from (0.64, 0.37) to (0.36, 0.58)
-                let diag = if y >= 0.36 && y <= 0.59 && x >= 0.34 && x <= 0.66 {
-                    let t = (y - 0.37) / 0.21;
-                    let expected_x = 0.62 - t * 0.24;
-                    (x - expected_x).abs() <= 0.055
-                } else {
-                    false
-                };
-                top_bar || bot_bar || diag
-            } else {
-                false
-            };
-
-            let (mut r, mut g, mut b) = if in_bubble && !in_z {
-                (255u8, 255u8, 255u8) // Crisp white bubble
-            } else {
-                (0u8, 104u8, 255u8) // Official Zalo Blue #0068FF
-            };
+            // 2-3. 4x4 supersampled white chat bubble + tail + bold Zalo Blue "Z"
+            let mut white_hits = 0u32;
+            for sy in 0..4u32 {
+                let fy_sub = (py as f32 + (sy as f32 + 0.5) * 0.25) / s;
+                for sx in 0..4u32 {
+                    let fx_sub = (px as f32 + (sx as f32 + 0.5) * 0.25) / s;
+                    let bx = (fx_sub - 0.50) / 0.36;
+                    let by = (fy_sub - 0.47) / 0.31;
+                    let in_ellipse = bx * bx + by * by <= 1.0;
+                    let in_tail = fx_sub >= 0.19
+                        && fx_sub <= 0.36
+                        && fy_sub >= 0.68
+                        && fy_sub <= 0.84
+                        && (fy_sub - 0.68) <= (0.36 - fx_sub) * 1.15;
+                    let in_bubble = in_ellipse || in_tail;
+                    if !in_bubble {
+                        continue;
+                    }
+                    let top_bar = fy_sub >= 0.33 && fy_sub <= 0.415 && fx_sub >= 0.34 && fx_sub <= 0.66;
+                    let bot_bar = fy_sub >= 0.535 && fy_sub <= 0.62 && fx_sub >= 0.34 && fx_sub <= 0.66;
+                    let diag = if fy_sub >= 0.36 && fy_sub <= 0.59 && fx_sub >= 0.34 && fx_sub <= 0.66 {
+                        let t = (fy_sub - 0.37) / 0.21;
+                        let expected_x = 0.62 - t * 0.24;
+                        (fx_sub - expected_x).abs() <= 0.055
+                    } else {
+                        false
+                    };
+                    if !(top_bar || bot_bar || diag) {
+                        white_hits += 1;
+                    }
+                }
+            }
+            let cov = white_hits as f32 / 16.0;
+            let (mut r, mut g, mut b) = (
+                (0.0 + 255.0 * cov).round() as u8,
+                (104.0 + (255.0 - 104.0) * cov).round() as u8,
+                255u8,
+            );
             let mut alpha = bg_alpha;
 
             // 4. Optional top-right unread dot (red #E53935 with white outline ring)

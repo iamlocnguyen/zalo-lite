@@ -628,7 +628,7 @@ pub fn render_composer_popover(
         return false;
     }
 
-    if !esc_consumed && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !esc_consumed && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         state.close();
         return true;
     }
@@ -646,7 +646,6 @@ pub fn render_composer_popover(
     };
     let anchor_x = match state.active {
         ComposerPopup::More => (toolbar_left_x + 150.0).min(screen.right() - pop_w - 8.0),
-        ComposerPopup::Emoji => (toolbar_rect.right() - pop_w - 14.0).max(toolbar_left_x),
         _ => toolbar_left_x,
     };
     let pos = egui::pos2(
@@ -694,7 +693,7 @@ pub fn render_composer_popover(
                             actions.push(ComposerPopupAction::OpenCreateNote);
                             close_now = true;
                         }
-                        if item_btn(ui, "✅  Giao việc (To-Do)") {
+                        if item_btn(ui, "✅  Giao việc") {
                             actions.push(ComposerPopupAction::OpenCreateTodo);
                             close_now = true;
                         }

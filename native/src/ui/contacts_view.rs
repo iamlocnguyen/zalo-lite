@@ -171,11 +171,6 @@ pub fn render_contacts_workspace(
                 if bg != egui::Color32::TRANSPARENT {
                     ui.painter().rect_filled(rect, 6.0, bg);
                 }
-                let lbl = if badge_cnt > 0 {
-                    format!("{title} ({badge_cnt})")
-                } else {
-                    title.to_string()
-                };
                 let color = if selected { p.primary } else { p.text };
                 icons::paint_icon(
                     ui.painter(),
@@ -187,10 +182,36 @@ pub fn render_contacts_workspace(
                 ui.painter().text(
                     egui::pos2(rect.left() + 44.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
-                    lbl,
+                    title,
                     egui::FontId::proportional(14.0),
                     color,
                 );
+                if badge_cnt > 0 {
+                    let b_owned;
+                    let b_txt: &str = if badge_cnt > 99 {
+                        "99+"
+                    } else {
+                        b_owned = badge_cnt.to_string();
+                        &b_owned
+                    };
+                    let b_w = match b_txt.len() {
+                        3.. => 26.0,
+                        2 => 20.0,
+                        _ => 17.0,
+                    };
+                    let b_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.right() - 10.0 - b_w * 0.5, rect.center().y),
+                        egui::vec2(b_w, 17.0),
+                    );
+                    ui.painter().rect_filled(b_rect, 8.5, p.badge);
+                    ui.painter().text(
+                        b_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        b_txt,
+                        egui::FontId::proportional(10.5),
+                        egui::Color32::WHITE,
+                    );
+                }
                 if resp.clicked() {
                     state.tab = tab;
                     match tab {
@@ -340,19 +361,19 @@ fn render_friends_tab(
         .iter()
         .map(|o| o.user_id.as_str())
         .collect();
-    let mut friends: Vec<&Conversation> = conversations
+    let mut friend_entries: Vec<(&Conversation, String)> = conversations
         .iter()
         .filter(|c| c.is_friend_peer(own_id))
+        .map(|c| (c, theme::fold_vietnamese_ascii(&c.display_name(own_id))))
         .collect();
-    friends.sort_by(|a, b| {
-        let da = theme::fold_vietnamese_ascii(&a.display_name(own_id));
-        let db = theme::fold_vietnamese_ascii(&b.display_name(own_id));
+    friend_entries.sort_by(|(_, da), (_, db)| {
         if state.friends_sort_desc {
-            db.cmp(&da)
+            db.cmp(da)
         } else {
-            da.cmp(&db)
+            da.cmp(db)
         }
     });
+    let friends: Vec<&Conversation> = friend_entries.into_iter().map(|(c, _)| c).collect();
 
     ui.label(
         egui::RichText::new(format!("Bạn bè ({})", friends.len()))
@@ -605,10 +626,12 @@ fn render_groups_tab(
         .filter(|c| c.thread_type == 1)
         .collect();
     if state.groups_sort_name {
-        groups.sort_by(|a, b| {
-            theme::fold_vietnamese_ascii(&a.display_name(own_id))
-                .cmp(&theme::fold_vietnamese_ascii(&b.display_name(own_id)))
-        });
+        let mut keyed: Vec<(&Conversation, String)> = groups
+            .into_iter()
+            .map(|g| (g, theme::fold_vietnamese_ascii(&g.display_name(own_id))))
+            .collect();
+        keyed.sort_by(|(_, da), (_, db)| da.cmp(db));
+        groups = keyed.into_iter().map(|(g, _)| g).collect();
     } else {
         groups.sort_by(|a, b| b.last_message_ts.cmp(&a.last_message_ts));
     }
@@ -805,14 +828,13 @@ fn render_oa_tab(
     queued_avatars: &mut HashSet<String>,
     actions: &mut Vec<ContactsAction>,
 ) {
-    let mut oas: Vec<&Conversation> = conversations
+    let mut oa_entries: Vec<(&Conversation, String)> = conversations
         .iter()
         .filter(|c| c.is_official_account())
+        .map(|c| (c, theme::fold_vietnamese_ascii(&c.display_name(own_id))))
         .collect();
-    oas.sort_by(|a, b| {
-        theme::fold_vietnamese_ascii(&a.display_name(own_id))
-            .cmp(&theme::fold_vietnamese_ascii(&b.display_name(own_id)))
-    });
+    oa_entries.sort_by(|(_, da), (_, db)| da.cmp(db));
+    let mut oas: Vec<&Conversation> = oa_entries.into_iter().map(|(c, _)| c).collect();
     let q = theme::fold_vietnamese_ascii(state.search.trim());
     if !q.is_empty() {
         oas.retain(|o| {

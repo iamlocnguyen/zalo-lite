@@ -150,7 +150,7 @@ impl ChatScrollState {
         thread_type.hash(&mut h);
         if let Some(gms) = group_members {
             gms.len().hash(&mut h);
-            for gm in gms.iter().take(60) {
+            for gm in gms {
                 gm.user_id.hash(&mut h);
                 gm.display_name.hash(&mut h);
                 gm.avatar_url.hash(&mut h);
@@ -558,7 +558,7 @@ fn msg_row_fingerprint(
     has_primary_img_tex: bool,
     has_quote_thumb_tex: bool,
     is_voice_active: bool,
-    has_search_highlight: bool,
+    search_highlight: Option<&str>,
     poll_state: Option<(bool, i64)>,
 ) -> u64 {
     let mut h = DefaultHasher::new();
@@ -566,14 +566,18 @@ fn msg_row_fingerprint(
     m.kind.hash(&mut h);
     m.deleted.hash(&mut h);
     m.delivery.hash(&mut h);
-    m.text.len().hash(&mut h);
+    m.text.hash(&mut h);
     m.url.hash(&mut h);
     m.attachments.len().hash(&mut h);
-    m.quote.as_ref().map(|q| (&q.msg_id, q.text.len())).hash(&mut h);
+    m.quote
+        .as_ref()
+        .map(|q| (&q.msg_id, &q.text, &q.thumb))
+        .hash(&mut h);
     m.reactions.len().hash(&mut h);
     for r in &m.reactions {
         r.icon.hash(&mut h);
         r.count.hash(&mut h);
+        r.user_ids.hash(&mut h);
     }
     (meta.pos as u8).hash(&mut h);
     meta.is_borderless_sticker.hash(&mut h);
@@ -590,7 +594,7 @@ fn msg_row_fingerprint(
     has_primary_img_tex.hash(&mut h);
     has_quote_thumb_tex.hash(&mut h);
     is_voice_active.hash(&mut h);
-    has_search_highlight.hash(&mut h);
+    search_highlight.hash(&mut h);
     poll_state.hash(&mut h);
     h.finish()
 }
@@ -813,12 +817,8 @@ fn append_highlighted_segment(
         let mut span_color = if is_mention { mention_color } else { fg };
         let mut span_font = font_id.clone();
         if fmt_kind == 1 && !is_mention {
-            span_font.size = (font_id.size + 0.4).min(16.0);
-            span_color = if fg.r() < 80 {
-                egui::Color32::BLACK
-            } else {
-                egui::Color32::WHITE
-            };
+            span_font.size = font_id.size + 0.5;
+            span_color = fg;
         }
         job.append(
             &seg[s..e],
@@ -1342,7 +1342,11 @@ pub fn render_chat_feed(
         && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     let feed_clip = ui.clip_rect();
     let feed_w = ui.available_width().max(240.0);
-    let max_bubble_w = ((feed_w - 48.0) * 0.80).clamp(240.0, 720.0);
+    let max_bubble_w = ((feed_w - 48.0) * 0.68).clamp(240.0, 580.0);
+    ui.style_mut().text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(15.8 * font_scale),
+    );
 
     ui_state.scroll_state.ensure_feed_cache(feed.messages);
     ui_state
@@ -1390,7 +1394,7 @@ pub fn render_chat_feed(
                         let hdr = if pinned_indices.len() > 1 {
                             format!("Tin nhắn ghim ({})", pinned_indices.len())
                         } else {
-                            "Tin nhắn".to_string()
+                            "Tin nhắn ghim".to_string()
                         };
                         ui.label(egui::RichText::new(hdr).size(11.5).strong().color(p.text));
                         let body_txt = if top_pin.sender_name.is_empty() {
@@ -1744,7 +1748,7 @@ pub fn render_chat_feed(
                     has_primary_img_tex,
                     has_quote_thumb_tex,
                     is_voice_active,
-                    feed.search_highlight.is_some(),
+                    feed.search_highlight,
                     poll_state,
                 );
 
@@ -2012,10 +2016,6 @@ pub fn render_chat_feed(
 
                     let bubble_resp = frame
                         .show(ui, |ui| {
-                            ui.style_mut().text_styles.insert(
-                                egui::TextStyle::Body,
-                                egui::FontId::proportional(15.8 * font_scale),
-                            );
                             if m.is_self {
                                 ui.set_width(self_content_w);
                             } else {
@@ -2061,7 +2061,7 @@ pub fn render_chat_feed(
                                 if m.deleted {
                                     ui.colored_label(
                                         p.muted,
-                                        egui::RichText::new("Tin nhắn đã bị thu hồi").italics(),
+                                        egui::RichText::new("Tin nhắn đã được thu hồi").italics(),
                                     );
                                 } else {
                                     // Clickable Quote block with optional media thumbnail: clicking jumps & highlights original message.
@@ -2560,8 +2560,7 @@ pub fn render_chat_feed(
                                         } else if !att_url.is_empty()
                                             && att_url.starts_with("https://")
                                             && att_kind != "sticker"
-                                            && !(att_kind == "image"
-                                                && feed.image_cache.contains_key(slot_img))
+                                            && att_kind != "image"
                                         {
                                             let lbl = if att_kind == "image" {
                                                 "Ảnh đính kèm"
@@ -2985,13 +2984,13 @@ pub fn render_chat_feed(
                                             (
                                                 Icon::DoubleCheck,
                                                 "Đã nhận".to_string(),
-                                                egui::Color32::from_rgb(225, 230, 240),
+                                                egui::Color32::WHITE,
                                             )
                                         } else {
                                             (
                                                 Icon::Check,
                                                 "Đã gửi".to_string(),
-                                                egui::Color32::from_rgb(200, 206, 218),
+                                                egui::Color32::from_rgb(240, 244, 250),
                                             )
                                         };
                                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -4479,21 +4478,26 @@ fn render_voice_card_bubble(
                         egui::Sense::hover()
                     },
                 );
-                let bars_storage: Vec<f32> = if let Some(wf) = waveform.filter(|w| !w.is_empty()) {
-                    wf.iter().take(20).map(|v| v.clamp(0.0, 1.0) * 14.0 + 4.0).collect()
+                let mut bars_buf = [0.0f32; 20];
+                let bar_count: usize;
+                if let Some(wf) = waveform.filter(|w| !w.is_empty()) {
+                    bar_count = wf.len().min(20);
+                    for (dst, v) in bars_buf.iter_mut().zip(wf.iter().take(20)) {
+                        *dst = v.clamp(0.0, 1.0) * 14.0 + 4.0;
+                    }
                 } else {
+                    bar_count = 20;
                     let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
                     for b in m.msg_id.bytes() {
                         h = h.wrapping_mul(131).wrapping_add(u64::from(b));
                     }
-                    (0..20usize)
-                        .map(|i| {
-                            h = h.wrapping_mul(6364136223846793005).wrapping_add(i as u64 + 1);
-                            4.5 + ((h >> 32) % 13) as f32
-                        })
-                        .collect()
-                };
-                let bar_step = (wr.width() - 6.0) / (bars_storage.len().max(1) as f32);
+                    for (i, dst) in bars_buf.iter_mut().enumerate() {
+                        h = h.wrapping_mul(6364136223846793005).wrapping_add(i as u64 + 1);
+                        *dst = 4.5 + ((h >> 32) % 13) as f32;
+                    }
+                }
+                let bars_storage = &bars_buf[..bar_count];
+                let bar_step = (wr.width() - 6.0) / (bar_count.max(1) as f32);
                 let ratio = progress
                     .and_then(|(pos, len)| {
                         let denom = if len > 0 {

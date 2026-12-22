@@ -1075,8 +1075,14 @@ pub struct ConversationStorageStat {
 /// Folds Vietnamese diacritics (`áàảãạă...đ...`) and ASCII uppercase into plain lowercase ASCII
 /// so search filters across sidebar, contacts, and message history work with or without accents.
 pub fn fold_vietnamese_ascii(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(input.len());
     for ch in input.chars().flat_map(|c| c.to_lowercase()) {
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
         let mapped = match ch {
             'á' | 'à' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ấ'
             | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',

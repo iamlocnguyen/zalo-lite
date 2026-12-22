@@ -41,7 +41,7 @@ impl ThemeMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Light => "Sáng (Zalo PC chuẩn)",
-            Self::Dark => "Tối (Dark Mode)",
+            Self::Dark => "Tối (Chế độ tối)",
         }
     }
 }
@@ -253,9 +253,6 @@ pub fn save_ui_prefs(data_dir: &Path, prefs: &UiPreferences) -> Result<(), Strin
         .map_err(|e| format!("Lỗi tuần tự hóa cài đặt giao diện: {e}"))?;
     std::fs::write(&tmp, json)
         .map_err(|e| format!("Không ghi được cài đặt giao diện: {e}"))?;
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
     std::fs::rename(&tmp, &path)
         .map_err(|e| format!("Không lưu được cài đặt giao diện: {e}"))?;
     Ok(())
@@ -346,7 +343,7 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     border_soft: egui::Color32::from_rgb(0xE5, 0xE7, 0xEB),
     text: egui::Color32::from_rgb(0x08, 0x1B, 0x3A),
     subtext: egui::Color32::from_rgb(0x5A, 0x69, 0x81),
-    muted: egui::Color32::from_rgb(0x77, 0x85, 0x9C),
+    muted: egui::Color32::from_rgb(0x5E, 0x6D, 0x82),
     primary: egui::Color32::from_rgb(0x00, 0x68, 0xFF),
     primary_soft: egui::Color32::from_rgb(0xE5, 0xF1, 0xFF),
     selection_bg: egui::Color32::from_rgb(0xC7, 0xE0, 0xFF),
@@ -372,7 +369,7 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     code_bg: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0),
     search_hit_bg: egui::Color32::from_rgb(0xFF, 0xCD, 0x29), // --text-search-highlight
     jump_highlight_bg: egui::Color32::from_rgb(0xE5, 0xF8, 0xFF),
-    status_pill_bg: egui::Color32::from_rgb(0x77, 0x85, 0x9C),
+    status_pill_bg: egui::Color32::from_rgb(0x5F, 0x6E, 0x85),
     subtle_bg: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0), // --layer-background-subtle
     titlebar_bg: egui::Color32::from_rgb(0xE5, 0xE7, 0xEB),
 };
@@ -398,7 +395,7 @@ pub const ZALO_DARK: ThemePalette = ThemePalette {
     border_soft: egui::Color32::from_rgb(0x18, 0x1B, 0x1E), // live Zalo PC 26.12.10 hairline divider
     text: egui::Color32::from_rgb(0xDF, 0xE2, 0xE7),
     subtext: egui::Color32::from_rgb(0x9F, 0xAC, 0xBC),
-    muted: egui::Color32::from_rgb(0x73, 0x82, 0x96),
+    muted: egui::Color32::from_rgb(0x8A, 0x98, 0xAC),
     primary: egui::Color32::from_rgb(0x66, 0xA6, 0xFF),
     primary_soft: egui::Color32::from_rgb(0x00, 0x21, 0x52),
     selection_bg: egui::Color32::from_rgb(0x00, 0x45, 0xAD),
@@ -605,12 +602,22 @@ pub fn draw_avatar_ex(
             );
         }
 
-        let initial = name
-            .trim()
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| if is_group { "N".to_string() } else { "Z".to_string() });
+        let mut ascii_buf = [0u8; 4];
+        let initial_owned: String;
+        let initial: &str = match name.trim().chars().next() {
+            Some(c) if c.is_ascii() => c.to_ascii_uppercase().encode_utf8(&mut ascii_buf),
+            Some(c) => {
+                initial_owned = c.to_uppercase().to_string();
+                &initial_owned
+            }
+            None => {
+                if is_group {
+                    "N"
+                } else {
+                    "Z"
+                }
+            }
+        };
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -668,18 +675,26 @@ pub fn draw_group_avatar(
     if tex.is_none() && !member_texs.is_empty() {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
         let mini_sz = size * 0.48;
-        let offsets = match member_texs.len() {
-            1 => vec![egui::vec2(0.0, 0.0)],
-            2 => vec![
+        let offsets: [egui::Vec2; 4] = match member_texs.len() {
+            1 => [
+                egui::vec2(0.0, 0.0),
+                egui::Vec2::ZERO,
+                egui::Vec2::ZERO,
+                egui::Vec2::ZERO,
+            ],
+            2 => [
                 egui::vec2(-size * 0.21, -size * 0.14),
                 egui::vec2(size * 0.21, size * 0.14),
+                egui::Vec2::ZERO,
+                egui::Vec2::ZERO,
             ],
-            3 => vec![
+            3 => [
                 egui::vec2(0.0, -size * 0.23),
                 egui::vec2(-size * 0.22, size * 0.17),
                 egui::vec2(size * 0.22, size * 0.17),
+                egui::Vec2::ZERO,
             ],
-            _ => vec![
+            _ => [
                 egui::vec2(-size * 0.21, -size * 0.21),
                 egui::vec2(size * 0.21, -size * 0.21),
                 egui::vec2(-size * 0.21, size * 0.21),
@@ -696,19 +711,23 @@ pub fn draw_group_avatar(
             );
         }
         if member_count > 0 {
-            let cnt_txt = if member_count > 99 {
-                "99".to_string()
+            let cnt_owned;
+            let cnt_txt: &str = if member_count > 99 {
+                "99+"
             } else {
-                member_count.to_string()
+                cnt_owned = member_count.to_string();
+                &cnt_owned
             };
             let badge_pos = egui::pos2(rect.right() - 9.0, rect.bottom() - 8.5);
             let badge_r = 9.0_f32;
+            let badge_w = match cnt_txt.len() {
+                3.. => 24.0,
+                2 => 20.0,
+                _ => badge_r * 2.0,
+            };
             let badge_rect = egui::Rect::from_center_size(
                 badge_pos,
-                egui::vec2(
-                    if cnt_txt.len() >= 2 { 20.0 } else { badge_r * 2.0 },
-                    badge_r * 2.0,
-                ),
+                egui::vec2(badge_w, badge_r * 2.0),
             );
             let pill_bg = if p.is_dark {
                 egui::Color32::from_rgb(0x16, 0x19, 0x1D)
@@ -846,13 +865,13 @@ pub fn modal_window_frame(ctx: &egui::Context, p: &ThemePalette) -> egui::Frame 
 pub fn bubble_shadow(p: &ThemePalette) -> egui::Shadow {
     egui::Shadow {
         offset: [0, 1],
-        blur: 2,
+        blur: 1,
         spread: 0,
         color: egui::Color32::from_rgba_unmultiplied(
             21,
             39,
             71,
-            if p.is_dark { 75 } else { 32 },
+            if p.is_dark { 60 } else { 24 },
         ),
     }
 }

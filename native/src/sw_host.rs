@@ -733,9 +733,6 @@ impl<A: SwApp> SoftwareHost<A> {
                             self.perf.record_skip(egui_us, hash_us);
                         }
                         self.schedule_throttled_repaint(repaint_delay);
-                        if self.next_idle_trim_at.is_none() {
-                            self.next_idle_trim_at = Some(Instant::now() + Duration::from_secs(30));
-                        }
                         return;
                     }
                 }
@@ -862,7 +859,7 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
             &win,
             native_ppp,
             win.theme(),
-            Some(8192),
+            Some(4096),
         );
         self.app_requested_redraw = true;
         win.request_redraw();
@@ -1205,6 +1202,19 @@ fn compute_shapes_fingerprint(
                     dh.push_color(sec.format.color);
                     dh.push_color(sec.format.background);
                     dh.push_f32(sec.format.font_id.size);
+                    match &sec.format.font_id.family {
+                        egui::FontFamily::Proportional => dh.push_u64(1),
+                        egui::FontFamily::Monospace => dh.push_u64(2),
+                        egui::FontFamily::Name(n) => {
+                            dh.push_u64(3);
+                            dh.push_bytes(n.as_bytes());
+                        }
+                    }
+                    let flags = u64::from(sec.format.italics)
+                        | (u64::from(sec.format.valign as u8) << 4);
+                    dh.push_u64(flags);
+                    dh.push_stroke(sec.format.underline);
+                    dh.push_stroke(sec.format.strikethrough);
                 }
                 dh.push_bytes(t.galley.job.text.as_bytes());
                 true
@@ -1381,7 +1391,15 @@ mod win_frame {
 
     #[link(name = "user32")]
     extern "system" {
+        #[cfg(target_pointer_width = "64")]
         fn GetWindowLongPtrW(hwnd: *mut c_void, n_index: i32) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        #[link_name = "GetWindowLongW"]
+        fn GetWindowLongPtrW(hwnd: *mut c_void, n_index: i32) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        #[link_name = "SetWindowLongW"]
         fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
         fn CallWindowProcW(
             lp_prev_wnd_func: isize,

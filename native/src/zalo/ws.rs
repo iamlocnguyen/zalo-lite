@@ -409,7 +409,19 @@ pub fn spawn_zalo_ws_listener(
                 }
             };
 
-            let tcp_conn = TcpStream::connect((host.as_str(), port));
+            let tcp_conn = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
+                .and_then(|addrs| {
+                    let mut last_err = None;
+                    for addr in addrs {
+                        match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+                            Ok(tcp) => return Ok(tcp),
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    Err(last_err.unwrap_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "no resolved address")
+                    }))
+                });
             let ws_result = match tcp_conn {
                 Ok(tcp) => tungstenite::client_tls_with_config(req, tcp, None, Some(connector))
                     .map_err(|e| format!("{e}")),
@@ -1270,6 +1282,7 @@ fn handle_binary_frame(
                             if let Ok(db) = store.lock() {
                                 let _ = db.delete_message_local(&session.uid, tt, &tid, &mid);
                             }
+                            let _ = ui_tx.send(UiEvent::DeletedLocal { msg_id: mid });
                             contacts_synced_this_frame = true;
                             need_repaint = true;
                         }
@@ -1309,6 +1322,7 @@ fn handle_binary_frame(
         let Ok(decoded) = decode_ws_event_data(&parsed, cipher_key.as_deref()) else {
             return FrameOutcome::None;
         };
+        let mut pending_reacts: Vec<(String, String, String)> = Vec::new();
         for (list_key, _is_group) in [("reacts", false), ("reactGroups", true)] {
             if let Some(arr) = decoded.pointer(&format!("/data/{list_key}")).and_then(|v| v.as_array()) {
                 for r in arr {
@@ -1318,6 +1332,7 @@ fn handle_binary_frame(
                         None => Value::Null,
                     };
                     let msg_id = value_to_string(content_val.pointer("/rMsg/0/gMsgID"))
+                        .or_else(|| value_to_string(content_val.pointer("/rMsg/0/cMsgID")))
                         .or_else(|| value_to_string(r.get("msgId")))
                         .unwrap_or_default();
                     let icon = content_val
@@ -1326,25 +1341,35 @@ fn handle_binary_frame(
                         .unwrap_or("")
                         .to_string();
                     let raw_uid_from = value_to_string(r.get("uidFrom")).unwrap_or_default();
-                    // Why: Zalo WS encodes self-originated reactions with uidFrom="0" (or empty),
-                    // whereas optimistic local saves use `session.uid`; normalize to avoid duplicate rows.
-                    let uid_from = if raw_uid_from.is_empty() || raw_uid_from == "0" {
+                    let is_self_react = raw_uid_from.is_empty()
+                        || raw_uid_from == "0"
+                        || session.self_aliases.iter().any(|a| a == &raw_uid_from);
+                    let uid_from = if is_self_react {
                         session.uid.clone()
                     } else {
                         raw_uid_from
                     };
                     if !msg_id.is_empty() {
-                        if let Ok(db) = store.lock() {
-                            if let Ok(counts) = db.upsert_reaction(&session.uid, &msg_id, &uid_from, &icon) {
-                                let _ = ui_tx.send(UiEvent::Reaction {
-                                    msg_id,
-                                    reactions: counts,
-                                });
-                                ctx.request_repaint();
-                            }
-                        }
+                        pending_reacts.push((msg_id, uid_from, icon));
                     }
                 }
+            }
+        }
+        if !pending_reacts.is_empty() {
+            let mut any_react = false;
+            if let Ok(db) = store.lock() {
+                for (msg_id, uid_from, icon) in pending_reacts {
+                    if let Ok(counts) = db.upsert_reaction(&session.uid, &msg_id, &uid_from, &icon) {
+                        let _ = ui_tx.send(UiEvent::Reaction {
+                            msg_id,
+                            reactions: counts,
+                        });
+                        any_react = true;
+                    }
+                }
+            }
+            if any_react {
+                ctx.request_repaint();
             }
         }
         return FrameOutcome::None;
@@ -1376,10 +1401,18 @@ fn handle_binary_frame(
                 };
                 if let Some(d) = parsed_data {
                     let is_group = act_kind == "gtyping";
+                    let sender_uid =
+                        value_to_string(d.get("uid").or_else(|| d.get("userId"))).unwrap_or_default();
+                    if sender_uid == session.uid
+                        || sender_uid == "0"
+                        || session.self_aliases.iter().any(|a| a == &sender_uid)
+                    {
+                        continue;
+                    }
                     let thread_id = if is_group {
                         value_to_string(d.get("gid").or_else(|| d.get("groupId"))).unwrap_or_default()
                     } else {
-                        value_to_string(d.get("uid").or_else(|| d.get("userId"))).unwrap_or_default()
+                        sender_uid
                     };
                     if !thread_id.is_empty() {
                         let _ = ui_tx.send(UiEvent::Typing {

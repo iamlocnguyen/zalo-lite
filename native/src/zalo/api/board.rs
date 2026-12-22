@@ -654,16 +654,17 @@ pub fn remove_reminder(
         return Err("Thiếu mã nhắc hẹn".to_string());
     }
     let base = session.service_url("group_board")?;
+    let wire_id = session.resolve_wire_thread_id(thread_type, thread_id)?;
     let is_group = thread_type == 1;
     let (url, payload) = if is_group {
         (
             format!("{base}/api/board/topic/remove"),
-            json!({ "grid": thread_id, "topicId": reminder_id.trim(), "imei": session.imei }),
+            json!({ "grid": wire_id, "topicId": reminder_id.trim(), "imei": session.imei }),
         )
     } else {
         (
             format!("{base}/api/board/oneone/remove"),
-            json!({ "reminderId": reminder_id.trim() }),
+            json!({ "uid": wire_id, "reminderId": reminder_id.trim() }),
         )
     };
     let _ = call_zalo_api(agent, session, "POST", &url, &[], Some(&payload))?;

@@ -467,9 +467,6 @@ pub fn fetch_peer_profile_detail(
                     break;
                 }
             }
-            if found_prof.is_none() {
-                found_prof = map.values().next();
-            }
             if found_prof.is_some() {
                 break;
             }

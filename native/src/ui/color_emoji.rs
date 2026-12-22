@@ -217,7 +217,15 @@ impl ColorEmojiEngine {
     ) -> Option<egui::TextureHandle> {
         let key = (cluster.to_string(), px);
         if let Some(cached) = self.tex_cache.get(&key) {
-            return cached.clone();
+            let res = cached.clone();
+            if res.is_some() {
+                if let Some(pos) = self.tex_lru.iter().position(|k| k == &key) {
+                    if let Some(entry) = self.tex_lru.remove(pos) {
+                        self.tex_lru.push_back(entry);
+                    }
+                }
+            }
+            return res;
         }
         let tex = self.font.rasterize_cluster(cluster, px).map(|rgba| {
             let img = egui::ColorImage::from_rgba_unmultiplied([px as usize, px as usize], &rgba);
@@ -227,12 +235,17 @@ impl ColorEmojiEngine {
                 egui::TextureOptions::LINEAR,
             )
         });
-        while self.tex_lru.len() >= MAX_EMOJI_TEX_CACHE {
-            if let Some(old) = self.tex_lru.pop_front() {
-                self.tex_cache.remove(&old);
+        if tex.is_some() {
+            while self.tex_lru.len() >= MAX_EMOJI_TEX_CACHE {
+                if let Some(old) = self.tex_lru.pop_front() {
+                    self.tex_cache.remove(&old);
+                }
             }
+            self.tex_lru.push_back(key.clone());
+        } else if self.tex_cache.len() > MAX_EMOJI_TEX_CACHE * 2 {
+            // Bound negative lookup cache separately without evicting real emoji textures.
+            self.tex_cache.retain(|_, v| v.is_some());
         }
-        self.tex_lru.push_back(key.clone());
         self.tex_cache.insert(key, tex.clone());
         tex
     }

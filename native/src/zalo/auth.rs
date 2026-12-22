@@ -64,7 +64,7 @@ impl CookieJar {
             val.get("cookies").and_then(|v| v.as_array())
         };
         if let Some(items) = arr {
-            let mut guard = jar.inner.lock().unwrap();
+            let mut guard = jar.inner.lock().unwrap_or_else(|e| e.into_inner());
             for item in items {
                 let key = item
                     .get("key")
@@ -103,7 +103,7 @@ impl CookieJar {
             .ok()
             .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
             .unwrap_or_else(|| "chat.zalo.me".to_string());
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for raw in headers {
             let mut parts = raw.split(';');
             let Some(kv) = parts.next() else { continue };
@@ -156,7 +156,7 @@ impl CookieJar {
 
     /// Returns a safe summary (`key@domain`) of stored cookies without exposing secret values.
     pub fn debug_keys(&self) -> Vec<String> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
             .map(|c| format!("{}@{}", c.key, c.domain))
@@ -171,7 +171,7 @@ impl CookieJar {
             .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
             .unwrap_or_else(|| "chat.zalo.me".to_string());
         let req_path = parsed.as_ref().map(|u| u.path()).unwrap_or("/");
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut pairs = Vec::new();
         for c in guard.iter() {
             if domain_matches(&host, &c.domain) && path_matches(req_path, &c.path) {
@@ -183,7 +183,7 @@ impl CookieJar {
 
     /// Serializes cookies to `tough-cookie`-compatible JSON `{ "cookies": [...] }`.
     pub fn to_json_value(&self) -> Value {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let arr: Vec<Value> = guard
             .iter()
             .map(|c| {
@@ -723,8 +723,10 @@ where
         let deadline = Instant::now() + Duration::from_secs(95);
 
         // Step 3: Poll waiting-scan
+        let qr_code_enc: String =
+            url::form_urlencoded::byte_serialize(qr_code.as_bytes()).collect();
         let scan_headers = [("Referer", "https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F")];
-        let scan_form = format!("code={qr_code}&continue=https%3A%2F%2Fchat.zalo.me%2F&v={version}");
+        let scan_form = format!("code={qr_code_enc}&continue=https%3A%2F%2Fchat.zalo.me%2F&v={version}");
         let mut expired = false;
         let mut scanned_name = String::new();
 
@@ -748,6 +750,7 @@ where
             let s_json: Value = serde_json::from_str(&s_body).unwrap_or(Value::Null);
             let err_code = s_json.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1);
             if err_code == 8 {
+                std::thread::sleep(std::time::Duration::from_millis(800));
                 continue;
             }
             if err_code == 0 {
@@ -769,7 +772,7 @@ where
 
         // Step 4: Poll waiting-confirm
         let confirm_form = format!(
-            "code={qr_code}&gToken=&gAction=CONFIRM_QR&continue=https%3A%2F%2Fchat.zalo.me%2F&v={version}"
+            "code={qr_code_enc}&gToken=&gAction=CONFIRM_QR&continue=https%3A%2F%2Fchat.zalo.me%2F&v={version}"
         );
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -791,6 +794,7 @@ where
             let c_json: Value = serde_json::from_str(&c_body).unwrap_or(Value::Null);
             let err_code = c_json.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1);
             if err_code == 8 {
+                std::thread::sleep(std::time::Duration::from_millis(800));
                 continue;
             }
             if err_code == -13 {

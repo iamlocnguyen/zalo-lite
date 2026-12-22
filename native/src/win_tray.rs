@@ -1231,6 +1231,7 @@ unsafe fn show_context_menu(hwnd: *mut c_void) {
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
     TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, std::ptr::null());
+    PostMessageW(hwnd, 0 /* WM_NULL */, 0, 0);
     DestroyMenu(menu);
 }
 
@@ -1367,8 +1368,15 @@ fn to_wide(s: &str) -> Vec<u16> {
 fn write_wide_buf(dst: &mut [u16], src: &str) {
     dst.fill(0);
     let max_len = dst.len().saturating_sub(1);
-    for (i, unit) in src.encode_utf16().take(max_len).enumerate() {
-        dst[i] = unit;
+    let mut pos = 0usize;
+    let mut tmp = [0u16; 2];
+    for ch in src.chars() {
+        let units = ch.encode_utf16(&mut tmp);
+        if pos + units.len() > max_len {
+            break;
+        }
+        dst[pos..pos + units.len()].copy_from_slice(units);
+        pos += units.len();
     }
 }
 

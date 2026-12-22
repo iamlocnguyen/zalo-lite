@@ -73,6 +73,13 @@ pub struct DrawerState {
     pub group_block_name: bool,
     pub group_join_appr: bool,
     pub group_sign_admin_msg: bool,
+    /// Persistent per-frame deduplication set so open drawers avoid allocating a HashSet every frame.
+    pub queued_avatars: HashSet<String>,
+    /// Fingerprint guarding cached recent photos/files/links extracted from the active feed.
+    pub recent_media_fp: u64,
+    pub recent_images: Vec<(String, String)>,
+    pub recent_files: Vec<(String, String, i64)>,
+    pub recent_links: Vec<(String, String, i64)>,
 }
 
 impl Default for DrawerState {
@@ -111,6 +118,11 @@ impl Default for DrawerState {
             group_block_name: false,
             group_join_appr: false,
             group_sign_admin_msg: false,
+            queued_avatars: HashSet::new(),
+            recent_media_fp: 0,
+            recent_images: Vec::new(),
+            recent_files: Vec::new(),
+            recent_links: Vec::new(),
         }
     }
 }
@@ -129,6 +141,11 @@ impl DrawerState {
         self.pending_members.shrink_to_fit();
         self.mutual_groups.clear();
         self.mutual_groups.shrink_to_fit();
+        self.queued_avatars.clear();
+        self.recent_media_fp = 0;
+        self.recent_images.clear();
+        self.recent_files.clear();
+        self.recent_links.clear();
         self.group_lock_send_msg = false;
         self.group_block_name = false;
         self.group_join_appr = false;
@@ -215,10 +232,11 @@ pub fn render_info_drawer(
     image_cache: &HashMap<String, egui::TextureHandle>,
 ) -> Vec<DrawerAction> {
     let mut actions = Vec::new();
-    let mut queued_avatars: HashSet<String> = HashSet::new();
     if !state.open {
         return actions;
     }
+    let mut queued_avatars = std::mem::take(&mut state.queued_avatars);
+    queued_avatars.clear();
 
     let vp_rect = ctx.content_rect();
     // Dock side-by-side on wide/maximized windows (>= 1160pt); float as a right overlay
@@ -421,7 +439,6 @@ pub fn render_info_drawer(
             .frame(
                 egui::Frame::NONE
                     .fill(p.sidebar)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
                     .inner_margin(egui::Margin {
                         left: 14,
                         right: 14,
@@ -430,10 +447,17 @@ pub fn render_info_drawer(
                     }),
             )
             .show(ctx, |ui| {
+                let inner = ui.max_rect();
+                ui.painter().vline(
+                    inner.left() - 14.0 + 0.5,
+                    inner.top()..=(inner.bottom() + 10.0),
+                    egui::Stroke::new(1.0_f32, p.border_soft),
+                );
                 draw_contents(ui, state, &mut queued_avatars, &mut actions);
             });
     }
 
+    state.queued_avatars = queued_avatars;
     actions
 }
 
@@ -655,59 +679,96 @@ fn render_info_tab(
     }
     theme::drawer_band_divider(ui, p);
 
-    // Section: Ảnh/Video (4x2 thumbnail grid + "Xem tất cả")
-    let mut recent_images: Vec<(String, String)> = Vec::new();
-    let mut recent_files: Vec<(String, String, i64)> = Vec::new();
-    let mut recent_links: Vec<(String, String, i64)> = Vec::new();
-    for m in messages.iter().rev() {
-        if m.deleted {
-            continue;
+    // Section: Ảnh/Video (4x2 thumbnail grid + "Xem tất cả") — cached per thread/feed fingerprint.
+    let media_fp = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        conv.thread_type.hash(&mut h);
+        conv.thread_id.hash(&mut h);
+        messages.len().hash(&mut h);
+        if let Some(first) = messages.first() {
+            first.msg_id.hash(&mut h);
         }
-        if m.kind == "image" {
-            let full = if !m.url.is_empty() { &m.url } else { &m.thumb };
-            let thumb = if !m.thumb.is_empty() { &m.thumb } else { &m.url };
-            if full.starts_with("https://") && recent_images.len() < 8 {
-                recent_images.push((full.to_string(), thumb.to_string()));
+        if let Some(last) = messages.last() {
+            last.msg_id.hash(&mut h);
+            last.deleted.hash(&mut h);
+            last.url.hash(&mut h);
+        }
+        h.finish().max(1)
+    };
+    if state.recent_media_fp != media_fp {
+        state.recent_media_fp = media_fp;
+        state.recent_images.clear();
+        state.recent_files.clear();
+        state.recent_links.clear();
+        for m in messages.iter().rev() {
+            if state.recent_images.len() >= 8
+                && state.recent_files.len() >= 3
+                && state.recent_links.len() >= 3
+            {
+                break;
             }
-        }
-        for att in &m.attachments {
-            if att.kind == "image" && recent_images.len() < 8 {
-                let full = if !att.url.is_empty() { &att.url } else { &att.thumb };
-                let thumb = if !att.thumb.is_empty() { &att.thumb } else { &att.url };
-                if full.starts_with("https://") && !recent_images.iter().any(|(f, _)| f == full) {
-                    recent_images.push((full.to_string(), thumb.to_string()));
+            if m.deleted {
+                continue;
+            }
+            if m.kind == "image" {
+                let full = if !m.url.is_empty() { &m.url } else { &m.thumb };
+                let thumb = if !m.thumb.is_empty() { &m.thumb } else { &m.url };
+                if full.starts_with("https://") && state.recent_images.len() < 8 {
+                    state.recent_images.push((full.to_string(), thumb.to_string()));
                 }
-            } else if att.kind == "file" && att.url.starts_with("https://") && recent_files.len() < 3 {
-                let fname = if att.file_name.is_empty() { "Tệp đính kèm" } else { att.file_name.as_str() };
-                recent_files.push((fname.to_string(), att.url.clone(), m.ts));
             }
-        }
-        if (m.kind == "file" || m.kind == "video" || m.kind == "voice")
-            && m.url.starts_with("https://")
-            && recent_files.len() < 3
-        {
-            let fname = if !m.file_name.is_empty() {
-                m.file_name.clone()
-            } else if m.kind == "video" {
-                "Video đính kèm".to_string()
-            } else if m.kind == "voice" {
-                "Tin nhắn thoại".to_string()
-            } else {
-                "Tệp đính kèm".to_string()
-            };
-            recent_files.push((fname, m.url.clone(), m.ts));
-        }
-        if m.kind == "link" && m.url.starts_with("http") && recent_links.len() < 3 {
-            let lbl = if !m.file_name.is_empty() {
-                m.file_name.clone()
-            } else if !m.text.is_empty() {
-                m.text.clone()
-            } else {
-                m.url.clone()
-            };
-            recent_links.push((lbl, m.url.clone(), m.ts));
+            for att in &m.attachments {
+                if att.kind == "image" && state.recent_images.len() < 8 {
+                    let full = if !att.url.is_empty() { &att.url } else { &att.thumb };
+                    let thumb = if !att.thumb.is_empty() { &att.thumb } else { &att.url };
+                    if full.starts_with("https://")
+                        && !state.recent_images.iter().any(|(f, _)| f == full)
+                    {
+                        state.recent_images.push((full.to_string(), thumb.to_string()));
+                    }
+                } else if att.kind == "file"
+                    && att.url.starts_with("https://")
+                    && state.recent_files.len() < 3
+                {
+                    let fname = if att.file_name.is_empty() {
+                        "Tệp đính kèm"
+                    } else {
+                        att.file_name.as_str()
+                    };
+                    state.recent_files.push((fname.to_string(), att.url.clone(), m.ts));
+                }
+            }
+            if (m.kind == "file" || m.kind == "video" || m.kind == "voice")
+                && m.url.starts_with("https://")
+                && state.recent_files.len() < 3
+            {
+                let fname = if !m.file_name.is_empty() {
+                    m.file_name.clone()
+                } else if m.kind == "video" {
+                    "Video đính kèm".to_string()
+                } else if m.kind == "voice" {
+                    "Tin nhắn thoại".to_string()
+                } else {
+                    "Tệp đính kèm".to_string()
+                };
+                state.recent_files.push((fname, m.url.clone(), m.ts));
+            }
+            if m.kind == "link" && m.url.starts_with("http") && state.recent_links.len() < 3 {
+                let lbl = if !m.file_name.is_empty() {
+                    m.file_name.clone()
+                } else if !m.text.is_empty() {
+                    m.text.clone()
+                } else {
+                    m.url.clone()
+                };
+                state.recent_links.push((lbl, m.url.clone(), m.ts));
+            }
         }
     }
+    let recent_images = &state.recent_images;
+    let recent_files = &state.recent_files;
+    let recent_links = &state.recent_links;
 
     if drawer_section_header(ui, p, "Ảnh/Video", &mut state.sec_media_open) {
         if recent_images.is_empty() {
@@ -747,7 +808,7 @@ fn render_info_tab(
         if recent_files.is_empty() {
             ui.colored_label(p.muted, egui::RichText::new("Chưa có tệp nào").small());
         } else {
-            for (fname, url, ts) in &recent_files {
+            for (fname, url, ts) in recent_files {
                 let (ext_tag, ext_color) = theme::file_extension_badge(fname, "file");
                 ui.horizontal(|ui| {
                     let (br, _) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::hover());
@@ -795,7 +856,7 @@ fn render_info_tab(
         if recent_links.is_empty() {
             ui.colored_label(p.muted, egui::RichText::new("Chưa có liên kết nào").small());
         } else {
-            for (lbl, url, ts) in &recent_links {
+            for (lbl, url, ts) in recent_links {
                 ui.hyperlink_to(egui::RichText::new(lbl).small().color(p.primary), url);
                 ui.colored_label(
                     p.muted,
@@ -1015,11 +1076,14 @@ fn render_info_tab(
         });
         if let Some(link_info) = &state.group_link {
             if link_info.enabled && !link_info.link.is_empty() {
-                let link_copied = state
-                    .link_copied_until
-                    .is_some_and(|until| Instant::now() < until);
-                if link_copied {
-                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                let now_inst = Instant::now();
+                let link_copied = state.link_copied_until.is_some_and(|until| now_inst < until);
+                if let Some(until) = state.link_copied_until {
+                    if now_inst < until {
+                        ui.ctx().request_repaint_after(until.saturating_duration_since(now_inst));
+                    } else {
+                        state.link_copied_until = None;
+                    }
                 }
                 theme::card_frame(p).show(ui, |ui| {
                     ui.add(
@@ -1034,9 +1098,9 @@ fn render_info_tab(
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let copy_lbl = if link_copied {
-                            "Đã copy ✓"
+                            "Đã sao chép ✓"
                         } else {
-                            "Copy link"
+                            "Sao chép liên kết"
                         };
                         if theme::secondary_button(ui, p, copy_lbl).clicked() {
                             ui.ctx().copy_text(link_info.link.clone());
@@ -1628,7 +1692,7 @@ fn render_board_tab(
 ) {
     if conv.thread_type == 1 {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Bảng tin nhóm").strong());
+            ui.label(egui::RichText::new("Thao tác nhanh").strong().color(p.subtext));
             if theme::ghost_button(ui, p, "Tải lại").clicked() {
                 actions.push(DrawerAction::LoadGroupBoard);
             }

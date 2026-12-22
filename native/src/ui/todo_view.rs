@@ -98,7 +98,7 @@ pub fn render_todo_workspace(
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Việc cần làm (To-Do)")
+                    egui::RichText::new("Việc cần làm")
                         .strong()
                         .size(16.5)
                         .color(p.text),
@@ -339,11 +339,11 @@ pub fn render_create_todo_modal(
     }
     let mut emit: Option<TodoAction> = None;
     let mut open = state.create_modal_open;
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         open = false;
     }
 
-    egui::Window::new("Giao việc mới (To-Do)")
+    egui::Window::new("Giao việc mới")
         .id(egui::Id::new("zalo_create_todo_modal"))
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -428,10 +428,10 @@ pub fn render_create_todo_modal(
                         let due_ts = if state.draft_due_days <= 0 {
                             0
                         } else {
-                            let days_add = if state.draft_due_days == 1 {
+                            let days_add = if state.draft_due_days <= 1 {
                                 0
                             } else {
-                                state.draft_due_days - 1
+                                state.draft_due_days
                             };
                             let target_date = chrono::Local::now().date_naive()
                                 + chrono::Duration::days(days_add);

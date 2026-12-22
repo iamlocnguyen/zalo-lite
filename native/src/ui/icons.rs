@@ -34,6 +34,8 @@ pub enum Icon {
     ZoomOut,
     ChevronLeft,
     ChevronRight,
+    ChevronUp,
+    ChevronDown,
     ArrowDown,
     Check,
     DoubleCheck,
@@ -42,7 +44,6 @@ pub enum Icon {
     Tag,
     Edit,
     Image,
-    #[allow(dead_code)]
     Folder,
     Video,
     Mic,
@@ -422,6 +423,14 @@ pub fn paint_icon_ex(
             painter.line_segment([p(-2.2, -4.5), p(2.4, 0.0)], stroke);
             painter.line_segment([p(2.4, 0.0), p(-2.2, 4.5)], stroke);
         }
+        Icon::ChevronUp => {
+            painter.line_segment([p(-4.5, 2.2), p(0.0, -2.4)], stroke);
+            painter.line_segment([p(0.0, -2.4), p(4.5, 2.2)], stroke);
+        }
+        Icon::ChevronDown => {
+            painter.line_segment([p(-4.5, -2.2), p(0.0, 2.4)], stroke);
+            painter.line_segment([p(0.0, 2.4), p(4.5, -2.2)], stroke);
+        }
         Icon::ArrowDown => {
             painter.line_segment([p(0.0, -5.0), p(0.0, 4.6)], stroke);
             painter.line_segment([p(-3.8, 1.0), p(0.0, 4.8)], stroke);
@@ -641,9 +650,9 @@ pub fn paint_icon_ex(
         Icon::Lock => {
             painter.rect_stroke(
                 egui::Rect::from_min_max(p(-4.5, -0.5), p(4.5, 5.5)),
-                2.0,
+                2.0 * s,
                 stroke,
-                egui::StrokeKind::Inside,
+                egui::StrokeKind::Middle,
             );
             painter.line_segment([p(-2.6, -0.5), p(-2.6, -3.2)], stroke);
             painter.line_segment([p(-2.6, -3.2), p(0.0, -4.8)], stroke);
@@ -696,11 +705,8 @@ pub fn icon_button(
     if bg != egui::Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, 6.0, bg);
     }
-    let fg = if active || resp.hovered() {
-        p.primary
-    } else {
-        color
-    };
+    let fg = if active { p.primary } else { color };
     paint_icon(ui.painter(), rect.center(), icon_size, icon, fg);
-    resp.on_hover_text(tooltip)
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }

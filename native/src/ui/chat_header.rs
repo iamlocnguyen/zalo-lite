@@ -342,14 +342,17 @@ impl ZaloLiteApp {
                                 .as_ref()
                                 .is_some_and(|a| !a.user_id.is_empty() && a.user_id == active_tid);
                         if !is_cloud_header_rt {
-                        // Overflow menu (•••): flat borderless trigger matching header icon buttons
-                        ui.scope(|ui| {
-                            ui.visuals_mut().widgets.inactive.weak_bg_fill =
-                                egui::Color32::TRANSPARENT;
-                            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                            ui.menu_button(
-                                egui::RichText::new("•••").size(14.0).color(p.subtext),
-                                |ui| {
+                        let hdr_more = icons::icon_button(
+                            ui,
+                            &p,
+                            Icon::More,
+                            18.0,
+                            egui::vec2(32.0, 32.0),
+                            p.subtext,
+                            false,
+                            "Tùy chọn hội thoại",
+                        );
+                        egui::Popup::menu(&hdr_more).show(|ui| {
                                 let pin_lbl = if is_pinned {
                                     "Bỏ ghim hội thoại"
                                 } else {
@@ -455,9 +458,7 @@ impl ZaloLiteApp {
                                         ui.close();
                                     }
                                 }
-                            },
-                        );
-                        });
+                            });
                         }
 
                         if icons::icon_button(
@@ -781,7 +782,7 @@ impl ZaloLiteApp {
                             if icons::icon_button(
                                 ui,
                                 &p,
-                                Icon::ChevronLeft,
+                                Icon::ChevronUp,
                                 13.0,
                                 egui::vec2(24.0, 24.0),
                                 p.subtext,
@@ -795,7 +796,7 @@ impl ZaloLiteApp {
                             if icons::icon_button(
                                 ui,
                                 &p,
-                                Icon::ChevronRight,
+                                Icon::ChevronDown,
                                 13.0,
                                 egui::vec2(24.0, 24.0),
                                 p.subtext,

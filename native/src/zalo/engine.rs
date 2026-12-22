@@ -239,18 +239,19 @@ impl ZaloEngine {
                             first
                         })
                         .unwrap_or(false);
-                    let (run_silent_catchup, cached_extras) = {
+                    let (run_silent_catchup, run_resume_delta, cached_extras) = {
                         self.store
                             .lock()
                             .ok()
                             .map(|mut db| {
                                 let _ = db.merge_self_alias_threads(&uid, &sess.self_aliases);
                                 let _ = db.ensure_self_cloud(&uid);
+                                let mut resume_delta = false;
                                 let extras = if is_cold_start {
                                     self.ws_startup_backfill.store(true, Ordering::Release);
                                     let now_ms = chrono::Utc::now().timestamp_millis();
                                     let _ = db.begin_runtime_session(&uid, now_ms);
-                                    let _ = db.claim_resume_sync(&uid);
+                                    resume_delta = db.claim_resume_sync(&uid).unwrap_or(false);
                                     let drafts: Vec<ThreadDraftRecord> = db
                                         .load_thread_drafts(&uid)
                                         .unwrap_or_default()
@@ -276,9 +277,9 @@ impl ZaloEngine {
                                 } else {
                                     None
                                 };
-                                (is_cold_start, extras)
+                                (is_cold_start, resume_delta, extras)
                             })
-                            .unwrap_or((false, None))
+                            .unwrap_or((false, false, None))
                     };
                     if let Some((drafts, labels, quick_messages)) = cached_extras {
                         self.emit_event(UiEvent::CachedStartupExtras {
@@ -296,6 +297,9 @@ impl ZaloEngine {
                         if run_silent_catchup {
                             // Catch up group messages silently via server Group Cloud API (no cmd 590 phone prompt).
                             eng.catchup_groups_recent_silent(&sess_bg);
+                        }
+                        if run_resume_delta {
+                            eng.sync_delta_background();
                         }
                         eng.emit_event(UiEvent::ContactsSynced);
                     });
@@ -1273,6 +1277,11 @@ impl ZaloEngine {
             .and_then(|s| s.to_str())
             .unwrap_or("file.bin");
         if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            let meta = std::fs::metadata(file_path)
+                .map_err(|e| format!("Không đọc được thông tin tệp ảnh: {e}"))?;
+            if meta.len() > 25 * 1024 * 1024 {
+                return Err("Ảnh vượt quá giới hạn 25 MB.".to_string());
+            }
             let bytes = std::fs::read(file_path).map_err(|e| format!("Đọc ảnh lỗi: {e}"))?;
             return self.send_image_bytes_inner(
                 thread_type,
@@ -1521,7 +1530,10 @@ impl ZaloEngine {
         let attempt_key = format!("{}:{}", sess.uid, meta.msg_id);
         {
             let mut tried = self.renewed_media_attempted.write().ok()?;
-            if !tried.insert(attempt_key) {
+            if tried.len() > 2048 {
+                tried.clear();
+            }
+            if !tried.insert(attempt_key.clone()) {
                 return None;
             }
         }
@@ -1536,6 +1548,9 @@ impl ZaloEngine {
             Err(err) => {
                 // Skip noisy logging when Zalo rejects legacy/unrenewable attachment metadata (114).
                 if !err.contains("(114)") {
+                    if let Ok(mut tried) = self.renewed_media_attempted.write() {
+                        tried.remove(&attempt_key);
+                    }
                     sync::session::ws_log_sync_err(&format!(
                         "[media] renewlink skipped msg_id={}: {err}",
                         meta.msg_id
@@ -2614,12 +2629,11 @@ impl ZaloEngine {
         };
         let mut db = self.store.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let _ = db.ensure_self_cloud(&sess.uid);
-        let mut count = 0usize;
-        for m in &msgs {
-            if db.save_message(&sess.uid, m).unwrap_or(false) {
-                count += 1;
-            }
-        }
+        let count = if msgs.is_empty() {
+            0
+        } else {
+            db.save_synced_batch(&sess.uid, &[], &msgs).unwrap_or(0)
+        };
         Ok((tid, count))
     }
 
