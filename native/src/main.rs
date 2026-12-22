@@ -385,6 +385,7 @@ fn configure_vietnamese_fonts(ctx: &egui::Context) {
             // symbols, while seguiemj.ttf (12.9 MB) is streamed from disk for COLRv0 emojis and
             // stripped down to ~1 MB cmap-only outlines for egui::FontData so TextEdit/previews
             // render all emojis with zero tofu boxes and minimal permanent RAM.
+            #[cfg(windows)]
             if let Ok(sym_bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
                 fonts
                     .font_data
@@ -1006,9 +1007,27 @@ impl ZaloLiteApp {
         if !self.is_non_lightbox_modal_open() || self.lightbox.url.is_some() {
             return;
         }
-        // Only consume Escape here for modals that are either top-most confirm or inline modals;
-        // Settings/CreateGroup/Friends handle their own Escape when on top.
+        if self.screenshot_overlay.open {
+            return;
+        }
+        let has_inline_modal = self.show_pin_unlock_modal
+            || self.reaction_detail_msg_id.is_some()
+            || self.seen_list_modal.is_some()
+            || self.show_label_modal
+            || self.show_location_modal
+            || self.show_link_modal
+            || self.show_card_modal
+            || self.msg_detail_target.is_some()
+            || self.show_note_modal
+            || self.show_reminder_modal
+            || self.poll_view_id.is_some()
+            || self.show_poll_modal
+            || !self.forward_msg_ids.is_empty()
+            || self.show_phone_modal;
+        // Let Settings/CreateGroup/Profile/Video/Shortcuts handle their own Escape only when no
+        // confirm or inline modal is stacked above them.
         let top_is_handled_elsewhere = self.pending_confirm.is_none()
+            && !has_inline_modal
             && (self.settings_modal.open
                 || self.profile_modal_open
                 || self.peer_profile.open
@@ -1036,26 +1055,43 @@ impl ZaloLiteApp {
         } else if self.show_label_modal {
             self.show_label_modal = false;
             self.label_edit_id = None;
+            self.label_new_text.clear();
+            self.label_edit_text.clear();
         } else if self.show_location_modal {
             self.show_location_modal = false;
+            self.loc_label.clear();
+            self.loc_lat.clear();
+            self.loc_lon.clear();
         } else if self.show_link_modal {
             self.show_link_modal = false;
+            self.link_url.clear();
+            self.link_msg.clear();
         } else if self.show_card_modal {
             self.show_card_modal = false;
+            self.card_search.clear();
+            self.card_selected_uids.clear();
         } else if self.msg_detail_target.is_some() {
             self.msg_detail_target = None;
         } else if self.show_note_modal {
             self.show_note_modal = false;
+            self.note_modal_title.clear();
         } else if self.show_reminder_modal {
             self.show_reminder_modal = false;
+            self.reminder_title.clear();
         } else if self.poll_view_id.is_some() {
             self.poll_view_id = None;
         } else if self.show_poll_modal {
             self.show_poll_modal = false;
+            self.poll_question.clear();
+            self.poll_options.clear();
         } else if !self.forward_msg_ids.is_empty() {
             self.forward_msg_ids.clear();
+            self.forward_search.clear();
+            self.forward_selected.clear();
         } else if self.show_phone_modal {
             self.show_phone_modal = false;
+            self.phone_input.clear();
+            self.phone_found = None;
         }
     }
 
@@ -1152,14 +1188,39 @@ impl ZaloLiteApp {
         self.contacts_reload_include_msgs = false;
         self.active_nav = ActiveNav::Messages;
         self.pending_confirm = None;
+        self.hidden_chats_unlocked = false;
+        self.show_pin_unlock_modal = false;
+        self.pin_unlock_input.clear();
+        self.show_shortcuts_modal = false;
         self.forward_msg_ids.clear();
+        self.forward_search.clear();
+        self.forward_selected.clear();
         self.show_phone_modal = false;
+        self.phone_input.clear();
+        self.phone_found = None;
         self.show_poll_modal = false;
+        self.poll_question.clear();
+        self.poll_options.clear();
+        self.poll_view_id = None;
+        self.show_reminder_modal = false;
+        self.reminder_title.clear();
+        self.show_note_modal = false;
+        self.note_modal_title.clear();
+        self.msg_detail_target = None;
         self.show_card_modal = false;
+        self.card_search.clear();
+        self.card_selected_uids.clear();
         self.show_link_modal = false;
+        self.link_url.clear();
+        self.link_msg.clear();
         self.show_location_modal = false;
+        self.loc_label.clear();
+        self.loc_lat.clear();
+        self.loc_lon.clear();
         self.show_label_modal = false;
         self.label_edit_id = None;
+        self.label_new_text.clear();
+        self.label_edit_text.clear();
         self.reaction_detail_msg_id = None;
         self.reaction_detail_tab.clear();
         self.seen_list_modal = None;
@@ -3965,7 +4026,13 @@ impl ZaloLiteApp {
     fn render_chat_panel(&mut self, ctx: &egui::Context) {
         let p = self.palette;
         if self.active_thread.is_some()
-            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F))
+            && !self.is_any_modal_open()
+            && ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && !i.modifiers.shift
+                    && i.key_pressed(egui::Key::F)
+            })
         {
             if self.inline_search_open {
                 self.inline_search_open = false;
@@ -7692,26 +7759,38 @@ impl SwApp for ZaloLiteApp {
         self.tick_animated_gifs(ctx);
 
         // Check App Lock Screen trigger (`Ctrl+L` or configured idle timeout) BEFORE any chat shortcut.
-        if self.state.account.is_some() && !self.ui_prefs.app_lock_pin_hash.is_empty() {
-            if !self.app_locked {
-                let manual_lock = ctx.input(|i| {
+        if self.state.account.is_some() {
+            let manual_lock = !self.is_any_modal_open()
+                && ctx.input(|i| {
                     i.modifiers.ctrl
                         && !i.modifiers.alt
                         && !i.modifiers.shift
                         && i.key_pressed(egui::Key::L)
                 });
-                let idle_limit_secs = u64::from(self.ui_prefs.app_lock_idle_mins) * 60;
-                let idle_lock = idle_limit_secs > 0
-                    && sw_host::last_user_activity_idle_secs(ctx) >= idle_limit_secs;
-                if manual_lock || idle_lock {
-                    self.app_locked = true;
-                    self.app_lock_input.clear();
-                    self.app_lock_error = None;
-                } else if idle_limit_secs > 0 {
-                    let rem = idle_limit_secs
-                        .saturating_sub(sw_host::last_user_activity_idle_secs(ctx))
-                        .clamp(1, 30);
-                    ctx.request_repaint_after(Duration::from_secs(rem));
+            if !self.ui_prefs.app_lock_pin_hash.is_empty() {
+                if !self.app_locked {
+                    let idle_limit_secs = u64::from(self.ui_prefs.app_lock_idle_mins) * 60;
+                    let idle_lock = idle_limit_secs > 0
+                        && sw_host::last_user_activity_idle_secs(ctx) >= idle_limit_secs;
+                    if manual_lock || idle_lock {
+                        self.app_locked = true;
+                        self.app_lock_input.clear();
+                        self.app_lock_error = None;
+                    } else if idle_limit_secs > 0 {
+                        let rem = idle_limit_secs
+                            .saturating_sub(sw_host::last_user_activity_idle_secs(ctx))
+                            .clamp(1, 30);
+                        ctx.request_repaint_after(Duration::from_secs(rem));
+                    }
+                }
+            } else {
+                if self.app_locked {
+                    self.app_locked = false;
+                }
+                if manual_lock {
+                    self.settings_modal.open = true;
+                    self.settings_modal.tab = SettingsTab::Security;
+                    self.toast("Hãy đặt mã khóa 4–6 số trước khi khóa màn hình.");
                 }
             }
         } else if self.app_locked {
@@ -7765,8 +7844,13 @@ impl SwApp for ZaloLiteApp {
         }
 
         if self.state.account.is_some()
-            && !self.is_any_modal_open()
-            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Slash))
+            && (!self.is_any_modal_open() || self.show_shortcuts_modal)
+            && ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && !i.modifiers.shift
+                    && i.key_pressed(egui::Key::Slash)
+            })
         {
             self.show_shortcuts_modal = !self.show_shortcuts_modal;
         }

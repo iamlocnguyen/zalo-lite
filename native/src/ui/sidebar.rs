@@ -186,7 +186,7 @@ impl SidebarState {
         let mut stranger_latest_ts = 0i64;
         for sc in ctx.conversations {
             if !sc.archived && !sc.pinned && sc.is_confirmed_stranger(ctx.own_uid) {
-                if !sc.muted {
+                if !sc.muted && (!sc.hidden || ctx.hidden_chats_unlocked) {
                     other_unread += sc.unread_count.max(0);
                 }
                 if fold_strangers && !sc.hidden {
@@ -719,12 +719,7 @@ pub fn render_sidebar(
                         (3, "90 ngày"),
                     ] {
                         let active = state.global_search_date_range == idx;
-                        let resp = if active {
-                            theme::primary_button(ui, p, lbl)
-                        } else {
-                            theme::ghost_button(ui, p, lbl)
-                        };
-                        if resp.clicked() && !active {
+                        if theme::pill_tab(ui, p, active, lbl).clicked() && !active {
                             state.global_search_date_range = idx;
                             force_rerun_global_search = true;
                         }
@@ -858,7 +853,11 @@ pub fn render_sidebar(
                                 ui.close();
                             }
                             let arch_toggle_lbl = if state.conv_filter == ConvFilter::Archived {
-                                "Quay lại Ưu tiên"
+                                if sctx.priority_other_split {
+                                    "Quay lại Ưu tiên"
+                                } else {
+                                    "Quay lại Tất cả"
+                                }
                             } else {
                                 "Hội thoại đã lưu trữ"
                             };
@@ -1077,21 +1076,19 @@ pub fn render_sidebar(
                 });
             }
 
-            if sctx.hidden_chats_unlocked
+            let has_banner = sctx.hidden_chats_unlocked
                 || state.conv_filter == ConvFilter::Archived
-                || state.stranger_folder_open
-            {
+                || state.stranger_folder_open;
+            if has_banner {
                 ui.add_space(2.0);
-                let div_rect = ui.available_rect_before_wrap();
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(div_rect.left() - 10.0, div_rect.top()),
-                        egui::pos2(div_rect.right() + 10.0, div_rect.top()),
-                    ],
+                let div_y = ui.cursor().top();
+                ui.painter().hline(
+                    panel_rect.left()..=panel_rect.right(),
+                    div_y,
                     egui::Stroke::new(1.0_f32, p.border_soft),
                 );
+                ui.add_space(4.0);
             }
-            ui.add_space(4.0);
 
             let now_typing = Instant::now();
             let show_sync_footer = sctx.sync_in_flight || sctx.sync_status_text.is_some();

@@ -641,11 +641,12 @@ pub fn render_composer_popover(
     };
     let est_h = match state.active {
         ComposerPopup::Sticker | ComposerPopup::Gif => 304.0_f32,
-        ComposerPopup::More => if is_group { 196.0_f32 } else { 126.0_f32 },
+        ComposerPopup::More => if is_group { 256.0_f32 } else { 176.0_f32 },
         _ => 294.0_f32,
     };
     let anchor_x = match state.active {
-        ComposerPopup::More => (toolbar_left_x + 150.0).min(screen.right() - pop_w - 8.0),
+        ComposerPopup::More => (toolbar_left_x + 340.0).min(screen.right() - pop_w - 8.0),
+        ComposerPopup::Emoji => (toolbar_rect.right() - pop_w - 14.0).max(toolbar_left_x),
         _ => toolbar_left_x,
     };
     let pos = egui::pos2(
@@ -668,40 +669,64 @@ pub fn render_composer_popover(
                     spread: 0,
                     color: egui::Color32::from_black_alpha(if p.is_dark { 100 } else { 32 }),
                 })
-                .inner_margin(egui::Margin::same(10))
+                .inner_margin(if state.active == ComposerPopup::More {
+                    egui::Margin::symmetric(0, 8)
+                } else {
+                    egui::Margin::same(10)
+                })
                 .show(ui, |ui| {
-                    ui.set_width(pop_w - 20.0);
+                    ui.set_width(if state.active == ComposerPopup::More {
+                        pop_w
+                    } else {
+                        pop_w - 20.0
+                    });
                     if state.active == ComposerPopup::More {
-                        let item_btn = |ui: &mut egui::Ui, label: &str| -> bool {
-                            ui.add_sized(
-                                [ui.available_width(), 30.0],
-                                egui::Button::new(egui::RichText::new(label).color(p.text))
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::NONE),
-                            )
-                            .clicked()
+                        let item_btn = |ui: &mut egui::Ui, icon: Icon, label: &str| -> bool {
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 34.0),
+                                egui::Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.painter().rect_filled(r, 0.0, p.row_hover);
+                            }
+                            icons::paint_icon(
+                                ui.painter(),
+                                egui::pos2(r.left() + 20.0, r.center().y),
+                                15.0,
+                                icon,
+                                p.subtext,
+                            );
+                            ui.painter().text(
+                                egui::pos2(r.left() + 40.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                egui::FontId::proportional(13.5),
+                                p.text,
+                            );
+                            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
                         };
-                        if is_group && item_btn(ui, "📊  Tạo bình chọn") {
+                        if is_group && item_btn(ui, Icon::Important, "Tạo bình chọn") {
                             actions.push(ComposerPopupAction::OpenCreatePoll);
                             close_now = true;
                         }
-                        if item_btn(ui, "⏰  Tạo nhắc hẹn") {
+                        if item_btn(ui, Icon::Clock, "Tạo nhắc hẹn") {
                             actions.push(ComposerPopupAction::OpenCreateReminder);
                             close_now = true;
                         }
-                        if is_group && item_btn(ui, "📝  Tạo ghi chú") {
+                        if is_group && item_btn(ui, Icon::Edit, "Tạo ghi chú") {
                             actions.push(ComposerPopupAction::OpenCreateNote);
                             close_now = true;
                         }
-                        if item_btn(ui, "✅  Giao việc") {
+                        if item_btn(ui, Icon::Todo, "Giao việc (To-Do)") {
                             actions.push(ComposerPopupAction::OpenCreateTodo);
                             close_now = true;
                         }
-                        if item_btn(ui, "📍  Gửi vị trí") {
+                        if item_btn(ui, Icon::MapPin, "Gửi vị trí") {
                             actions.push(ComposerPopupAction::OpenSendLocation);
                             close_now = true;
                         }
-                        if item_btn(ui, "📁  Gửi thư mục (.zip)") {
+                        if item_btn(ui, Icon::Folder, "Gửi thư mục (.zip)") {
                             actions.push(ComposerPopupAction::OpenSendFolder);
                             close_now = true;
                         }

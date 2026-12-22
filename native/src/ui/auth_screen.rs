@@ -43,7 +43,7 @@ pub fn render_custom_titlebar(
         .map(|n| format!("Zalo - {n}"))
         .unwrap_or_else(|| "Zalo".to_string());
 
-    let btn_w = 52.0_f32;
+    let btn_w = 46.0_f32;
     let num_btns = if is_logged_in { 4 } else { 3 };
     let controls_w = btn_w * num_btns as f32;
     // Publish live titlebar metrics to the Win32 `WM_NCHITTEST` subclass:
@@ -51,12 +51,7 @@ pub fn render_custom_titlebar(
     crate::sw_host::set_native_titlebar_metrics(
         theme::TITLEBAR_H,
         controls_w,
-        if is_logged_in {
-            Some((btn_w * 2.0, btn_w))
-        } else {
-            // Compact login window still allows maximize/restore button hit-testing when enabled.
-            Some((btn_w * 2.0, btn_w))
-        },
+        Some((btn_w * 2.0, btn_w)),
     );
 
     egui::TopBottomPanel::top("zalo_custom_titlebar")
@@ -98,27 +93,17 @@ pub fn render_custom_titlebar(
                 }
             }
 
-            // Title text matching live Zalo PC 26.12.10 (`16pt` left pad, `13pt` font, clean chrome).
-            let title_x = right_start + 16.0;
-            if !is_logged_in {
-                let badge_c = egui::pos2(title_x + 8.0, bar_rect.center().y);
-                icons::paint_zalo_badge(ui.painter(), badge_c, 16.0);
-                ui.painter().text(
-                    egui::pos2(title_x + 22.0, bar_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "Zalo",
-                    egui::FontId::proportional(13.0),
-                    p.text,
-                );
-            } else {
-                ui.painter().text(
-                    egui::pos2(title_x, bar_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    account_title,
-                    egui::FontId::proportional(13.0),
-                    p.text,
-                );
-            }
+            // Title text matching Zalo PC 26.12.10 (`16pt` left pad, mini brand badge, `13pt` font).
+            let title_x = right_start + 14.0;
+            let badge_c = egui::pos2(title_x + 8.0, bar_rect.center().y);
+            icons::paint_zalo_badge(ui.painter(), badge_c, 16.0);
+            ui.painter().text(
+                egui::pos2(title_x + 22.0, bar_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                if is_logged_in { &account_title } else { "Zalo" },
+                egui::FontId::proportional(13.0),
+                p.text,
+            );
 
             // Right-aligned controls: [Lock], Minimize, Maximize/Restore, Close-to-Tray.
             let btns_origin_x = bar_rect.right() - controls_w;
@@ -172,8 +157,6 @@ pub fn render_custom_titlebar(
                 if is_hovered {
                     let fill = if is_close {
                         egui::Color32::from_rgb(0xC4, 0x2B, 0x1C)
-                    } else if p.is_dark {
-                        egui::Color32::from_rgb(0x2B, 0x2E, 0x33)
                     } else {
                         p.row_hover
                     };
@@ -368,7 +351,7 @@ pub fn render_auth_screen(
                                                     ui.image((tex.id(), egui::vec2(192.0, 192.0)));
                                                     ui.add_space(6.0);
                                                     ui.colored_label(
-                                                        egui::Color32::from_rgb(0x00, 0x5A, 0xE0),
+                                                        p.nav_blue_active,
                                                         egui::RichText::new(
                                                             "Chỉ dùng để đăng nhập\nZalo trên máy tính",
                                                         )
@@ -523,12 +506,12 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
         ),
         (
             "Tìm kiếm không dấu siêu tốc",
-            "Nhấn Ctrl+K để tìm liên hệ, tin nhắn và tệp tin tức thì ngay trên máy của bạn.",
+            "Nhấn Ctrl+K để tìm liên hệ, tin nhắn và tệp tin tức thì ngay cả khi gõ không dấu.",
             Icon::Search,
         ),
         (
             "Cloud của tôi & Đồng bộ tiện lợi",
-            "Lưu trữ tài liệu cá nhân trên Cloud của tôi, bảo mật phiên đăng nhập an toàn trên thiết bị.",
+            "Lưu trữ tài liệu cá nhân trên Cloud của tôi, dễ dàng truy cập mọi lúc trên máy tính.",
             Icon::Cloud,
         ),
     ];
@@ -643,9 +626,9 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                     egui::pos2(cx.x - 92.0 * ill_scale, cx.y + 34.0 * ill_scale),
                     24.0 * ill_scale,
                     if p.is_dark {
-                        egui::Color32::from_rgb(0xC9, 0xDF, 0xFC)
+                        p.row_active
                     } else {
-                        egui::Color32::from_rgb(0xE5, 0xF1, 0xFF)
+                        p.primary_soft
                     },
                 );
                 icons::paint_icon(
@@ -653,7 +636,7 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                     egui::pos2(cx.x - 92.0 * ill_scale, cx.y + 34.0 * ill_scale),
                     20.0 * ill_scale,
                     s_icon,
-                    p.nav_blue,
+                    p.primary,
                 );
                 let frame_r = egui::Rect::from_center_size(
                     egui::pos2(cx.x - 8.0 * ill_scale, cx.y + 6.0 * ill_scale),
@@ -663,7 +646,7 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                     frame_r,
                     12.0 * ill_scale,
                     if p.is_dark {
-                        egui::Color32::from_rgb(0x2D, 0x4E, 0x80)
+                        egui::Color32::from_rgb(0x1E, 0x31, 0x4B)
                     } else {
                         egui::Color32::from_rgb(0xD8, 0xEA, 0xFF)
                     },
@@ -671,7 +654,11 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                 ui.painter().circle_filled(
                     egui::pos2(frame_r.left() + 36.0 * ill_scale, frame_r.top() + 32.0 * ill_scale),
                     11.0 * ill_scale,
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+                    if p.is_dark {
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190)
+                    },
                 );
                 let pill_r = egui::Rect::from_min_size(
                     egui::pos2(frame_r.right() - 40.0 * ill_scale, frame_r.top() - 18.0 * ill_scale),
@@ -681,11 +668,19 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                     pill_r,
                     10.0 * ill_scale,
                     if p.is_dark {
-                        egui::Color32::from_rgb(0xEE, 0xF4, 0xFD)
+                        p.peer_bubble
                     } else {
                         egui::Color32::WHITE
                     },
                 );
+                if p.is_dark {
+                    ui.painter().rect_stroke(
+                        pill_r,
+                        10.0 * ill_scale,
+                        egui::Stroke::new(1.0_f32, p.peer_border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 for (i, w_bar) in [56.0_f32, 64.0, 44.0].iter().enumerate() {
                     let br = egui::Rect::from_min_size(
                         egui::pos2(
@@ -697,7 +692,11 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                     ui.painter().rect_filled(
                         br,
                         3.0 * ill_scale,
-                        egui::Color32::from_rgb(0x8F, 0xBF, 0xFF),
+                        if p.is_dark {
+                            p.self_border
+                        } else {
+                            egui::Color32::from_rgb(0x8F, 0xBF, 0xFF)
+                        },
                     );
                 }
                 let cta_r = egui::Rect::from_center_size(

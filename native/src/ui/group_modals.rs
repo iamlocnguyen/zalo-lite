@@ -28,79 +28,208 @@ pub fn render_create_group_modal(
     let mut submit: Option<(String, Vec<String>)> = None;
     let mut open = state.open;
     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    egui::Window::new("Tạo nhóm trò chuyện mới")
+    egui::Window::new("Tạo nhóm")
         .open(&mut open)
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(theme::modal_window_frame(ctx, p))
-        .default_width(390.0)
+        .default_width(592.0)
         .show(ctx, |ui| {
+            ui.set_width(560.0);
             ui.horizontal(|ui| {
-                ui.colored_label(p.subtext, egui::RichText::new("Tên nhóm:").small());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Group badge placeholder matching Zalo PC's camera/group circle next to group name input.
+                let (cam_r, _) = ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
+                ui.painter().circle_filled(cam_r.center(), 20.0, p.elevated);
+                ui.painter().circle_stroke(
+                    cam_r.center(),
+                    20.0,
+                    egui::Stroke::new(1.0_f32, p.border),
+                );
+                crate::ui::icons::paint_icon(
+                    ui.painter(),
+                    cam_r.center(),
+                    18.0,
+                    crate::ui::icons::Icon::UsersPlus,
+                    p.subtext,
+                );
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.name)
+                            .char_limit(100)
+                            .hint_text("Nhập tên nhóm...")
+                            .desired_width(ui.available_width()),
+                    );
                     ui.colored_label(
                         p.muted,
-                        egui::RichText::new(format!("{}/100", state.name.chars().count())).small(),
+                        egui::RichText::new(format!("{}/100 ký tự", state.name.chars().count()))
+                            .small(),
                     );
                 });
             });
+            ui.add_space(10.0);
             ui.add(
-                egui::TextEdit::singleline(&mut state.name)
-                    .char_limit(100)
-                    .hint_text("Nhập tên nhóm (tối đa 100 ký tự)...")
+                egui::TextEdit::singleline(&mut state.search)
+                    .hint_text("Nhập tên bạn bè để tìm kiếm...")
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "Chọn ít nhất 2 thành viên (đã chọn {})",
-                    state.selected_ids.len()
-                ))
-                .strong(),
-            );
-            ui.add_space(4.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.search)
-                    .hint_text("Lọc bạn bè...")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(8.0);
 
             let q = theme::fold_vietnamese_ascii(state.search.trim());
-            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                let mut any = false;
-                for c in conversations.iter().filter(|c| c.is_friend_peer(own_id)) {
-                    let disp = c.display_name(own_id);
-                    if !q.is_empty()
-                        && !theme::fold_vietnamese_ascii(disp.as_ref()).contains(&q)
-                        && !c.thread_id.contains(&q)
-                    {
-                        continue;
-                    }
-                    any = true;
-                    let mut checked = state.selected_ids.contains(&c.thread_id);
-                    ui.horizontal(|ui| {
-                        let av_tex = avatar_cache.get(&c.avatar_url);
-                        theme::draw_avatar_ex(ui, p, &disp, 26.0, false, false, av_tex, None);
-                        if ui.checkbox(&mut checked, disp.as_ref()).changed() {
-                            if checked {
-                                state.selected_ids.insert(c.thread_id.clone());
-                            } else {
-                                state.selected_ids.remove(&c.thread_id);
+            let selected_count = state.selected_ids.len();
+            let list_h = 260.0_f32;
+            let left_w = if selected_count > 0 { 338.0 } else { 556.0 };
+
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, list_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("Danh sách bạn bè")
+                                .size(12.5)
+                                .strong()
+                                .color(p.subtext),
+                        );
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("create_group_friends_scroll")
+                            .max_height(list_h - 24.0)
+                            .show(ui, |ui| {
+                                let mut any = false;
+                                for c in conversations.iter().filter(|c| c.is_friend_peer(own_id)) {
+                                    let disp = c.display_name(own_id);
+                                    if !q.is_empty()
+                                        && !theme::fold_vietnamese_ascii(disp.as_ref()).contains(&q)
+                                        && !c.thread_id.contains(&q)
+                                    {
+                                        continue;
+                                    }
+                                    any = true;
+                                    let mut checked = state.selected_ids.contains(&c.thread_id);
+                                    ui.horizontal(|ui| {
+                                        let av_tex = avatar_cache.get(&c.avatar_url);
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            if checked {
+                                                state.selected_ids.insert(c.thread_id.clone());
+                                            } else {
+                                                state.selected_ids.remove(&c.thread_id);
+                                            }
+                                        }
+                                        theme::draw_avatar_ex(
+                                            ui, p, &disp, 32.0, false, false, av_tex, None,
+                                        );
+                                        let lbl_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(disp.as_ref())
+                                                        .size(13.5)
+                                                        .color(p.text),
+                                                )
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if lbl_resp.clicked() {
+                                            if checked {
+                                                state.selected_ids.remove(&c.thread_id);
+                                            } else {
+                                                state.selected_ids.insert(c.thread_id.clone());
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                if !any {
+                                    ui.colored_label(p.muted, "Không tìm thấy bạn bè phù hợp.");
+                                }
+                            });
+                    },
+                );
+
+                if selected_count > 0 {
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(p.elevated)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(184.0);
+                            ui.set_min_height(list_h - 16.0);
+                            ui.label(
+                                egui::RichText::new(format!("Đã chọn ({selected_count})"))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.add_space(6.0);
+                            let mut remove_id: Option<String> = None;
+                            egui::ScrollArea::vertical()
+                                .id_salt("create_group_selected_scroll")
+                                .max_height(list_h - 52.0)
+                                .show(ui, |ui| {
+                                    for c in conversations
+                                        .iter()
+                                        .filter(|c| state.selected_ids.contains(&c.thread_id))
+                                    {
+                                        let disp = c.display_name(own_id);
+                                        let av_tex = avatar_cache.get(&c.avatar_url);
+                                        egui::Frame::NONE
+                                            .fill(p.surface)
+                                            .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                                            .corner_radius(14.0)
+                                            .inner_margin(egui::Margin::symmetric(6, 3))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    theme::draw_avatar_ex(
+                                                        ui, p, &disp, 20.0, false, false, av_tex,
+                                                        None,
+                                                    );
+                                                    let name_max_w =
+                                                        (ui.available_width() - 24.0).max(40.0);
+                                                    ui.add_sized(
+                                                        [name_max_w, 20.0],
+                                                        egui::Label::new(
+                                                            egui::RichText::new(disp.as_ref())
+                                                                .size(12.0)
+                                                                .color(p.text),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    if crate::ui::icons::icon_button(
+                                                        ui,
+                                                        p,
+                                                        crate::ui::icons::Icon::Close,
+                                                        10.0,
+                                                        egui::vec2(18.0, 18.0),
+                                                        p.muted,
+                                                        false,
+                                                        "Bỏ chọn",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        remove_id = Some(c.thread_id.clone());
+                                                    }
+                                                });
+                                            });
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                            if let Some(rid) = remove_id {
+                                state.selected_ids.remove(&rid);
                             }
-                        }
-                    });
-                    ui.add_space(2.0);
-                }
-                if !any {
-                    ui.colored_label(p.muted, "Không tìm thấy bạn bè phù hợp.");
+                        });
                 }
             });
 
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            ui.separator();
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_create = !state.name.trim().is_empty() && state.selected_ids.len() >= 2;
                 let tip = if state.name.trim().is_empty() {
                     "Vui lòng nhập tên nhóm"
@@ -122,6 +251,14 @@ pub fn render_create_group_modal(
                 });
                 if theme::secondary_button(ui, p, "Hủy").clicked() {
                     state.open = false;
+                }
+                if selected_count < 2 {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.colored_label(
+                            p.muted,
+                            egui::RichText::new("Chọn ít nhất 2 thành viên").small(),
+                        );
+                    });
                 }
             });
         });

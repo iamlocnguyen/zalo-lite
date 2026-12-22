@@ -1415,7 +1415,7 @@ pub fn render_chat_feed(
                         if jump_lbl.clicked() {
                             if !top_pin.msg_id.is_empty() {
                                 actions.push(ChatFeedAction::JumpToQuote(top_pin.msg_id.clone()));
-                            } else if feed.thread_type == 1 {
+                            } else {
                                 actions.push(ChatFeedAction::OpenGroupBoardPinned);
                             }
                         }
@@ -1440,7 +1440,7 @@ pub fn render_chat_feed(
                                 actions.push(ChatFeedAction::CopyText(top_pin.title.clone()));
                                 ui.close();
                             }
-                            if feed.thread_type == 1 && ui.button("Xem tất cả tin ghim").clicked() {
+                            if ui.button("Xem tất cả tin ghim").clicked() {
                                 actions.push(ChatFeedAction::OpenGroupBoardPinned);
                                 ui.close();
                             }
@@ -2372,12 +2372,12 @@ pub fn render_chat_feed(
                                                 }
                                                 let img_resp = ui.add(img_widget);
                                                 if standalone_img && att_kind == "image" {
-                                                    // Show Zalo PC "HD" pill only when the image is wide enough and
-                                                    // originates from an HD/full-res source (or hits the 400px thumb cap).
-                                                    let is_hd_photo = raw.x >= 380.0
-                                                        || raw.y >= 380.0
-                                                        || att_url.contains("/hd/")
-                                                        || att_url.contains("_hd");
+                                                    // Show Zalo PC "HD" pill only when the image URL explicitly
+                                                    // originates from an HD/original source (avoid flagging 400px thumbs).
+                                                    let is_hd_photo = att_url.contains("/hd/")
+                                                        || att_url.contains("_hd")
+                                                        || att_url.contains("/ori/")
+                                                        || att_url.contains("original");
                                                     if is_hd_photo
                                                         && img_resp.rect.width() >= 96.0
                                                         && img_resp.rect.height() >= 64.0
@@ -2834,8 +2834,8 @@ pub fn render_chat_feed(
                             }
                         }
                     };
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
                         if m.is_self {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_space(10.0);
@@ -2990,7 +2990,7 @@ pub fn render_chat_feed(
                                             (
                                                 Icon::Check,
                                                 "Đã gửi".to_string(),
-                                                egui::Color32::from_rgb(240, 244, 250),
+                                                egui::Color32::from_rgb(245, 247, 250),
                                             )
                                         };
                                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -4871,7 +4871,10 @@ fn render_zinstant_card_bubble(
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(btn.url.clone()));
+                        let url_trimmed = btn.url.trim();
+                        if url_trimmed.starts_with("https://") || url_trimmed.starts_with("http://") {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url_trimmed));
+                        }
                     }
                     ui.add_space(3.0);
                 }

@@ -313,7 +313,9 @@ pub fn render_lightbox(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(url) = &state.url {
-                        ui.hyperlink_to("Mở trình duyệt", url);
+                        if url.starts_with("https://") || url.starts_with("http://") {
+                            ui.hyperlink_to("Mở trình duyệt", url);
+                        }
                     }
                     if !state.raw_bytes.is_empty()
                         && theme::primary_button(ui, p, "Lưu về máy").clicked()

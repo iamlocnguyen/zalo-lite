@@ -40,8 +40,8 @@ impl ThemeMode {
     /// Returns a human-readable Vietnamese label for UI selectors.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Light => "Sáng (Zalo PC chuẩn)",
-            Self::Dark => "Tối (Chế độ tối)",
+            Self::Light => "Sáng",
+            Self::Dark => "Tối",
         }
     }
 }
@@ -564,7 +564,7 @@ pub fn draw_avatar_ex(
     let painter = ui.painter();
 
     if is_cloud {
-        painter.circle_filled(rect.center(), size * 0.5, egui::Color32::from_rgb(27, 116, 228));
+        painter.circle_filled(rect.center(), size * 0.5, p.nav_blue);
         crate::ui::icons::paint_icon(
             painter,
             rect.center(),
@@ -661,7 +661,7 @@ pub fn draw_clickable_avatar_ex(
 }
 
 /// Draws a Zalo PC style group avatar: uses `tex` if present, otherwise a 2x2 mini-avatar
-/// collage from cached `member_texs` (or initial circle fallback) with a compact member count pill.
+/// collage from cached `member_texs` (or a clean 2x2 colored collage fallback) with a compact member count pill.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_group_avatar(
     ui: &mut egui::Ui,
@@ -672,16 +672,15 @@ pub fn draw_group_avatar(
     member_texs: &[&egui::TextureHandle],
     member_count: i32,
 ) -> egui::Response {
-    if tex.is_none() && !member_texs.is_empty() {
+    if tex.is_none() && (member_texs.len() >= 2 || member_count > 1) {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
         let mini_sz = size * 0.48;
-        let offsets: [egui::Vec2; 4] = match member_texs.len() {
-            1 => [
-                egui::vec2(0.0, 0.0),
-                egui::Vec2::ZERO,
-                egui::Vec2::ZERO,
-                egui::Vec2::ZERO,
-            ],
+        let slot_count = if member_texs.len() >= 2 {
+            member_texs.len().min(4)
+        } else {
+            (member_count as usize).clamp(2, 4)
+        };
+        let offsets: [egui::Vec2; 4] = match slot_count {
             2 => [
                 egui::vec2(-size * 0.21, -size * 0.14),
                 egui::vec2(size * 0.21, size * 0.14),
@@ -701,51 +700,76 @@ pub fn draw_group_avatar(
                 egui::vec2(size * 0.21, size * 0.21),
             ],
         };
-        for (i, t) in member_texs.iter().take(4).enumerate() {
-            let c = rect.center() + offsets[i];
-            let m_rect = egui::Rect::from_center_size(c, egui::vec2(mini_sz, mini_sz));
-            ui.painter().circle_filled(c, mini_sz * 0.5 + 1.0, p.sidebar);
-            ui.put(
-                m_rect,
-                egui::Image::new((t.id(), m_rect.size())).corner_radius(mini_sz * 0.5),
-            );
+        if member_texs.len() >= 2 {
+            for (i, t) in member_texs.iter().take(slot_count).enumerate() {
+                let c = rect.center() + offsets[i];
+                let m_rect = egui::Rect::from_center_size(c, egui::vec2(mini_sz, mini_sz));
+                ui.painter().circle_filled(c, mini_sz * 0.5 + 1.0, p.sidebar);
+                ui.put(
+                    m_rect,
+                    egui::Image::new((t.id(), m_rect.size())).corner_radius(mini_sz * 0.5),
+                );
+            }
+        } else {
+            // Deterministic colored-initial collage matching Zalo PC when member avatars aren't cached yet.
+            let mut hash: usize = 0;
+            for b in name.bytes() {
+                hash = hash.wrapping_mul(31).wrapping_add(b as usize);
+            }
+            let words: Vec<String> = name
+                .split_whitespace()
+                .filter_map(|w| w.chars().next().map(|c| c.to_uppercase().to_string()))
+                .collect();
+            let fallback_letters = ["N", "H", "T", "Z"];
+            for (i, off) in offsets.iter().take(slot_count).enumerate() {
+                let c = rect.center() + *off;
+                let bg = AVATAR_PALETTE[(hash + i * 3) % AVATAR_PALETTE.len()];
+                ui.painter().circle_filled(c, mini_sz * 0.5 + 1.0, p.sidebar);
+                ui.painter().circle_filled(c, mini_sz * 0.5, bg);
+                let ch = words
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or(fallback_letters[i % fallback_letters.len()]);
+                ui.painter().text(
+                    c,
+                    egui::Align2::CENTER_CENTER,
+                    ch,
+                    egui::FontId::proportional((mini_sz * 0.44).max(7.5)),
+                    egui::Color32::WHITE,
+                );
+            }
         }
         if member_count > 0 {
-            let cnt_owned;
-            let cnt_txt: &str = if member_count > 99 {
-                "99+"
+            let cnt_txt = if member_count > 99 {
+                "99+".to_string()
             } else {
-                cnt_owned = member_count.to_string();
-                &cnt_owned
+                member_count.to_string()
             };
-            let badge_pos = egui::pos2(rect.right() - 9.0, rect.bottom() - 8.5);
-            let badge_r = 9.0_f32;
-            let badge_w = match cnt_txt.len() {
-                3.. => 24.0,
-                2 => 20.0,
-                _ => badge_r * 2.0,
+            let badge_w = if cnt_txt.len() >= 3 {
+                24.0
+            } else if cnt_txt.len() >= 2 {
+                19.0
+            } else {
+                16.0
             };
-            let badge_rect = egui::Rect::from_center_size(
-                badge_pos,
-                egui::vec2(badge_w, badge_r * 2.0),
+            let badge_h = 16.0_f32;
+            let badge_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.right() - badge_w - 1.0, rect.bottom() - badge_h - 1.0),
+                egui::vec2(badge_w, badge_h),
             );
-            let pill_bg = if p.is_dark {
-                egui::Color32::from_rgb(0x16, 0x19, 0x1D)
-            } else {
-                p.elevated
-            };
-            ui.painter().rect_filled(badge_rect, badge_r, pill_bg);
+            let pill_bg = if p.is_dark { p.code_bg } else { p.elevated };
+            ui.painter().rect_filled(badge_rect, badge_h * 0.5, pill_bg);
             ui.painter().rect_stroke(
                 badge_rect,
-                badge_r,
-                egui::Stroke::new(1.5_f32, p.sidebar),
+                badge_h * 0.5,
+                egui::Stroke::new(1.0_f32, p.sidebar),
                 egui::StrokeKind::Outside,
             );
             ui.painter().text(
                 badge_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 cnt_txt,
-                egui::FontId::proportional(9.5),
+                egui::FontId::proportional(9.0),
                 p.text,
             );
         }

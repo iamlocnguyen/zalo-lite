@@ -419,19 +419,6 @@ pub fn render_settings_modal(
                         ui.vertical(|ui| {
                             ui.set_width(theme::SETTINGS_MENU_W - 16.0);
                             ui.set_min_height(460.0);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(ui.available_width(), 44.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        egui::RichText::new("Cài đặt")
-                                            .strong()
-                                            .size(18.0)
-                                            .color(p.text),
-                                    );
-                                },
-                            );
                             ui.add_space(4.0);
                         for (tab, lbl) in [
                             (SettingsTab::General, "Cài đặt chung"),
@@ -1320,18 +1307,11 @@ pub fn render_settings_modal(
                         ui.set_min_width(ui.available_width());
                         let mut autostart = ui_prefs.launch_at_startup;
                         let autostart_lbl = if cfg!(target_os = "macos") {
-                            "Khởi động Zalo Lite cùng macOS"
+                            "Khởi động Zalo cùng macOS"
                         } else {
-                            "Khởi động Zalo Lite cùng Windows"
+                            "Khởi động Zalo cùng Windows"
                         };
-                        if theme::toggle_switch(
-                            ui,
-                            p,
-                            &mut autostart,
-                            autostart_lbl,
-                        )
-                        .changed()
-                        {
+                        if theme::toggle_switch(ui, p, &mut autostart, autostart_lbl).changed() {
                             actions.push(SettingsAction::ToggleAutostart(autostart));
                         }
                         ui.add_space(6.0);

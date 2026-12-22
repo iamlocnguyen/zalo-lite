@@ -387,7 +387,7 @@ pub fn render_create_todo_modal(
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Giao cho:").small().color(p.subtext));
                 let cur_lbl = if state.draft_assignee_name.is_empty() {
-                    "Chính mình / Nhóm".to_string()
+                    "Chính mình / Bạn bè".to_string()
                 } else {
                     state.draft_assignee_name.clone()
                 };
@@ -428,10 +428,10 @@ pub fn render_create_todo_modal(
                         let due_ts = if state.draft_due_days <= 0 {
                             0
                         } else {
-                            let days_add = if state.draft_due_days <= 1 {
-                                0
-                            } else {
-                                state.draft_due_days
+                            let days_add = match state.draft_due_days {
+                                1 => 0,
+                                2 => 1,
+                                d => d,
                             };
                             let target_date = chrono::Local::now().date_naive()
                                 + chrono::Duration::days(days_add);

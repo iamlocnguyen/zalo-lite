@@ -108,11 +108,17 @@ pub fn paint_zalo_badge(painter: &egui::Painter, center: egui::Pos2, size: f32) 
         egui::Color32::WHITE,
         egui::Stroke::NONE,
     ));
+    let badge_text = if size <= 18.0 { "Z" } else { "Zalo" };
+    let badge_font_sz = if size <= 18.0 {
+        (size * 0.44).max(7.0)
+    } else {
+        (size * 0.26).max(6.5)
+    };
     painter.text(
         b_rect.center(),
         egui::Align2::CENTER_CENTER,
-        "Zalo",
-        egui::FontId::proportional((size * 0.26).max(6.5)),
+        badge_text,
+        egui::FontId::proportional(badge_font_sz),
         bg,
     );
 }
@@ -188,15 +194,26 @@ pub fn paint_icon_ex(
                     color,
                 );
             } else {
-                painter.line_segment([p(-3.6, 3.3), p(3.8, 3.3)], stroke);
-                painter.line_segment([p(-3.6, 3.3), p(-5.2, 1.8)], stroke);
-                painter.line_segment([p(-5.2, 1.8), p(-4.6, -0.4)], stroke);
-                painter.line_segment([p(-4.6, -0.4), p(-2.2, -0.8)], stroke);
-                painter.line_segment([p(-2.2, -0.8), p(0.2, -3.6)], stroke);
-                painter.line_segment([p(0.2, -3.6), p(3.2, -2.2)], stroke);
-                painter.line_segment([p(3.2, -2.2), p(3.8, -0.2)], stroke);
-                painter.line_segment([p(3.8, -0.2), p(5.6, 1.2)], stroke);
-                painter.line_segment([p(5.6, 1.2), p(3.8, 3.3)], stroke);
+                let mut pts = Vec::with_capacity(28);
+                // Left lobe
+                for i in 0..=7 {
+                    let t = std::f32::consts::PI * 0.5
+                        + (i as f32 / 7.0) * std::f32::consts::PI * 0.95;
+                    pts.push(p(-3.1 + 2.3 * t.cos(), 1.1 + 2.2 * t.sin()));
+                }
+                // Center peak
+                for i in 0..=8 {
+                    let t = std::f32::consts::PI * 1.15
+                        + (i as f32 / 8.0) * std::f32::consts::PI * 0.85;
+                    pts.push(p(0.2 + 3.2 * t.cos(), -0.5 + 3.2 * t.sin()));
+                }
+                // Right lobe
+                for i in 0..=7 {
+                    let t = -std::f32::consts::PI * 0.45
+                        + (i as f32 / 7.0) * std::f32::consts::PI * 0.95;
+                    pts.push(p(3.3 + 2.2 * t.cos(), 1.2 + 2.1 * t.sin()));
+                }
+                painter.add(egui::Shape::closed_line(pts, stroke));
             }
         }
         Icon::QuickMsg => {
@@ -300,8 +317,13 @@ pub fn paint_icon_ex(
             painter.circle_stroke(center, 6.0 * s, stroke);
             painter.circle_filled(p(-2.1, -1.4), 0.9 * s, color);
             painter.circle_filled(p(2.1, -1.4), 0.9 * s, color);
-            painter.line_segment([p(-2.6, 1.5), p(0.0, 3.0)], stroke);
-            painter.line_segment([p(0.0, 3.0), p(2.6, 1.5)], stroke);
+            let smile: Vec<egui::Pos2> = (0..=10)
+                .map(|i| {
+                    let t = 0.35 + (i as f32 / 10.0) * (std::f32::consts::PI - 0.7);
+                    p(2.9 * t.cos(), 0.2 + 2.8 * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(smile, stroke));
         }
         Icon::Sticker => {
             // Rounded square sticker with folded bottom-right corner
@@ -650,34 +672,44 @@ pub fn paint_icon_ex(
         Icon::Lock => {
             painter.rect_stroke(
                 egui::Rect::from_min_max(p(-4.5, -0.5), p(4.5, 5.5)),
-                2.0 * s,
+                1.8 * s,
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            painter.line_segment([p(-2.6, -0.5), p(-2.6, -3.2)], stroke);
-            painter.line_segment([p(-2.6, -3.2), p(0.0, -4.8)], stroke);
-            painter.line_segment([p(0.0, -4.8), p(2.6, -3.2)], stroke);
-            painter.line_segment([p(2.6, -3.2), p(2.6, -0.5)], stroke);
+            let shackle: Vec<egui::Pos2> = (0..=10)
+                .map(|i| {
+                    let t = std::f32::consts::PI + (i as f32 / 10.0) * std::f32::consts::PI;
+                    p(2.6 * t.cos(), -2.4 + 2.6 * t.sin())
+                })
+                .collect();
+            painter.line_segment([p(-2.6, -0.5), p(-2.6, -2.4)], stroke);
+            painter.add(egui::Shape::line(shackle, stroke));
+            painter.line_segment([p(2.6, -2.4), p(2.6, -0.5)], stroke);
+            painter.circle_filled(p(0.0, 2.5), 0.95 * s, color);
         }
         Icon::RotateLeft => {
-            painter.line_segment([p(-4.5, -1.0), p(-2.0, -4.5)], stroke);
-            painter.line_segment([p(-2.0, -4.5), p(3.0, -4.5)], stroke);
-            painter.line_segment([p(3.0, -4.5), p(5.0, -1.0)], stroke);
-            painter.line_segment([p(5.0, -1.0), p(4.5, 3.5)], stroke);
-            painter.line_segment([p(4.5, 3.5), p(0.0, 5.0)], stroke);
-            painter.line_segment([p(0.0, 5.0), p(-4.0, 3.5)], stroke);
-            painter.line_segment([p(-4.5, -1.0), p(-6.2, -3.2)], stroke);
-            painter.line_segment([p(-4.5, -1.0), p(-1.8, -1.2)], stroke);
+            let arc: Vec<egui::Pos2> = (0..=16)
+                .map(|i| {
+                    let t = -std::f32::consts::PI * 0.85
+                        + (i as f32 / 16.0) * (std::f32::consts::PI * 1.55);
+                    p(4.7 * t.cos(), 0.2 + 4.7 * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(arc, stroke));
+            painter.line_segment([p(-4.2, -2.0), p(-6.0, -4.4)], stroke);
+            painter.line_segment([p(-4.2, -2.0), p(-1.5, -2.2)], stroke);
         }
         Icon::RotateRight => {
-            painter.line_segment([p(4.5, -1.0), p(2.0, -4.5)], stroke);
-            painter.line_segment([p(2.0, -4.5), p(-3.0, -4.5)], stroke);
-            painter.line_segment([p(-3.0, -4.5), p(-5.0, -1.0)], stroke);
-            painter.line_segment([p(-5.0, -1.0), p(-4.5, 3.5)], stroke);
-            painter.line_segment([p(-4.5, 3.5), p(0.0, 5.0)], stroke);
-            painter.line_segment([p(0.0, 5.0), p(4.0, 3.5)], stroke);
-            painter.line_segment([p(4.5, -1.0), p(6.2, -3.2)], stroke);
-            painter.line_segment([p(4.5, -1.0), p(1.8, -1.2)], stroke);
+            let arc: Vec<egui::Pos2> = (0..=16)
+                .map(|i| {
+                    let t = -std::f32::consts::PI * 0.15
+                        - (i as f32 / 16.0) * (std::f32::consts::PI * 1.55);
+                    p(4.7 * t.cos(), 0.2 + 4.7 * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(arc, stroke));
+            painter.line_segment([p(4.2, -2.0), p(6.0, -4.4)], stroke);
+            painter.line_segment([p(4.2, -2.0), p(1.5, -2.2)], stroke);
         }
     }
 }
@@ -705,7 +737,17 @@ pub fn icon_button(
     if bg != egui::Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, 6.0, bg);
     }
-    let fg = if active { p.primary } else { color };
+    let fg = if active {
+        p.primary
+    } else if resp.hovered() {
+        if color == p.subtext || color == p.muted {
+            p.text
+        } else {
+            color
+        }
+    } else {
+        color
+    };
     paint_icon(ui.painter(), rect.center(), icon_size, icon, fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip)

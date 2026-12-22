@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use egui;
 
-const MAX_EMOJI_TEX_CACHE: usize = 160;
+const MAX_EMOJI_TEX_CACHE: usize = 320;
 const MAX_COMPOUND_DEPTH: usize = 8;
 
 /// Extracts a complete Unicode emoji cluster from the beginning of `s`, if present.
@@ -461,23 +461,9 @@ impl ParsedColrFont {
                 layer_contours.push((color, contours));
             }
         } else {
-            // Monochrome outline fallback for glyphs lacking a COLRv0 entry.
-            let contours = self.extract_glyph_contours(
-                base_gid,
-                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                0,
-                &mut file_handle,
-                &mut scratch,
-            );
-            for c in &contours {
-                for &(x, y) in c {
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                }
-            }
-            layer_contours.push(([0x1E, 0x29, 0x3B, 0xFF], contours));
+            // Skip non-COLRv0 outlines so callers fall back to theme-aware `fallback_color`
+            // (keeps glyphs crisp in both Light and Dark Mode).
+            return None;
         }
 
         if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {

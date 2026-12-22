@@ -384,8 +384,7 @@ pub fn render_screenshot_overlay(
                             }
                         }
                     } else if resp.drag_stopped() {
-                        state.dragging_crop_start = None;
-                        if state.tool == AnnotateTool::Crop
+                        if state.dragging_crop_start.take().is_some()
                             && (state.crop_norm.width() < 0.01 || state.crop_norm.height() < 0.01)
                         {
                             state.crop_norm = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -426,7 +425,31 @@ pub fn render_screenshot_overlay(
                                     from_norm(norm_rect.min),
                                     from_norm(norm_rect.max),
                                 );
-                                painter.rect_filled(r, 2.0, egui::Color32::from_black_alpha(150));
+                                let cell = 10.0_f32;
+                                let cols = ((r.width() / cell).ceil() as usize).clamp(1, 64);
+                                let rows = ((r.height() / cell).ceil() as usize).clamp(1, 64);
+                                for gy in 0..rows {
+                                    for gx in 0..cols {
+                                        let min_p = egui::pos2(
+                                            r.left() + gx as f32 * cell,
+                                            r.top() + gy as f32 * cell,
+                                        );
+                                        let max_p = egui::pos2(
+                                            (min_p.x + cell).min(r.right()),
+                                            (min_p.y + cell).min(r.bottom()),
+                                        );
+                                        let shade = if (gx + gy) % 2 == 0 {
+                                            egui::Color32::from_rgba_unmultiplied(120, 130, 145, 195)
+                                        } else {
+                                            egui::Color32::from_rgba_unmultiplied(60, 70, 85, 195)
+                                        };
+                                        painter.rect_filled(
+                                            egui::Rect::from_min_max(min_p, max_p),
+                                            0.0,
+                                            shade,
+                                        );
+                                    }
+                                }
                                 painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0_f32, egui::Color32::WHITE), egui::StrokeKind::Middle);
                             }
                         }

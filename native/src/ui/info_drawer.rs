@@ -292,7 +292,13 @@ pub fn render_info_drawer(
                     ui.label(
                         egui::RichText::new(match state.tab {
                             DrawerTab::Media => "Kho lưu trữ",
-                            DrawerTab::Board => "Bảng tin nhóm",
+                            DrawerTab::Board => {
+                                if conv.thread_type == 1 {
+                                    "Bảng tin nhóm"
+                                } else {
+                                    "Tin ghim & Nhắc hẹn"
+                                }
+                            }
                             DrawerTab::Info | DrawerTab::Search => "Thông tin hội thoại",
                         })
                         .strong()
@@ -1459,27 +1465,29 @@ fn render_info_tab(
         });
     }
 
-    ui.add_space(10.0);
-    theme::drawer_band_divider(ui, p);
-    ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new("Vùng nguy hiểm")
-            .strong()
-            .color(p.danger),
-    );
-    ui.add_space(4.0);
-    if state.confirm_danger.as_deref() == Some("delete_chat") {
-        ui.horizontal(|ui| {
-            if theme::danger_button(ui, p, "Xác nhận xóa lịch sử").clicked() {
-                actions.push(DrawerAction::DeleteChatHistory);
-                state.confirm_danger = None;
-            }
-            if theme::ghost_button(ui, p, "Hủy").clicked() {
-                state.confirm_danger = None;
-            }
-        });
-    } else if theme::danger_button(ui, p, "Xóa lịch sử trò chuyện").clicked() {
-        state.confirm_danger = Some("delete_chat".to_string());
+    if !conv.is_personal_cloud(own_id) {
+        ui.add_space(10.0);
+        theme::drawer_band_divider(ui, p);
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("Vùng nguy hiểm")
+                .strong()
+                .color(p.danger),
+        );
+        ui.add_space(4.0);
+        if state.confirm_danger.as_deref() == Some("delete_chat") {
+            ui.horizontal(|ui| {
+                if theme::danger_button(ui, p, "Xác nhận xóa lịch sử").clicked() {
+                    actions.push(DrawerAction::DeleteChatHistory);
+                    state.confirm_danger = None;
+                }
+                if theme::ghost_button(ui, p, "Hủy").clicked() {
+                    state.confirm_danger = None;
+                }
+            });
+        } else if theme::danger_button(ui, p, "Xóa lịch sử trò chuyện").clicked() {
+            state.confirm_danger = Some("delete_chat".to_string());
+        }
     }
 
     if conv.thread_type == 1 {
@@ -1692,7 +1700,6 @@ fn render_board_tab(
 ) {
     if conv.thread_type == 1 {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Thao tác nhanh").strong().color(p.subtext));
             if theme::ghost_button(ui, p, "Tải lại").clicked() {
                 actions.push(DrawerAction::LoadGroupBoard);
             }

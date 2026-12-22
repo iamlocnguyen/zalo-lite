@@ -1115,16 +1115,7 @@ impl ZaloLiteApp {
                             });
                         ui.add_space(4.0);
                     }
-                    // Hairline divider separating Tier 1 toolbar from Tier 2 input (classic Zalo PC)
-                    let tb_div = ui.available_rect_before_wrap();
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(tb_div.left() - 12.0, tb_div.top() + 2.0),
-                            egui::pos2(tb_div.right() + 12.0, tb_div.top() + 2.0),
-                        ],
-                        egui::Stroke::new(1.0_f32, p.border_soft),
-                    );
-                    ui.add_space(6.0);
+                    // Tier 1 / Tier 2 separator is drawn full-width below the clipboard check.
 
                     // Unified rounded input card with integrated Send pill (`composer_id` & `ime_busy_flag` read above).
                     let (plain_enter, ime_commit) = ctx.input(|i| {
@@ -1605,6 +1596,9 @@ impl ZaloLiteApp {
                     );
                 }
                 ComposerPopupAction::OpenSendLocation => {
+                    self.loc_label.clear();
+                    self.loc_lat.clear();
+                    self.loc_lon.clear();
                     self.show_location_modal = true;
                 }
                 ComposerPopupAction::OpenSendFolder => {

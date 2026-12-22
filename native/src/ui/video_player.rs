@@ -380,6 +380,42 @@ pub fn render_video_player_modal(
         open = false;
     }
 
+    let toggle_play_now = state.local_path.is_some()
+        && !ctx.wants_keyboard_input()
+        && ctx.input(|i| i.key_pressed(egui::Key::Space));
+    let seek_delta_ms: Option<i64> = if state.local_path.is_some() && !ctx.wants_keyboard_input() {
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                Some(-5000)
+            } else if i.key_pressed(egui::Key::ArrowRight) {
+                Some(5000)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let mut perform_toggle_play = toggle_play_now;
+    if let Some(delta) = seek_delta_ms {
+        let max_d = state.duration_ms.max(1);
+        let target = if delta < 0 {
+            state.position_ms.saturating_sub((-delta) as u64)
+        } else {
+            state.position_ms.saturating_add(delta as u64).min(max_d)
+        };
+        state.position_ms = target;
+        state.seek_slider_ms = target as f64;
+        state.ended = false;
+        if let Some(ref dec) = state.decoder {
+            let _ = dec.cmd_tx.send(DecoderCmd::Seek(target));
+        }
+        if state.playing {
+            crate::win_mem::play_video_audio_from(target, state.muted);
+        }
+    }
+
     let title = if state.file_name.trim().is_empty() {
         "Trình phát Video".to_string()
     } else {
@@ -438,14 +474,22 @@ pub fn render_video_player_modal(
             } else {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
                     ui.centered_and_justified(|ui| {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(180, 190, 205),
-                            if cfg!(windows) {
-                                "Đang giải mã khung hình video..."
-                            } else {
-                                "Đang mở video bằng trình phát hệ thống..."
-                            },
-                        );
+                        ui.vertical_centered(|ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(180, 190, 205),
+                                if cfg!(windows) {
+                                    "Đang giải mã khung hình video..."
+                                } else {
+                                    "Trình phát video nội bộ hiện chỉ hỗ trợ trên Windows."
+                                },
+                            );
+                            if !cfg!(windows) && state.url.starts_with("https://") {
+                                ui.add_space(8.0);
+                                if theme::secondary_button(ui, p, "Mở bằng trình duyệt").clicked() {
+                                    actions.push(VideoPlayerAction::OpenExternal(state.url.clone()));
+                                }
+                            }
+                        });
                     });
                 });
             }
@@ -460,11 +504,18 @@ pub fn render_video_player_modal(
                     egui::vec2(32.0, 32.0),
                     p.text,
                     false,
-                    if state.playing { "Tạm dừng" } else { "Phát" },
+                    if state.playing {
+                        "Tạm dừng (Space)"
+                    } else {
+                        "Phát (Space)"
+                    },
                 )
                 .clicked()
                     && state.local_path.is_some()
                 {
+                    perform_toggle_play = true;
+                }
+                if perform_toggle_play {
                     if state.ended {
                         state.ended = false;
                         state.position_ms = 0;

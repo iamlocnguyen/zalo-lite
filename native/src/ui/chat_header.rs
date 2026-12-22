@@ -110,7 +110,7 @@ impl ZaloLiteApp {
                             }
                         }
                         let m_cnt = active_meta.as_ref().map(|c| c.member_count).unwrap_or(0);
-                        theme::draw_group_avatar(
+                        let g_resp = theme::draw_group_avatar(
                             ui,
                             &p,
                             &active_name,
@@ -118,7 +118,28 @@ impl ZaloLiteApp {
                             header_avatar_tex,
                             &m_texs,
                             m_cnt,
-                        );
+                        )
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Xem thông tin nhóm");
+                        if g_resp.clicked() {
+                            self.drawer.open = true;
+                            self.drawer.tab = DrawerTab::Info;
+                            if self.drawer.rename_input.is_empty() {
+                                self.drawer.rename_input = active_name.clone();
+                            }
+                            if !self.group_members.contains_key(&active_tid) {
+                                let gid = active_tid.clone();
+                                self.spawn_task(ctx, move |api, tx| {
+                                    if let Ok(members) = api.get_group_members(&gid) {
+                                        let _ = tx.send(UiEvent::GroupMembers {
+                                            group_id: gid,
+                                            members,
+                                        });
+                                    }
+                                });
+                            }
+                        }
                     } else if theme::draw_clickable_avatar_ex(
                         ui,
                         &p,
@@ -203,8 +224,19 @@ impl ZaloLiteApp {
                                 } else {
                                     for l in &self.labels {
                                         let assigned = l.conversations.iter().any(|id| id == &active_tid);
-                                        let prefix = if assigned { "✓ " } else { "   " };
-                                        if ui.button(format!("{prefix}{}", l.text)).clicked() {
+                                        let l_col = theme::parse_hex_color(&l.color, p.primary);
+                                        let row_resp = ui
+                                            .horizontal(|ui| {
+                                                let (dot_r, _) = ui.allocate_exact_size(
+                                                    egui::vec2(12.0, 18.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(dot_r.center(), 4.5, l_col);
+                                                let prefix = if assigned { "✓ " } else { "" };
+                                                ui.button(format!("{prefix}{}", l.text))
+                                            })
+                                            .inner;
+                                        if row_resp.clicked() {
                                             let lid = l.id;
                                             let tid = active_tid.clone();
                                             self.spawn_task(ctx, move |api, tx| {
@@ -342,36 +374,59 @@ impl ZaloLiteApp {
                                 .as_ref()
                                 .is_some_and(|a| !a.user_id.is_empty() && a.user_id == active_tid);
                         if !is_cloud_header_rt {
-                        let hdr_more = icons::icon_button(
+                        // Overflow menu (•••): flat vector Icon::More trigger matching header icon buttons
+                        let more_resp = icons::icon_button(
                             ui,
                             &p,
                             Icon::More,
-                            18.0,
+                            16.5,
                             egui::vec2(32.0, 32.0),
                             p.subtext,
                             false,
                             "Tùy chọn hội thoại",
                         );
-                        egui::Popup::menu(&hdr_more).show(|ui| {
-                                let pin_lbl = if is_pinned {
-                                    "Bỏ ghim hội thoại"
-                                } else {
-                                    "Ghim hội thoại"
-                                };
-                                if ui.button(pin_lbl).clicked() {
+                        egui::Popup::menu(&more_resp).show(|ui| {
+                            let pin_lbl = if is_pinned {
+                                "Bỏ ghim hội thoại"
+                            } else {
+                                "Ghim hội thoại"
+                            };
+                            if ui.button(pin_lbl).clicked() {
+                                let tid = active_tid.clone();
+                                let next = !is_pinned;
+                                self.spawn_task(ctx, move |api, tx| {
+                                    match api.toggle_pin(active_tt, &tid, next) {
+                                        Ok(p) => {
+                                            let _ = tx.send(UiEvent::ContactsSynced);
+                                            let _ = tx.send(UiEvent::Toast(
+                                                if p {
+                                                    "Đã ghim hội thoại."
+                                                } else {
+                                                    "Đã bỏ ghim hội thoại."
+                                                }
+                                                .into(),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(UiEvent::Toast(e));
+                                        }
+                                    }
+                                });
+                                ui.close();
+                            }
+
+                            if is_muted {
+                                if ui.button("Bật thông báo").clicked() {
                                     let tid = active_tid.clone();
-                                    let next = !is_pinned;
                                     self.spawn_task(ctx, move |api, tx| {
-                                        match api.toggle_pin(active_tt, &tid, next) {
-                                            Ok(p) => {
-                                                let _ = tx.send(UiEvent::Toast(
-                                                    if p {
-                                                        "Đã ghim hội thoại."
-                                                    } else {
-                                                        "Đã bỏ ghim hội thoại."
-                                                    }
-                                                    .into(),
+                                        match api.toggle_mute_duration(active_tt, &tid, 0) {
+                                            Ok(muted) => {
+                                                let _ = tx.send(UiEvent::ConversationMuted(
+                                                    active_tt,
+                                                    tid,
+                                                    muted,
                                                 ));
+                                                let _ = tx.send(UiEvent::Toast("Đã bật lại thông báo.".into()));
                                             }
                                             Err(e) => {
                                                 let _ = tx.send(UiEvent::Toast(e));
@@ -380,85 +435,65 @@ impl ZaloLiteApp {
                                     });
                                     ui.close();
                                 }
-
-                                if is_muted {
-                                    if ui.button("Bật thông báo").clicked() {
-                                        let tid = active_tid.clone();
-                                        self.spawn_task(ctx, move |api, tx| {
-                                            match api.toggle_mute_duration(active_tt, &tid, 0) {
-                                                Ok(muted) => {
-                                                    let _ = tx.send(UiEvent::ConversationMuted(
-                                                        active_tt,
-                                                        tid,
-                                                        muted,
-                                                    ));
-                                                    let _ = tx.send(UiEvent::Toast("Đã bật lại thông báo.".into()));
-                                                }
-                                                Err(e) => {
-                                                    let _ = tx.send(UiEvent::Toast(e));
-                                                }
-                                            }
-                                        });
-                                        ui.close();
-                                    }
-                                } else {
-                                    ui.menu_button("Tắt thông báo", |ui| {
-                                        for (lbl, dur) in [
-                                            ("Trong 1 giờ", 3600i64),
-                                            ("Trong 4 giờ", 14400i64),
-                                            ("Đến 8:00 sáng", seconds_until_next_8am_local()),
-                                            ("Cho đến khi tôi mở lại", -1i64),
-                                        ] {
-                                            if ui.button(lbl).clicked() {
-                                                let tid = active_tid.clone();
-                                                self.spawn_task(ctx, move |api, tx| {
-                                                    match api.toggle_mute_duration(active_tt, &tid, dur) {
-                                                        Ok(muted) => {
-                                                            let _ = tx.send(UiEvent::ConversationMuted(
-                                                                active_tt,
-                                                                tid,
-                                                                muted,
-                                                            ));
-                                                            let _ = tx.send(UiEvent::Toast("Đã tắt thông báo hội thoại.".into()));
-                                                        }
-                                                        Err(e) => {
-                                                            let _ = tx.send(UiEvent::Toast(e));
-                                                        }
+                            } else {
+                                ui.menu_button("Tắt thông báo", |ui| {
+                                    for (lbl, dur) in [
+                                        ("Trong 1 giờ", 3600i64),
+                                        ("Trong 4 giờ", 14400i64),
+                                        ("Đến 8:00 sáng", seconds_until_next_8am_local()),
+                                        ("Cho đến khi tôi mở lại", -1i64),
+                                    ] {
+                                        if ui.button(lbl).clicked() {
+                                            let tid = active_tid.clone();
+                                            self.spawn_task(ctx, move |api, tx| {
+                                                match api.toggle_mute_duration(active_tt, &tid, dur) {
+                                                    Ok(muted) => {
+                                                        let _ = tx.send(UiEvent::ConversationMuted(
+                                                            active_tt,
+                                                            tid,
+                                                            muted,
+                                                        ));
+                                                        let _ = tx.send(UiEvent::Toast("Đã tắt thông báo hội thoại.".into()));
                                                     }
-                                                });
-                                                ui.close();
-                                            }
+                                                    Err(e) => {
+                                                        let _ = tx.send(UiEvent::Toast(e));
+                                                    }
+                                                }
+                                            });
+                                            ui.close();
                                         }
-                                    });
-                                }
+                                    }
+                                });
+                            }
 
-                                if ui.button("Đánh dấu chưa đọc").clicked() {
-                                    let tid = active_tid.clone();
-                                    self.spawn_task(ctx, move |api, tx| {
-                                        if let Err(e) = api.mark_unread(active_tt, &tid) {
-                                            let _ = tx.send(UiEvent::Toast(e));
-                                        } else {
-                                            let _ = tx.send(UiEvent::Toast(
-                                                "Đã đánh dấu chưa đọc.".into(),
-                                            ));
-                                        }
-                                    });
+                            if ui.button("Đánh dấu chưa đọc").clicked() {
+                                let tid = active_tid.clone();
+                                self.spawn_task(ctx, move |api, tx| {
+                                    if let Err(e) = api.mark_unread(active_tt, &tid) {
+                                        let _ = tx.send(UiEvent::Toast(e));
+                                    } else {
+                                        let _ = tx.send(UiEvent::ContactsSynced);
+                                        let _ = tx.send(UiEvent::Toast(
+                                            "Đã đánh dấu chưa đọc.".into(),
+                                        ));
+                                    }
+                                });
+                                ui.close();
+                            }
+
+                            if active_tt == 1 {
+                                ui.separator();
+                                if ui.button("Tạo bình chọn nhóm").clicked() {
+                                    self.show_poll_modal = true;
+                                    self.poll_question.clear();
+                                    self.poll_options = vec![String::new(), String::new()];
+                                    self.poll_allow_multi = true;
+                                    self.poll_is_anonymous = false;
+                                    self.poll_pin = false;
                                     ui.close();
                                 }
-
-                                if active_tt == 1 {
-                                    ui.separator();
-                                    if ui.button("Tạo bình chọn nhóm").clicked() {
-                                        self.show_poll_modal = true;
-                                        self.poll_question.clear();
-                                        self.poll_options = vec![String::new(), String::new()];
-                                        self.poll_allow_multi = true;
-                                        self.poll_is_anonymous = false;
-                                        self.poll_pin = false;
-                                        ui.close();
-                                    }
-                                }
-                            });
+                            }
+                        });
                         }
 
                         if icons::icon_button(
@@ -500,36 +535,7 @@ impl ZaloLiteApp {
                                         }
                                     });
                                 }
-                                if self.drawer.tab == DrawerTab::Media {
-                                    let tid = active_tid.clone();
-                                    let kind = self.drawer.media_kind.clone();
-                                    self.spawn_task(ctx, move |api, tx| {
-                                        if let Ok(items) =
-                                            api.get_shared_media(active_tt, &tid, &kind)
-                                        {
-                                            let _ = tx.send(UiEvent::SharedMedia { kind, items });
-                                        }
-                                    });
-                                } else if self.drawer.tab == DrawerTab::Board {
-                                    let tid = active_tid.clone();
-                                    self.spawn_task(ctx, move |api, tx| {
-                                        if active_tt == 1 {
-                                            if let Ok(items) = api.get_group_board(&tid) {
-                                                let _ = tx.send(UiEvent::GroupBoard(items));
-                                            }
-                                        } else if active_tt == 0 {
-                                            if let Ok(items) = api.get_one_on_one_pins(&tid) {
-                                                let _ = tx.send(UiEvent::OneOnOnePinsLoaded {
-                                                    thread_id: tid.clone(),
-                                                    items,
-                                                });
-                                            }
-                                        }
-                                        if let Ok(rems) = api.get_reminders(active_tt, &tid) {
-                                            let _ = tx.send(UiEvent::Reminders(rems));
-                                        }
-                                    });
-                                } else if self.drawer.tab == DrawerTab::Info && active_tt == 0 {
+                                if active_tt == 0 {
                                     let tid = active_tid.clone();
                                     self.spawn_task(ctx, move |api, tx| {
                                         if let Ok(groups) = api.get_mutual_groups(&tid) {

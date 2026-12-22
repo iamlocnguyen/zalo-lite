@@ -520,7 +520,12 @@ fn render_forward_modal(
                             av_tex,
                             None,
                         );
-                        if ui.checkbox(&mut checked, disp.as_ref()).changed() {
+                        let at_cap = !checked && ui_state.forward_selected.len() >= 5;
+                        let cb_resp = ui
+                            .add_enabled_ui(!at_cap, |ui| ui.checkbox(&mut checked, disp.as_ref()))
+                            .inner
+                            .on_disabled_hover_text("Chỉ có thể chuyển tiếp tối đa 5 hội thoại cùng lúc");
+                        if cb_resp.changed() {
                             if checked {
                                 if ui_state.forward_selected.len() < 5 {
                                     ui_state
@@ -1171,7 +1176,7 @@ fn render_card_modal(
             ui.add(
                 egui::TextEdit::singleline(&mut *ui_state.card_search)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Tìm bạn bè theo tên hoặc số điện thoại..."),
+                    .hint_text("Tìm bạn bè theo tên..."),
             );
             if !mctx.labels.is_empty() {
                 ui.add_space(6.0);

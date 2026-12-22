@@ -735,15 +735,27 @@ fn render_groups_tab(
                                     queued_avatars,
                                     actions,
                                 );
-                                theme::draw_avatar_ex(
+                                let mut member_texs: Vec<&egui::TextureHandle> = Vec::new();
+                                if av_tex.is_none() {
+                                    for mav in &g.member_avatars {
+                                        if let Some(t) = queue_avatar_if_missing(
+                                            mav,
+                                            avatar_cache,
+                                            queued_avatars,
+                                            actions,
+                                        ) {
+                                            member_texs.push(t);
+                                        }
+                                    }
+                                }
+                                theme::draw_group_avatar(
                                     ui,
                                     p,
                                     &disp,
                                     theme::AVATAR_L,
-                                    true,
-                                    false,
                                     av_tex,
-                                    None,
+                                    &member_texs,
+                                    g.member_count,
                                 );
                                 ui.add_space(12.0);
                                 ui.vertical(|ui| {

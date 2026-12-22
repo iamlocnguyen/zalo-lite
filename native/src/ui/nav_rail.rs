@@ -117,7 +117,13 @@ pub fn render_nav_rail(
                     "Đang ngoại tuyến / Nối lại"
                 };
                 avatar_rect_hit = rect;
-                avatar_menu_anchor = egui::pos2(rect.right() + 12.0, rect.top());
+                let screen_h_av = ctx.content_rect().height();
+                let est_av_h = 260.0 + saved_accounts.len().saturating_sub(1) as f32 * 36.0;
+                avatar_menu_anchor = egui::pos2(
+                    theme::NAV_RAIL_W + 8.0,
+                    rect.top()
+                        .clamp(theme::TITLEBAR_H + 6.0, (screen_h_av - est_av_h - 8.0).max(40.0)),
+                );
                 if resp
                     .on_hover_text(format!("{account_name} ({status_label}) — Tài khoản"))
                     .clicked()
@@ -184,9 +190,12 @@ pub fn render_nav_rail(
                     None,
                 );
                 gear_rect_hit = gear_resp.rect;
+                let screen_h = ctx.content_rect().height();
+                let est_gear_h = 254.0;
                 gear_menu_anchor = egui::pos2(
                     theme::NAV_RAIL_W + 8.0,
-                    (gear_resp.rect.bottom() - 274.0).max(40.0),
+                    (gear_resp.rect.bottom() - est_gear_h)
+                        .clamp(theme::TITLEBAR_H + 8.0, (screen_h - est_gear_h - 8.0).max(40.0)),
                 );
                 if gear_resp.clicked() {
                     gear_menu_open = !gear_menu_open;
@@ -256,6 +265,62 @@ pub fn render_nav_rail(
             });
         });
 
+    let draw_menu_row = |ui: &mut egui::Ui,
+                         icon: Option<Icon>,
+                         label: &str,
+                         color: egui::Color32,
+                         icon_color: egui::Color32,
+                         has_chevron: bool|
+     -> bool {
+        let (r, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 36.0),
+            egui::Sense::click(),
+        );
+        if resp.hovered() {
+            ui.painter().rect_filled(r, 0.0, p.row_hover);
+        }
+        if let Some(ic) = icon {
+            icons::paint_icon(
+                ui.painter(),
+                egui::pos2(r.left() + 22.0, r.center().y),
+                16.0,
+                ic,
+                icon_color,
+            );
+        }
+        ui.painter().text(
+            egui::pos2(r.left() + 44.0, r.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(14.0),
+            color,
+        );
+        if has_chevron {
+            icons::paint_icon(
+                ui.painter(),
+                egui::pos2(r.right() - 18.0, r.center().y),
+                12.0,
+                Icon::ChevronRight,
+                p.subtext,
+            );
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+    };
+    let draw_menu_div = |ui: &mut egui::Ui| {
+        ui.add_space(4.0);
+        let (dr, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 1.0),
+            egui::Sense::hover(),
+        );
+        ui.painter().hline(
+            (dr.left() + 14.0)..=(dr.right() - 14.0),
+            dr.center().y,
+            egui::Stroke::new(1.0_f32, p.border_soft),
+        );
+        ui.add_space(4.0);
+    };
+
     if avatar_menu_open {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             avatar_menu_open = false;
@@ -274,60 +339,89 @@ pub fn render_nav_rail(
                             spread: 0,
                             color: egui::Color32::from_black_alpha(if p.is_dark { 110 } else { 36 }),
                         })
-                        .inner_margin(egui::Margin::same(8))
+                        .inner_margin(egui::Margin::symmetric(0, 8))
                         .show(ui, |ui| {
-                            ui.set_width(210.0);
-                            ui.label(
-                                egui::RichText::new(account_name)
-                                    .strong()
-                                    .size(14.0)
-                                    .color(p.text),
-                            );
-                            ui.colored_label(
-                                if is_online { p.online } else { p.warn },
-                                egui::RichText::new(if is_online {
-                                    "● Đang hoạt động"
-                                } else {
-                                    "● Đang ngoại tuyến"
-                                })
-                                .small(),
-                            );
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(2.0);
-                            let item = |ui: &mut egui::Ui, label: &str, color: egui::Color32| -> bool {
-                                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                                    ui.add_sized(
-                                        [ui.available_width(), 32.0],
-                                        egui::Button::new(egui::RichText::new(label).color(color))
-                                            .fill(egui::Color32::TRANSPARENT)
-                                            .stroke(egui::Stroke::NONE),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                }).inner
-                            };
-                            if item(ui, "Hồ sơ của bạn", p.text) {
+                            ui.set_width(240.0);
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(16, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(account_name)
+                                            .strong()
+                                            .size(15.0)
+                                            .color(p.text),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let (dot_r, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let status_col = if is_online { p.online } else { p.warn };
+                                        ui.painter().circle_filled(dot_r.center(), 3.5, status_col);
+                                        ui.colored_label(
+                                            status_col,
+                                            egui::RichText::new(if is_online {
+                                                "Đang hoạt động"
+                                            } else {
+                                                "Đang ngoại tuyến"
+                                            })
+                                            .small(),
+                                        );
+                                    });
+                                });
+                            draw_menu_div(ui);
+                            if draw_menu_row(
+                                ui,
+                                Some(Icon::Contacts),
+                                "Hồ sơ của bạn",
+                                p.text,
+                                p.subtext,
+                                false,
+                            ) {
                                 action = Some(NavRailAction::OpenProfile);
                                 avatar_menu_open = false;
                             }
-                            if item(ui, "Cài đặt", p.text) {
+                            if draw_menu_row(
+                                ui,
+                                Some(Icon::Settings),
+                                "Cài đặt",
+                                p.text,
+                                p.subtext,
+                                false,
+                            ) {
                                 action = Some(NavRailAction::OpenSettings);
                                 avatar_menu_open = false;
                             }
-                            if item(ui, "Danh sách phím tắt (Ctrl+/)", p.text) {
+                            if draw_menu_row(
+                                ui,
+                                Some(Icon::Info),
+                                "Phím tắt (Ctrl+/)",
+                                p.text,
+                                p.subtext,
+                                false,
+                            ) {
                                 action = Some(NavRailAction::OpenShortcuts);
                                 avatar_menu_open = false;
                             }
                             if saved_accounts.len() > 1 {
-                                ui.separator();
-                                ui.colored_label(
-                                    p.muted,
-                                    egui::RichText::new("Chuyển tài khoản").small(),
-                                );
+                                draw_menu_div(ui);
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin::symmetric(16, 2))
+                                    .show(ui, |ui| {
+                                        ui.colored_label(
+                                            p.muted,
+                                            egui::RichText::new("Chuyển tài khoản").small(),
+                                        );
+                                    });
                                 for acc in saved_accounts.iter().filter(|a| !a.is_active) {
-                                    let lbl = format!("⇄  {}", acc.name);
-                                    if item(ui, &lbl, p.primary) {
+                                    if draw_menu_row(
+                                        ui,
+                                        Some(Icon::Contacts),
+                                        &acc.name,
+                                        p.primary,
+                                        p.primary,
+                                        false,
+                                    ) {
                                         action = Some(NavRailAction::SwitchAccount(
                                             acc.user_id.clone(),
                                         ));
@@ -335,12 +429,19 @@ pub fn render_nav_rail(
                                     }
                                 }
                             }
-                            if item(ui, "+ Thêm / Đăng nhập tài khoản khác", p.primary) {
+                            if draw_menu_row(
+                                ui,
+                                Some(Icon::UserPlus),
+                                "Thêm tài khoản khác",
+                                p.primary,
+                                p.primary,
+                                false,
+                            ) {
                                 action = Some(NavRailAction::AddAccountQr);
                                 avatar_menu_open = false;
                             }
-                            ui.separator();
-                            if item(ui, "Đăng xuất", p.danger) {
+                            draw_menu_div(ui);
+                            if draw_menu_row(ui, None, "Đăng xuất", p.danger, p.danger, false) {
                                 action = Some(NavRailAction::Logout);
                                 avatar_menu_open = false;
                             }
@@ -377,89 +478,57 @@ pub fn render_nav_rail(
                         .inner_margin(egui::Margin::symmetric(0, 8))
                         .show(ui, |ui| {
                             ui.set_width(228.0);
-                            // Match live Zalo PC 26.12.10 gear menu: left icons, chevrons, exact dividers.
-                            let gear_row = |ui: &mut egui::Ui,
-                                            icon: Option<Icon>,
-                                            label: &str,
-                                            color: egui::Color32,
-                                            has_chevron: bool|
-                             -> bool {
-                                let (r, resp) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 36.0),
-                                    egui::Sense::click(),
-                                );
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(r, 0.0, p.row_hover);
-                                }
-                                let text_x = if let Some(ic) = icon {
-                                    icons::paint_icon(
-                                        ui.painter(),
-                                        egui::pos2(r.left() + 22.0, r.center().y),
-                                        16.0,
-                                        ic,
-                                        p.subtext,
-                                    );
-                                    r.left() + 44.0
-                                } else {
-                                    r.left() + 44.0
-                                };
-                                ui.painter().text(
-                                    egui::pos2(text_x, r.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    label,
-                                    egui::FontId::proportional(14.0),
-                                    color,
-                                );
-                                if has_chevron {
-                                    icons::paint_icon(
-                                        ui.painter(),
-                                        egui::pos2(r.right() - 18.0, r.center().y),
-                                        12.0,
-                                        Icon::ChevronRight,
-                                        p.subtext,
-                                    );
-                                }
-                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                            };
-                            let draw_div = |ui: &mut egui::Ui| {
-                                ui.add_space(4.0);
-                                let (dr, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 1.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().hline(
-                                    (dr.left() + 14.0)..=(dr.right() - 14.0),
-                                    dr.center().y,
-                                    egui::Stroke::new(1.0_f32, p.border_soft),
-                                );
-                                ui.add_space(4.0);
-                            };
-
-                            if gear_row(ui, Some(Icon::Contacts), "Thông tin tài khoản", p.text, false)
-                            {
+                            if draw_menu_row(
+                                ui,
+                                Some(Icon::Contacts),
+                                "Thông tin tài khoản",
+                                p.text,
+                                p.subtext,
+                                false,
+                            ) {
                                 action = Some(NavRailAction::OpenProfile);
                                 gear_menu_open = false;
                             }
-                            if gear_row(ui, Some(Icon::Settings), "Cài đặt", p.text, false) {
+                            if draw_menu_row(
+                                ui,
+                                Some(Icon::Settings),
+                                "Cài đặt",
+                                p.text,
+                                p.subtext,
+                                false,
+                            ) {
                                 action = Some(NavRailAction::OpenSettings);
                                 gear_menu_open = false;
                             }
-                            draw_div(ui);
-                            if gear_row(ui, Some(Icon::Folder), "Dữ liệu", p.text, false) {
+                            draw_menu_div(ui);
+                            if draw_menu_row(
+                                ui,
+                                Some(Icon::Folder),
+                                "Dữ liệu",
+                                p.text,
+                                p.subtext,
+                                false,
+                            ) {
                                 action = Some(NavRailAction::OpenDataStorage);
                                 gear_menu_open = false;
                             }
-                            if gear_row(ui, Some(Icon::Info), "Phím tắt (Ctrl+/)", p.text, false) {
+                            if draw_menu_row(
+                                ui,
+                                Some(Icon::Info),
+                                "Phím tắt (Ctrl+/)",
+                                p.text,
+                                p.subtext,
+                                false,
+                            ) {
                                 action = Some(NavRailAction::OpenShortcuts);
                                 gear_menu_open = false;
                             }
-                            draw_div(ui);
-                            if gear_row(ui, None, "Đăng xuất", p.danger, false) {
+                            draw_menu_div(ui);
+                            if draw_menu_row(ui, None, "Đăng xuất", p.danger, p.danger, false) {
                                 action = Some(NavRailAction::Logout);
                                 gear_menu_open = false;
                             }
-                            if gear_row(ui, None, "Thoát", p.text, false) {
+                            if draw_menu_row(ui, None, "Thoát", p.text, p.subtext, false) {
                                 action = Some(NavRailAction::QuitApp);
                                 gear_menu_open = false;
                             }
@@ -512,18 +581,18 @@ fn rail_icon_button(
 
     let icon_color = if selected || resp.hovered() {
         if p.is_dark {
-            egui::Color32::from_rgb(0xDF, 0xE2, 0xE7)
+            p.text
         } else {
             egui::Color32::WHITE
         }
     } else if p.is_dark {
-        egui::Color32::from_rgb(0x8C, 0x99, 0xAB)
+        p.subtext
     } else {
         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 225)
     };
     // Always pass an opaque cutout color matching the active tile so inner dots/details stay crisp.
     let cutout_color = if p.is_dark {
-        egui::Color32::from_rgb(0x1E, 0x20, 0x22)
+        p.nav_rail_active
     } else {
         egui::Color32::from_rgb(0x00, 0x43, 0xA8)
     };
