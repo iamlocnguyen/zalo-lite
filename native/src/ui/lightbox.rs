@@ -156,25 +156,27 @@ pub fn render_lightbox(
         actions.push(LightboxAction::Next);
     }
 
+    // Always render the photo viewer in unified dark chrome matching real Zalo PC.
+    let dp = &theme::ZALO_DARK;
     egui::Window::new("Xem ảnh")
         .open(&mut open)
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(theme::modal_window_frame(ctx, p))
-        .default_size([760.0, 580.0])
+        .frame(theme::modal_window_frame(ctx, dp).fill(egui::Color32::from_rgb(20, 24, 31)))
+        .default_size([780.0, 590.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if let Some((cur, total)) = nav_pos {
                     ui.add_enabled_ui(can_prev, |ui| {
                         if icons::icon_button(
                             ui,
-                            p,
+                            dp,
                             Icon::ChevronLeft,
                             15.0,
                             egui::vec2(28.0, 28.0),
-                            p.subtext,
+                            dp.subtext,
                             false,
                             "Ảnh trước (←)",
                         )
@@ -184,17 +186,17 @@ pub fn render_lightbox(
                         }
                     });
                     ui.colored_label(
-                        p.subtext,
+                        dp.text,
                         egui::RichText::new(format!("{cur}/{total}")).small().strong(),
                     );
                     ui.add_enabled_ui(can_next, |ui| {
                         if icons::icon_button(
                             ui,
-                            p,
+                            dp,
                             Icon::ChevronRight,
                             15.0,
                             egui::vec2(28.0, 28.0),
-                            p.subtext,
+                            dp.subtext,
                             false,
                             "Ảnh sau (→)",
                         )
@@ -209,11 +211,11 @@ pub fn render_lightbox(
                 ui.add_enabled_ui(state.zoom > 0.5, |ui| {
                     if icons::icon_button(
                         ui,
-                        p,
+                        dp,
                         Icon::ZoomOut,
                         15.0,
                         egui::vec2(28.0, 28.0),
-                        p.subtext,
+                        dp.subtext,
                         false,
                         "Thu nhỏ",
                     )
@@ -224,7 +226,7 @@ pub fn render_lightbox(
                 });
                 if theme::pill_tab(
                     ui,
-                    p,
+                    dp,
                     (state.zoom - 1.0).abs() < 0.01,
                     &format!("{}%", (state.zoom * 100.0).round() as i32),
                 )
@@ -236,11 +238,11 @@ pub fn render_lightbox(
                 ui.add_enabled_ui(state.zoom < 6.0, |ui| {
                     if icons::icon_button(
                         ui,
-                        p,
+                        dp,
                         Icon::ZoomIn,
                         15.0,
                         egui::vec2(28.0, 28.0),
-                        p.subtext,
+                        dp.subtext,
                         false,
                         "Phóng to",
                     )
@@ -253,11 +255,11 @@ pub fn render_lightbox(
                     ui.separator();
                     if icons::icon_button(
                         ui,
-                        p,
+                        dp,
                         Icon::RotateLeft,
                         15.0,
                         egui::vec2(28.0, 28.0),
-                        p.subtext,
+                        dp.subtext,
                         false,
                         "Xoay trái 90°",
                     )
@@ -267,11 +269,11 @@ pub fn render_lightbox(
                     }
                     if icons::icon_button(
                         ui,
-                        p,
+                        dp,
                         Icon::RotateRight,
                         15.0,
                         egui::vec2(28.0, 28.0),
-                        p.subtext,
+                        dp.subtext,
                         false,
                         "Xoay phải 90°",
                     )
@@ -282,15 +284,17 @@ pub fn render_lightbox(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(url) = &state.url {
-                        ui.hyperlink_to("Mở trình duyệt", url);
+                        if theme::ghost_button(ui, dp, "Mở trình duyệt").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(url));
+                        }
                     }
                     if !state.raw_bytes.is_empty()
-                        && theme::primary_button(ui, p, "Lưu về máy").clicked()
+                        && theme::primary_button(ui, dp, "Lưu về máy").clicked()
                     {
                         actions.push(LightboxAction::SaveBytes(state.raw_bytes.clone()));
                     }
                     if !state.raw_bytes.is_empty()
-                        && theme::secondary_button(ui, p, "Sao chép ảnh").clicked()
+                        && theme::secondary_button(ui, dp, "Sao chép ảnh").clicked()
                     {
                         actions.push(LightboxAction::CopyBytes(state.raw_bytes.clone()));
                     }
@@ -299,18 +303,18 @@ pub fn render_lightbox(
             ui.add_space(4.0);
             ui.separator();
 
-            // Keep dark photo-viewer canvas in both Light & Dark modes like real Zalo PC
-            egui::Frame::NONE
-                .fill(egui::Color32::from_rgb(20, 24, 31))
+            let filmstrip_reserve = if filmstrip.len() > 1 { 72.0 } else { 0.0 };
+            let canvas_h = (ui.available_height() - filmstrip_reserve).max(200.0);
+            let canvas_resp = egui::Frame::NONE
+                .fill(egui::Color32::from_rgb(14, 17, 23))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
+                    ui.set_min_size(egui::vec2(ui.available_width(), canvas_h - 16.0));
+                    ui.set_max_height(canvas_h - 16.0);
                     if state.loading {
                         ui.centered_and_justified(|ui| {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(203, 213, 225),
-                                "Đang tải ảnh gốc...",
-                            );
+                            ui.colored_label(dp.subtext, "Đang tải ảnh gốc...");
                         });
                     } else if let Some(tex) = &state.texture {
                         let raw = tex.size_vec2();
@@ -340,10 +344,52 @@ pub fn render_lightbox(
                             .error
                             .as_deref()
                             .unwrap_or("Không thể hiển thị ảnh.");
-                        // Always-dark canvas needs the dark-palette danger red for readable contrast in Light Mode.
-                        ui.colored_label(theme::ZALO_DARK.danger, msg);
+                        ui.centered_and_justified(|ui| {
+                            ui.colored_label(dp.danger, msg);
+                        });
                     }
-                });
+                })
+                .response;
+
+            // Floating translucent left/right edge navigation arrows matching Zalo PC
+            let c_rect = canvas_resp.rect;
+            if can_prev {
+                let pr = egui::Rect::from_center_size(
+                    egui::pos2(c_rect.left() + 26.0, c_rect.center().y),
+                    egui::vec2(34.0, 34.0),
+                );
+                let presp = ui
+                    .interact(pr, egui::Id::new("lb_edge_prev"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                ui.painter().circle_filled(
+                    pr.center(),
+                    17.0,
+                    egui::Color32::from_black_alpha(if presp.hovered() { 180 } else { 110 }),
+                );
+                icons::paint_icon(ui.painter(), pr.center(), 15.0, Icon::ChevronLeft, egui::Color32::WHITE);
+                if presp.clicked() {
+                    actions.push(LightboxAction::Prev);
+                }
+            }
+            if can_next {
+                let nr = egui::Rect::from_center_size(
+                    egui::pos2(c_rect.right() - 26.0, c_rect.center().y),
+                    egui::vec2(34.0, 34.0),
+                );
+                let nresp = ui
+                    .interact(nr, egui::Id::new("lb_edge_next"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                ui.painter().circle_filled(
+                    nr.center(),
+                    17.0,
+                    egui::Color32::from_black_alpha(if nresp.hovered() { 180 } else { 110 }),
+                );
+                icons::paint_icon(ui.painter(), nr.center(), 15.0, Icon::ChevronRight, egui::Color32::WHITE);
+                if nresp.clicked() {
+                    actions.push(LightboxAction::Next);
+                }
+            }
+            let _ = p;
             if filmstrip.len() > 1 {
                 ui.add_space(6.0);
                 let active_url = state.url.as_deref().unwrap_or("");

@@ -199,28 +199,76 @@ pub fn render_screenshot_overlay(
                                 .color(egui::Color32::WHITE),
                         );
                         ui.add_space(12.0);
-                        let tool_btn = |ui: &mut egui::Ui, label: &str, active: bool| -> bool {
-                            let bg = if active { p.nav_blue } else { egui::Color32::from_rgb(30, 41, 59) };
-                            ui.add(
-                                egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE).size(12.5))
-                                    .fill(bg)
-                                    .corner_radius(6.0),
-                            )
-                            .clicked()
+                        let tool_btn = |ui: &mut egui::Ui, label: &str, active: bool, glyph: u8| -> bool {
+                            let bg = if active {
+                                p.nav_blue
+                            } else {
+                                egui::Color32::from_rgb(30, 41, 59)
+                            };
+                            let galley = ui.painter().layout_no_wrap(
+                                label.to_string(),
+                                egui::FontId::proportional(12.5),
+                                egui::Color32::WHITE,
+                            );
+                            let size = egui::vec2(galley.size().x + 34.0, 28.0);
+                            let (r, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let fill = if active {
+                                p.nav_blue
+                            } else if resp.hovered() {
+                                egui::Color32::from_rgb(45, 58, 80)
+                            } else {
+                                bg
+                            };
+                            ui.painter().rect_filled(r, 6.0, fill);
+                            let ic = egui::pos2(r.left() + 14.0, r.center().y);
+                            let st = egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
+                            match glyph {
+                                0 => icons::paint_icon(ui.painter(), ic, 13.0, Icon::Screenshot, egui::Color32::WHITE),
+                                1 => {
+                                    ui.painter().rect_stroke(
+                                        egui::Rect::from_center_size(ic, egui::vec2(10.0, 8.0)),
+                                        1.2,
+                                        st,
+                                        egui::StrokeKind::Middle,
+                                    );
+                                }
+                                2 => {
+                                    ui.painter().line_segment([ic + egui::vec2(-5.0, 3.0), ic + egui::vec2(4.0, -3.5)], st);
+                                    ui.painter().line_segment([ic + egui::vec2(4.0, -3.5), ic + egui::vec2(0.0, -3.5)], st);
+                                    ui.painter().line_segment([ic + egui::vec2(4.0, -3.5), ic + egui::vec2(3.5, 0.5)], st);
+                                }
+                                3 => icons::paint_icon(ui.painter(), ic, 12.5, Icon::Edit, egui::Color32::WHITE),
+                                _ => {
+                                    for dx in [-3.0_f32, 0.0, 3.0] {
+                                        for dy in [-3.0_f32, 0.0, 3.0] {
+                                            ui.painter().circle_filled(ic + egui::vec2(dx, dy), 1.0, egui::Color32::WHITE);
+                                        }
+                                    }
+                                }
+                            }
+                            ui.painter().text(
+                                egui::pos2(r.left() + 25.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                egui::FontId::proportional(12.5),
+                                egui::Color32::WHITE,
+                            );
+                            resp.clicked()
                         };
-                        if tool_btn(ui, "✂ Cắt vùng", state.tool == AnnotateTool::Crop) {
+                        if tool_btn(ui, "Cắt vùng", state.tool == AnnotateTool::Crop, 0) {
                             state.tool = AnnotateTool::Crop;
                         }
-                        if tool_btn(ui, "⬜ Khung", state.tool == AnnotateTool::Rect) {
+                        if tool_btn(ui, "Khung", state.tool == AnnotateTool::Rect, 1) {
                             state.tool = AnnotateTool::Rect;
                         }
-                        if tool_btn(ui, "➡ Mũi tên", state.tool == AnnotateTool::Arrow) {
+                        if tool_btn(ui, "Mũi tên", state.tool == AnnotateTool::Arrow, 2) {
                             state.tool = AnnotateTool::Arrow;
                         }
-                        if tool_btn(ui, "✏ Vẽ tay", state.tool == AnnotateTool::Pen) {
+                        if tool_btn(ui, "Vẽ tay", state.tool == AnnotateTool::Pen, 3) {
                             state.tool = AnnotateTool::Pen;
                         }
-                        if tool_btn(ui, "▦ Làm mờ", state.tool == AnnotateTool::Blur) {
+                        if tool_btn(ui, "Làm mờ", state.tool == AnnotateTool::Blur, 4) {
                             state.tool = AnnotateTool::Blur;
                         }
 
@@ -453,15 +501,22 @@ pub fn render_screenshot_overlay(
                     let px_w = ((state.crop_norm.width() * state.raw_w as f32).round() as u32).max(1);
                     let px_h = ((state.crop_norm.height() * state.raw_h as f32).round() as u32).max(1);
                     let badge_pos = egui::pos2(crop_screen.min.x + 6.0, (crop_screen.min.y - 22.0).max(img_rect.min.y + 4.0));
+                    let dim_txt = format!("{px_w} × {px_h}");
+                    let dim_galley = painter.layout_no_wrap(
+                        dim_txt.clone(),
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::WHITE,
+                    );
+                    let badge_w = (dim_galley.size().x + 12.0).max(56.0);
                     painter.rect_filled(
-                        egui::Rect::from_min_size(badge_pos, egui::vec2(92.0, 18.0)),
+                        egui::Rect::from_min_size(badge_pos, egui::vec2(badge_w, 18.0)),
                         4.0,
                         egui::Color32::from_black_alpha(190),
                     );
                     painter.text(
                         badge_pos + egui::vec2(6.0, 9.0),
                         egui::Align2::LEFT_CENTER,
-                        format!("{px_w} × {px_h}"),
+                        dim_txt,
                         egui::FontId::proportional(11.0),
                         egui::Color32::WHITE,
                     );

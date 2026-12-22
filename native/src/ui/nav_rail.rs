@@ -72,7 +72,8 @@ pub fn render_nav_rail(
         .show(ctx, |ui| {
             // Live Zalo PC 26.12.10 has no bright border line between the #121416 rail and #23262B sidebar.
             ui.vertical_centered(|ui| {
-                // Top: My 48px Avatar (click -> Thông tin tài khoản & Mã QR)
+                // Top: My 44px Avatar (click -> Thông tin tài khoản & Mã QR)
+                let av_sz = 44.0_f32;
                 let initial = account_name
                     .trim()
                     .chars()
@@ -80,34 +81,26 @@ pub fn render_nav_rail(
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_else(|| "Z".to_string());
                 let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+                    ui.allocate_exact_size(egui::vec2(av_sz, av_sz), egui::Sense::click());
                 if let Some(tex) = own_avatar {
-                    let img_rect = egui::Rect::from_center_size(
-                        rect.center(),
-                        egui::vec2(theme::AVATAR_M, theme::AVATAR_M),
-                    );
                     ui.put(
-                        img_rect,
-                        egui::Image::new((tex.id(), img_rect.size()))
-                            .corner_radius(theme::AVATAR_M * 0.5),
+                        rect,
+                        egui::Image::new((tex.id(), rect.size())).corner_radius(av_sz * 0.5),
                     );
                 } else {
-                    ui.painter().circle_filled(
-                        rect.center(),
-                        theme::AVATAR_M * 0.5,
-                        egui::Color32::WHITE,
-                    );
+                    ui.painter()
+                        .circle_filled(rect.center(), av_sz * 0.5, egui::Color32::WHITE);
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         initial,
-                        egui::FontId::proportional(16.0),
+                        egui::FontId::proportional(17.0),
                         p.nav_blue,
                     );
                 }
                 // Only surface an amber warning dot when offline/reconnecting, matching Zalo PC.
                 if !is_online {
-                    let dot_pos = egui::pos2(rect.right() - 6.0, rect.bottom() - 6.0);
+                    let dot_pos = egui::pos2(rect.right() - 5.0, rect.bottom() - 5.0);
                     ui.painter().circle_filled(dot_pos, 5.5, p.nav_rail_bg);
                     ui.painter().circle_filled(dot_pos, 4.0, p.warn);
                 }
@@ -119,6 +112,7 @@ pub fn render_nav_rail(
                 avatar_rect_hit = rect;
                 avatar_menu_anchor = egui::pos2(rect.right() + 12.0, rect.top());
                 if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(format!("{account_name} ({status_label}) — Tài khoản"))
                     .clicked()
                 {
@@ -295,27 +289,15 @@ pub fn render_nav_rail(
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(2.0);
-                            let item = |ui: &mut egui::Ui, label: &str, color: egui::Color32| -> bool {
-                                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                                    ui.add_sized(
-                                        [ui.available_width(), 32.0],
-                                        egui::Button::new(egui::RichText::new(label).color(color))
-                                            .fill(egui::Color32::TRANSPARENT)
-                                            .stroke(egui::Stroke::NONE),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                }).inner
-                            };
-                            if item(ui, "Hồ sơ của bạn", p.text) {
+                            if theme::menu_row(ui, p, Some(Icon::Contacts), "Hồ sơ của bạn", false, false).clicked() {
                                 action = Some(NavRailAction::OpenProfile);
                                 avatar_menu_open = false;
                             }
-                            if item(ui, "Cài đặt", p.text) {
+                            if theme::menu_row(ui, p, Some(Icon::Settings), "Cài đặt", false, false).clicked() {
                                 action = Some(NavRailAction::OpenSettings);
                                 avatar_menu_open = false;
                             }
-                            if item(ui, "Danh sách phím tắt (Ctrl+/)", p.text) {
+                            if theme::menu_row(ui, p, Some(Icon::Info), "Danh sách phím tắt (Ctrl+/)", false, false).clicked() {
                                 action = Some(NavRailAction::OpenShortcuts);
                                 avatar_menu_open = false;
                             }
@@ -327,7 +309,7 @@ pub fn render_nav_rail(
                                 );
                                 for acc in saved_accounts.iter().filter(|a| !a.is_active) {
                                     let lbl = format!("⇄  {}", acc.name);
-                                    if item(ui, &lbl, p.primary) {
+                                    if theme::menu_row(ui, p, None, &lbl, false, false).clicked() {
                                         action = Some(NavRailAction::SwitchAccount(
                                             acc.user_id.clone(),
                                         ));
@@ -335,12 +317,12 @@ pub fn render_nav_rail(
                                     }
                                 }
                             }
-                            if item(ui, "+ Thêm / Đăng nhập tài khoản khác", p.primary) {
+                            if theme::menu_row(ui, p, Some(Icon::UserPlus), "Thêm tài khoản khác", false, false).clicked() {
                                 action = Some(NavRailAction::AddAccountQr);
                                 avatar_menu_open = false;
                             }
                             ui.separator();
-                            if item(ui, "Đăng xuất", p.danger) {
+                            if theme::menu_row(ui, p, None, "Đăng xuất", true, false).clicked() {
                                 action = Some(NavRailAction::Logout);
                                 avatar_menu_open = false;
                             }

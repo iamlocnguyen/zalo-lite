@@ -451,18 +451,24 @@ pub fn render_sidebar(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    let warn_fg = if p.is_dark {
+                                        egui::Color32::from_rgb(0x18, 0x1A, 0x1E)
+                                    } else {
+                                        egui::Color32::WHITE
+                                    };
                                     if ui
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new("Nối lại")
-                                                    .color(egui::Color32::WHITE)
+                                                    .color(warn_fg)
                                                     .small()
                                                     .strong(),
                                             )
                                             .fill(p.warn)
                                             .stroke(egui::Stroke::NONE)
-                                            .corner_radius(6.0),
+                                            .corner_radius(4.0),
                                         )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked()
                                     {
                                         actions.push(SidebarAction::Reconnect);
@@ -673,7 +679,8 @@ pub fn render_sidebar(
             // Official Zalo PC Underline Filter Bar ("Ưu tiên | Khác") OR 4-Tab Global Search Bar
             if !q_trimmed.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     for (idx, lbl) in ["Tất cả", "Liên hệ", "Tin nhắn", "File"].iter().enumerate() {
                         if theme::underline_tab(ui, p, state.global_search_tab == idx, lbl).clicked()
                         {
@@ -682,25 +689,28 @@ pub fn render_sidebar(
                     }
                 });
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (idx, lbl) in [
-                        (0usize, "Mọi lúc"),
-                        (1, "7 ngày"),
-                        (2, "30 ngày"),
-                        (3, "90 ngày"),
-                    ] {
-                        let active = state.global_search_date_range == idx;
-                        let resp = if active {
-                            theme::primary_button(ui, p, lbl)
-                        } else {
-                            theme::ghost_button(ui, p, lbl)
-                        };
-                        if resp.clicked() && !active {
-                            state.global_search_date_range = idx;
-                            force_rerun_global_search = true;
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (idx, lbl) in [
+                            (0usize, "Mọi lúc"),
+                            (1, "7 ngày"),
+                            (2, "30 ngày"),
+                            (3, "90 ngày"),
+                        ] {
+                            let active = state.global_search_date_range == idx;
+                            let resp = if active {
+                                theme::primary_button(ui, p, lbl)
+                            } else {
+                                theme::ghost_button(ui, p, lbl)
+                            };
+                            if resp.clicked() && !active {
+                                state.global_search_date_range = idx;
+                                force_rerun_global_search = true;
+                            }
                         }
-                    }
+                    });
                 });
                 if q_trimmed != state.global_search_last_q || force_rerun_global_search {
                     state.global_search_last_q = q_trimmed.clone();
@@ -719,7 +729,8 @@ pub fn render_sidebar(
                 }
                 let other_unread = state.other_unread;
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let no_label_filters = state.selected_label_ids.is_empty()
                         && state.selected_label_id.is_none()
                         && !state.filter_strangers_only
@@ -812,20 +823,24 @@ pub fn render_sidebar(
                             "Tùy chọn hiển thị, Lưu trữ & Đồng bộ",
                         );
                         egui::Popup::menu(&more_resp).show(|ui| {
+                            ui.set_min_width(210.0);
                             if sctx.priority_other_split {
-                                let unread_lbl = if state.conv_unread_only {
-                                    "✓ Chỉ hiện chưa đọc"
-                                } else {
-                                    "Chỉ hiện chưa đọc"
-                                };
-                                if ui.button(unread_lbl).clicked() {
+                                if theme::menu_check_row(
+                                    ui,
+                                    p,
+                                    state.conv_unread_only,
+                                    None,
+                                    "Chỉ hiện chưa đọc",
+                                )
+                                .clicked()
+                                {
                                     state.conv_unread_only = !state.conv_unread_only;
                                     state.conv_filter = ConvFilter::Priority;
                                     state.stranger_folder_open = false;
                                     ui.close();
                                 }
                             }
-                            if ui.button("Đánh dấu đã đọc").clicked() {
+                            if theme::menu_row(ui, p, Some(Icon::DoubleCheck), "Đánh dấu đã đọc", false, false).clicked() {
                                 actions.push(SidebarAction::MarkAllRead);
                                 ui.close();
                             }
@@ -834,7 +849,7 @@ pub fn render_sidebar(
                             } else {
                                 "Hội thoại đã lưu trữ"
                             };
-                            if ui.button(arch_toggle_lbl).clicked() {
+                            if theme::menu_row(ui, p, Some(Icon::Folder), arch_toggle_lbl, false, false).clicked() {
                                 state.conv_filter = if state.conv_filter == ConvFilter::Archived {
                                     ConvFilter::Priority
                                 } else {
@@ -854,21 +869,21 @@ pub fn render_sidebar(
                                 } else {
                                     "Đồng bộ tất cả tin nhắn (A-Z)"
                                 };
-                                if ui.button(lbl).clicked() {
+                                if theme::menu_row(ui, p, Some(Icon::Cloud), lbl, false, false).clicked() {
                                     actions.push(SidebarAction::SyncAllMessages);
                                     ui.close();
                                 }
                             });
-                            if ui.button("Cập nhật danh bạ & nhóm").clicked() {
+                            if theme::menu_row(ui, p, Some(Icon::Contacts), "Cập nhật danh bạ & nhóm", false, false).clicked() {
                                 actions.push(SidebarAction::SyncContacts);
                                 ui.close();
                             }
-                            if ui.button("Tải lại nhãn Phân loại").clicked() {
+                            if theme::menu_row(ui, p, Some(Icon::Tag), "Tải lại nhãn Phân loại", false, false).clicked() {
                                 actions.push(SidebarAction::ReloadLabels);
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Cài đặt & Giao diện").clicked() {
+                            if theme::menu_row(ui, p, Some(Icon::Settings), "Cài đặt & Giao diện", false, false).clicked() {
                                 actions.push(SidebarAction::OpenSettingsAppearance);
                                 ui.close();
                             }
@@ -903,15 +918,16 @@ pub fn render_sidebar(
                             ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
                             ui.menu_button(
                                 egui::RichText::new(lbl_text)
-                                    .size(14.0)
+                                    .size(13.5)
                                     .color(if active_label_count > 0 {
                                         p.primary
                                     } else {
                                         p.subtext
                                     }),
                                 |ui| {
+                                    ui.set_min_width(205.0);
                                     if active_label_count > 0
-                                        && ui.button("Xóa tất cả bộ lọc").clicked()
+                                        && theme::menu_row(ui, p, Some(Icon::Close), "Xóa tất cả bộ lọc", false, false).clicked()
                                     {
                                         state.conv_unread_only = false;
                                         state.selected_label_id = None;
@@ -919,45 +935,47 @@ pub fn render_sidebar(
                                         state.filter_strangers_only = false;
                                         ui.close();
                                     }
-                                    if ui
-                                        .checkbox(&mut state.conv_unread_only, "Chỉ hiện tin chưa đọc")
-                                        .changed()
+                                    if theme::menu_check_row(
+                                        ui,
+                                        p,
+                                        state.conv_unread_only,
+                                        None,
+                                        "Chỉ hiện tin chưa đọc",
+                                    )
+                                    .clicked()
                                     {
+                                        state.conv_unread_only = !state.conv_unread_only;
                                         state.stranger_folder_open = false;
                                     }
-                                    if ui
-                                        .checkbox(&mut state.filter_strangers_only, "Tin nhắn từ người lạ")
-                                        .changed()
+                                    if theme::menu_check_row(
+                                        ui,
+                                        p,
+                                        state.filter_strangers_only,
+                                        None,
+                                        "Tin nhắn từ người lạ",
+                                    )
+                                    .clicked()
                                     {
+                                        state.filter_strangers_only = !state.filter_strangers_only;
                                         state.conv_filter = ConvFilter::Priority;
                                         state.stranger_folder_open = false;
                                     }
                                     if !sctx.labels.is_empty() {
                                         ui.separator();
                                         for l in sctx.labels {
-                                            let mut checked =
-                                                state.selected_label_ids.contains(&l.id);
+                                            let checked = state.selected_label_ids.contains(&l.id);
                                             let tag_col =
                                                 theme::parse_hex_color(&l.color, p.primary);
-                                            let changed = ui
-                                                .horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                                    let (tr, _) = ui.allocate_exact_size(
-                                                        egui::vec2(12.0, 14.0),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    icons::paint_icon(
-                                                        ui.painter(),
-                                                        tr.center(),
-                                                        11.0,
-                                                        Icon::Tag,
-                                                        tag_col,
-                                                    );
-                                                    ui.checkbox(&mut checked, &l.text).changed()
-                                                })
-                                                .inner;
-                                            if changed {
-                                                if checked {
+                                            if theme::menu_check_row(
+                                                ui,
+                                                p,
+                                                checked,
+                                                Some(tag_col),
+                                                &l.text,
+                                            )
+                                            .clicked()
+                                            {
+                                                if !checked {
                                                     state.selected_label_ids.insert(l.id);
                                                 } else {
                                                     state.selected_label_ids.remove(&l.id);
@@ -973,12 +991,14 @@ pub fn render_sidebar(
                                         }
                                     }
                                     ui.separator();
-                                    if ui.button("Quản lý thẻ phân loại").clicked() {
+                                    if theme::menu_row(ui, p, Some(Icon::Tag), "Quản lý thẻ phân loại", false, false).clicked() {
                                         actions.push(SidebarAction::OpenLabelModal);
                                         ui.close();
                                     }
                                 },
-                            );
+                            )
+                            .response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                         });
                         // Move quick unread filter into the `•••` menu when Priority/Other split is on,
                         // matching Zalo PC 26.12.10's clean `Tất cả/Ưu tiên | ... | Phân loại ▾ | •••` bar.
@@ -1001,12 +1021,14 @@ pub fn render_sidebar(
                     div_y,
                     egui::Stroke::new(1.0_f32, p.border_soft),
                 );
-                ui.add_space(2.0);
             }
 
+            let mut showed_sub_banner = !q_trimmed.is_empty();
             if sctx.hidden_chats_unlocked {
+                showed_sub_banner = true;
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    ui.add_space(8.0);
                     ui.colored_label(
                         p.primary,
                         egui::RichText::new("Đang mở khóa Trò chuyện ẩn")
@@ -1022,8 +1044,10 @@ pub fn render_sidebar(
             }
 
             if state.conv_filter == ConvFilter::Archived {
+                showed_sub_banner = true;
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    ui.add_space(8.0);
                     ui.colored_label(
                         p.primary,
                         egui::RichText::new("Đang xem: Hội thoại đã lưu trữ")
@@ -1037,8 +1061,10 @@ pub fn render_sidebar(
                     });
                 });
             } else if state.stranger_folder_open {
+                showed_sub_banner = true;
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    ui.add_space(8.0);
                     if theme::ghost_button(ui, p, "← Quay lại").clicked() {
                         state.stranger_folder_open = false;
                     }
@@ -1049,16 +1075,16 @@ pub fn render_sidebar(
                 });
             }
 
+            if showed_sub_banner {
+                ui.add_space(2.0);
+                let div_y = ui.cursor().top();
+                ui.painter().hline(
+                    (panel_rect.left())..=(panel_rect.right()),
+                    div_y,
+                    egui::Stroke::new(1.0_f32, p.border_soft),
+                );
+            }
             ui.add_space(2.0);
-            let div_rect = ui.available_rect_before_wrap();
-            ui.painter().line_segment(
-                [
-                    egui::pos2(div_rect.left() - 10.0, div_rect.top()),
-                    egui::pos2(div_rect.right() + 10.0, div_rect.top()),
-                ],
-                egui::Stroke::new(1.0_f32, p.border_soft),
-            );
-            ui.add_space(4.0);
 
             let now_typing = Instant::now();
             let show_sync_footer = sctx.sync_in_flight || sctx.sync_status_text.is_some();
@@ -1129,10 +1155,14 @@ pub fn render_sidebar(
                                     .is_some_and(|pt| s_rect.intersect(ui.clip_rect()).contains(pt))
                                     && ui.is_enabled();
                                 if s_hovered {
-                                    ui.painter().rect_filled(s_rect, 6.0, p.row_hover);
+                                    let full_r = egui::Rect::from_min_max(
+                                        egui::pos2(panel_rect.left(), s_rect.top()),
+                                        egui::pos2(panel_rect.right() - 1.0, s_rect.bottom()),
+                                    );
+                                    ui.painter().rect_filled(full_r, 0.0, p.row_hover);
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                let s_inner = s_rect.shrink2(egui::vec2(8.0, 11.0));
+                                let s_inner = s_rect.shrink2(egui::vec2(8.0, 12.0));
                                 ui.scope_builder(egui::UiBuilder::new().max_rect(s_inner), |ui| {
                                     ui.horizontal(|ui| {
                                         let (av_r, _) = ui.allocate_exact_size(
@@ -1157,7 +1187,7 @@ pub fn render_sidebar(
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| {
                                                 ui.allocate_ui_with_layout(
-                                                    egui::vec2(text_col_w, 21.0),
+                                                    egui::vec2(text_col_w, 22.0),
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
                                                         ui.colored_label(
@@ -1260,12 +1290,13 @@ pub fn render_sidebar(
                                     .is_some_and(|(t, id)| t == c.thread_type && id == c.thread_id);
 
                                 let render_menu = |ui: &mut egui::Ui, actions: &mut Vec<SidebarAction>| {
+                                    ui.set_min_width(205.0);
                                     let pin_lbl = if c.pinned {
                                         "Bỏ ghim hội thoại"
                                     } else {
                                         "Ghim hội thoại"
                                     };
-                                    if ui.button(pin_lbl).clicked() {
+                                    if theme::menu_row(ui, p, Some(Icon::Pin), pin_lbl, false, false).clicked() {
                                         actions.push(SidebarAction::ContextOp {
                                             thread_type: c.thread_type,
                                             thread_id: c.thread_id.clone(),
@@ -1275,7 +1306,7 @@ pub fn render_sidebar(
                                         ui.close();
                                     }
                                     if c.muted {
-                                        if ui.button("Bật thông báo").clicked() {
+                                        if theme::menu_row(ui, p, Some(Icon::VolumeOn), "Bật thông báo", false, false).clicked() {
                                             actions.push(SidebarAction::ToggleMuteDuration(
                                                 c.thread_type,
                                                 c.thread_id.clone(),
@@ -1285,7 +1316,8 @@ pub fn render_sidebar(
                                         }
                                     } else {
                                         ui.menu_button("Tắt thông báo", |ui| {
-                                            if ui.button("Trong 1 giờ").clicked() {
+                                            ui.set_min_width(180.0);
+                                            if theme::menu_row(ui, p, None, "Trong 1 giờ", false, false).clicked() {
                                                 actions.push(SidebarAction::ToggleMuteDuration(
                                                     c.thread_type,
                                                     c.thread_id.clone(),
@@ -1293,7 +1325,7 @@ pub fn render_sidebar(
                                                 ));
                                                 ui.close();
                                             }
-                                            if ui.button("Trong 4 giờ").clicked() {
+                                            if theme::menu_row(ui, p, None, "Trong 4 giờ", false, false).clicked() {
                                                 actions.push(SidebarAction::ToggleMuteDuration(
                                                     c.thread_type,
                                                     c.thread_id.clone(),
@@ -1301,7 +1333,7 @@ pub fn render_sidebar(
                                                 ));
                                                 ui.close();
                                             }
-                                            if ui.button("Đến 8:00 sáng").clicked() {
+                                            if theme::menu_row(ui, p, None, "Đến 8:00 sáng", false, false).clicked() {
                                                 actions.push(SidebarAction::ToggleMuteDuration(
                                                     c.thread_type,
                                                     c.thread_id.clone(),
@@ -1309,7 +1341,7 @@ pub fn render_sidebar(
                                                 ));
                                                 ui.close();
                                             }
-                                            if ui.button("Cho đến khi tôi mở lại").clicked() {
+                                            if theme::menu_row(ui, p, None, "Cho đến khi tôi mở lại", false, false).clicked() {
                                                 actions.push(SidebarAction::ToggleMuteDuration(
                                                     c.thread_type,
                                                     c.thread_id.clone(),
@@ -1319,7 +1351,7 @@ pub fn render_sidebar(
                                             }
                                         });
                                     }
-                                    if ui.button("Đánh dấu chưa đọc").clicked() {
+                                    if theme::menu_row(ui, p, Some(Icon::Chat), "Đánh dấu chưa đọc", false, false).clicked() {
                                         actions.push(SidebarAction::ContextOp {
                                             thread_type: c.thread_type,
                                             thread_id: c.thread_id.clone(),
@@ -1333,7 +1365,7 @@ pub fn render_sidebar(
                                     } else {
                                         "Lưu trữ hội thoại"
                                     };
-                                    if ui.button(arch_lbl).clicked() {
+                                    if theme::menu_row(ui, p, Some(Icon::Folder), arch_lbl, false, false).clicked() {
                                         actions.push(SidebarAction::ContextOp {
                                             thread_type: c.thread_type,
                                             thread_id: c.thread_id.clone(),
@@ -1347,7 +1379,7 @@ pub fn render_sidebar(
                                     } else {
                                         "Ẩn trò chuyện (PIN)"
                                     };
-                                    if ui.button(hide_lbl).clicked() {
+                                    if theme::menu_row(ui, p, Some(Icon::Lock), hide_lbl, false, false).clicked() {
                                         actions.push(SidebarAction::ContextOp {
                                             thread_type: c.thread_type,
                                             thread_id: c.thread_id.clone(),
@@ -1358,11 +1390,20 @@ pub fn render_sidebar(
                                     }
                                     if !sctx.labels.is_empty() {
                                         ui.menu_button("Phân loại", |ui| {
+                                            ui.set_min_width(175.0);
                                             for l in sctx.labels {
                                                 let assigned =
                                                     l.conversations.iter().any(|id| id == &c.thread_id);
-                                                let prefix = if assigned { "✓ " } else { "   " };
-                                                if ui.button(format!("{prefix}{}", l.text)).clicked()
+                                                let tag_col =
+                                                    theme::parse_hex_color(&l.color, p.primary);
+                                                if theme::menu_check_row(
+                                                    ui,
+                                                    p,
+                                                    assigned,
+                                                    Some(tag_col),
+                                                    &l.text,
+                                                )
+                                                .clicked()
                                                 {
                                                     actions.push(SidebarAction::ToggleLabel(
                                                         l.id,
@@ -1375,13 +1416,14 @@ pub fn render_sidebar(
                                     }
                                     if c.thread_type == 0 && !is_cloud {
                                         ui.separator();
-                                        if ui.button("Xem thông tin").clicked() {
+                                        if theme::menu_row(ui, p, Some(Icon::Info), "Xem thông tin", false, false).clicked() {
                                             actions.push(SidebarAction::OpenProfile(
                                                 c.thread_id.clone(),
                                             ));
                                             ui.close();
                                         }
-                                        if !c.is_oa && ui.button("Tạo nhóm với người này").clicked()
+                                        if !c.is_oa
+                                            && theme::menu_row(ui, p, Some(Icon::UsersPlus), "Tạo nhóm với người này", false, false).clicked()
                                         {
                                             actions.push(SidebarAction::CreateGroupWith(
                                                 c.thread_id.clone(),
@@ -1390,13 +1432,7 @@ pub fn render_sidebar(
                                         }
                                     }
                                     ui.separator();
-                                    if ui
-                                        .button(
-                                            egui::RichText::new("Xóa lịch sử trò chuyện")
-                                                .color(p.danger),
-                                        )
-                                        .clicked()
-                                    {
+                                    if theme::menu_row(ui, p, None, "Xóa lịch sử trò chuyện", true, false).clicked() {
                                         actions.push(SidebarAction::ConfirmDeleteChat(
                                             c.thread_type,
                                             c.thread_id.clone(),
@@ -1433,13 +1469,22 @@ pub fn render_sidebar(
                                     } else {
                                         egui::Color32::TRANSPARENT
                                     };
+                                    let row_bg_solid = if bg == egui::Color32::TRANSPARENT {
+                                        p.sidebar
+                                    } else {
+                                        bg
+                                    };
+                                    let full_row_rect = egui::Rect::from_min_max(
+                                        egui::pos2(panel_rect.left(), row_rect.top()),
+                                        egui::pos2(panel_rect.right() - 1.0, row_rect.bottom()),
+                                    );
                                     if bg != egui::Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(row_rect, 6.0, bg);
+                                        ui.painter().rect_filled(full_row_rect, 0.0, bg);
                                     }
                                     if file_drop_hover {
                                         ui.painter().rect_stroke(
-                                            row_rect.shrink(1.0),
-                                            6.0,
+                                            full_row_rect.shrink(1.0),
+                                            0.0,
                                             egui::Stroke::new(2.0_f32, p.primary),
                                             egui::StrokeKind::Inside,
                                         );
@@ -1564,7 +1609,7 @@ pub fn render_sidebar(
                                                                                 Icon::Contacts,
                                                                                 p.muted,
                                                                                 true,
-                                                                                if is_active { p.row_active } else { p.sidebar },
+                                                                                row_bg_solid,
                                                                             );
                                                                         }
                                                                         if c.is_official_account() {

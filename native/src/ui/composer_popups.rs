@@ -640,9 +640,9 @@ pub fn render_composer_popover(
         _ => 336.0_f32,
     };
     let est_h = match state.active {
-        ComposerPopup::Sticker | ComposerPopup::Gif => 304.0_f32,
-        ComposerPopup::More => if is_group { 196.0_f32 } else { 126.0_f32 },
-        _ => 294.0_f32,
+        ComposerPopup::Sticker | ComposerPopup::Gif => 348.0_f32,
+        ComposerPopup::More => if is_group { 216.0_f32 } else { 152.0_f32 },
+        _ => 336.0_f32,
     };
     let anchor_x = match state.active {
         ComposerPopup::More => (toolbar_left_x + 150.0).min(screen.right() - pop_w - 8.0),
@@ -673,36 +673,31 @@ pub fn render_composer_popover(
                 .show(ui, |ui| {
                     ui.set_width(pop_w - 20.0);
                     if state.active == ComposerPopup::More {
-                        let item_btn = |ui: &mut egui::Ui, label: &str| -> bool {
-                            ui.add_sized(
-                                [ui.available_width(), 30.0],
-                                egui::Button::new(egui::RichText::new(label).color(p.text))
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::NONE),
-                            )
-                            .clicked()
-                        };
-                        if is_group && item_btn(ui, "📊  Tạo bình chọn") {
+                        if is_group
+                            && theme::menu_row(ui, p, Some(Icon::Todo), "Tạo bình chọn", false, false).clicked()
+                        {
                             actions.push(ComposerPopupAction::OpenCreatePoll);
                             close_now = true;
                         }
-                        if item_btn(ui, "⏰  Tạo nhắc hẹn") {
+                        if theme::menu_row(ui, p, Some(Icon::Clock), "Tạo nhắc hẹn", false, false).clicked() {
                             actions.push(ComposerPopupAction::OpenCreateReminder);
                             close_now = true;
                         }
-                        if is_group && item_btn(ui, "📝  Tạo ghi chú") {
+                        if is_group
+                            && theme::menu_row(ui, p, Some(Icon::Edit), "Tạo ghi chú", false, false).clicked()
+                        {
                             actions.push(ComposerPopupAction::OpenCreateNote);
                             close_now = true;
                         }
-                        if item_btn(ui, "✅  Giao việc (To-Do)") {
+                        if theme::menu_row(ui, p, Some(Icon::Check), "Giao việc (To-Do)", false, false).clicked() {
                             actions.push(ComposerPopupAction::OpenCreateTodo);
                             close_now = true;
                         }
-                        if item_btn(ui, "📍  Gửi vị trí") {
+                        if theme::menu_row(ui, p, Some(Icon::MapPin), "Gửi vị trí", false, false).clicked() {
                             actions.push(ComposerPopupAction::OpenSendLocation);
                             close_now = true;
                         }
-                        if item_btn(ui, "📁  Gửi thư mục (.zip)") {
+                        if theme::menu_row(ui, p, Some(Icon::Folder), "Gửi thư mục (.zip)", false, false).clicked() {
                             actions.push(ComposerPopupAction::OpenSendFolder);
                             close_now = true;
                         }
@@ -878,7 +873,10 @@ pub fn render_composer_popover(
                                     });
                                 });
                             } else {
-                                egui::ScrollArea::vertical().max_height(175.0).show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("emoji_search_scroll")
+                                    .max_height(175.0)
+                                    .show(ui, |ui| {
                                     let q_folded = theme::fold_vietnamese_ascii(&q);
                                     let mut any = false;
                                     ui.horizontal_wrapped(|ui| {
@@ -1138,7 +1136,10 @@ pub fn render_composer_popover(
                                 }
                             }
                             ui.add_space(6.0);
-                            egui::ScrollArea::vertical().max_height(175.0).show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("sticker_grid_scroll")
+                                .max_height(175.0)
+                                .show(ui, |ui| {
                                 if !state.recent_stickers.is_empty() {
                                     ui.colored_label(
                                         p.muted,
@@ -1302,7 +1303,10 @@ pub fn render_composer_popover(
                                 actions.push(ComposerPopupAction::SearchGifs(q));
                             }
                             ui.add_space(6.0);
-                            egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("gif_grid_scroll")
+                                .max_height(190.0)
+                                .show(ui, |ui| {
                                 if state.gif_loading {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
@@ -1432,15 +1436,8 @@ pub fn render_drag_drop_overlay(ctx: &egui::Context, p: &ThemePalette, can_send:
 fn emoji_cell_button(ui: &mut egui::Ui, em: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            6.0,
-            if ui.visuals().dark_mode {
-                egui::Color32::from_rgb(0x2C, 0x32, 0x3A)
-            } else {
-                egui::Color32::from_rgb(0xEB, 0xEC, 0xF0)
-            },
-        );
+        ui.painter()
+            .rect_filled(rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
     crate::ui::color_emoji::paint_emoji_at(ui, rect, em, 20.0, ui.visuals().text_color());
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()

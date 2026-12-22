@@ -108,12 +108,28 @@ pub fn paint_zalo_badge(painter: &egui::Painter, center: egui::Pos2, size: f32) 
         egui::Stroke::NONE,
     ));
     painter.text(
-        b_rect.center(),
+        b_rect.center() + egui::vec2(0.0, size * 0.01),
         egui::Align2::CENTER_CENTER,
         "Zalo",
-        egui::FontId::proportional((size * 0.26).max(6.5)),
+        egui::FontId::proportional((size * 0.27).max(5.5)),
         bg,
     );
+}
+
+fn arc_points(
+    center: egui::Pos2,
+    radius: f32,
+    start_rad: f32,
+    end_rad: f32,
+    steps: usize,
+) -> Vec<egui::Pos2> {
+    (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = start_rad + (end_rad - start_rad) * t;
+            center + egui::vec2(a.cos() * radius, a.sin() * radius)
+        })
+        .collect()
 }
 
 /// Paints a vector icon with optional solid filled active state (using `cutout` for inner details).
@@ -158,44 +174,73 @@ pub fn paint_icon_ex(
             }
         }
         Icon::Contacts => {
+            let shoulder_arc = arc_points(
+                p(-1.5, 6.2),
+                4.3 * s,
+                std::f32::consts::PI * 1.12,
+                std::f32::consts::PI * 1.88,
+                10,
+            );
+            let side_arc = arc_points(
+                p(3.6, 5.4),
+                3.1 * s,
+                std::f32::consts::PI * 1.50,
+                std::f32::consts::PI * 1.94,
+                6,
+            );
             if filled {
-                painter.circle_filled(p(-1.4, -2.5), 2.8 * s, color);
-                painter.add(egui::Shape::convex_polygon(
-                    vec![p(-6.2, 5.4), p(-4.6, 2.0), p(1.8, 2.0), p(3.4, 5.4)],
-                    color,
-                    egui::Stroke::NONE,
-                ));
-                painter.circle_filled(p(3.8, -1.8), 1.9 * s, color);
-                painter.line_segment([p(3.8, 2.2), p(6.4, 5.2)], stroke);
+                painter.circle_filled(p(-1.5, -2.5), 2.7 * s, color);
+                let mut body = shoulder_arc;
+                body.push(p(2.5, 5.4));
+                body.push(p(-5.5, 5.4));
+                painter.add(egui::Shape::convex_polygon(body, color, egui::Stroke::NONE));
+                painter.circle_filled(p(3.6, -1.8), 1.9 * s, color);
+                let mut side = side_arc;
+                side.push(p(6.4, 5.2));
+                side.push(p(3.6, 5.2));
+                painter.add(egui::Shape::convex_polygon(side, color, egui::Stroke::NONE));
             } else {
-                painter.circle_stroke(p(-1.5, -2.5), 2.7 * s, stroke);
-                painter.line_segment([p(-6.0, 5.5), p(-4.8, 2.8)], stroke);
-                painter.line_segment([p(-4.8, 2.8), p(1.8, 2.8)], stroke);
-                painter.line_segment([p(1.8, 2.8), p(3.0, 5.5)], stroke);
-                painter.circle_stroke(p(3.6, -1.8), 1.9 * s, stroke);
-                painter.line_segment([p(3.8, 2.4), p(6.4, 5.2)], stroke);
+                painter.circle_stroke(p(-1.5, -2.5), 2.6 * s, stroke);
+                painter.add(egui::Shape::line(shoulder_arc, stroke));
+                painter.circle_stroke(p(3.6, -1.8), 1.85 * s, stroke);
+                painter.add(egui::Shape::line(side_arc, stroke));
             }
         }
         Icon::Cloud => {
             if filled {
                 painter.circle_filled(p(-2.8, 1.0), 2.7 * s, color);
-                painter.circle_filled(p(0.4, -1.2), 3.6 * s, color);
-                painter.circle_filled(p(3.6, 1.1), 2.6 * s, color);
+                painter.circle_filled(p(0.3, -1.2), 3.6 * s, color);
+                painter.circle_filled(p(3.5, 1.1), 2.6 * s, color);
                 painter.rect_filled(
-                    egui::Rect::from_min_max(p(-3.0, 0.2), p(3.8, 3.7)),
+                    egui::Rect::from_min_max(p(-2.9, 0.2), p(3.6, 3.7)),
                     1.0 * s,
                     color,
                 );
             } else {
-                painter.line_segment([p(-3.6, 3.3), p(3.8, 3.3)], stroke);
-                painter.line_segment([p(-3.6, 3.3), p(-5.2, 1.8)], stroke);
-                painter.line_segment([p(-5.2, 1.8), p(-4.6, -0.4)], stroke);
-                painter.line_segment([p(-4.6, -0.4), p(-2.2, -0.8)], stroke);
-                painter.line_segment([p(-2.2, -0.8), p(0.2, -3.6)], stroke);
-                painter.line_segment([p(0.2, -3.6), p(3.2, -2.2)], stroke);
-                painter.line_segment([p(3.2, -2.2), p(3.8, -0.2)], stroke);
-                painter.line_segment([p(3.8, -0.2), p(5.6, 1.2)], stroke);
-                painter.line_segment([p(5.6, 1.2), p(3.8, 3.3)], stroke);
+                let mut pts = Vec::with_capacity(24);
+                // Smooth left lobe -> top dome -> right lobe -> flat base
+                pts.extend(arc_points(
+                    p(-2.9, 1.1),
+                    2.4 * s,
+                    std::f32::consts::FRAC_PI_2,
+                    std::f32::consts::PI * 1.48,
+                    7,
+                ));
+                pts.extend(arc_points(
+                    p(0.2, -1.1),
+                    3.25 * s,
+                    std::f32::consts::PI * 1.05,
+                    std::f32::consts::PI * 1.92,
+                    9,
+                ));
+                pts.extend(arc_points(
+                    p(3.4, 1.2),
+                    2.3 * s,
+                    std::f32::consts::PI * 1.52,
+                    std::f32::consts::PI * 2.50,
+                    7,
+                ));
+                painter.add(egui::Shape::closed_line(pts, stroke));
             }
         }
         Icon::QuickMsg => {
@@ -299,8 +344,14 @@ pub fn paint_icon_ex(
             painter.circle_stroke(center, 6.0 * s, stroke);
             painter.circle_filled(p(-2.1, -1.4), 0.9 * s, color);
             painter.circle_filled(p(2.1, -1.4), 0.9 * s, color);
-            painter.line_segment([p(-2.6, 1.5), p(0.0, 3.0)], stroke);
-            painter.line_segment([p(0.0, 3.0), p(2.6, 1.5)], stroke);
+            let smile = arc_points(
+                p(0.0, 0.2),
+                3.0 * s,
+                std::f32::consts::PI * 0.16,
+                std::f32::consts::PI * 0.84,
+                8,
+            );
+            painter.add(egui::Shape::line(smile, stroke));
         }
         Icon::Sticker => {
             // Rounded square sticker with folded bottom-right corner
@@ -388,18 +439,29 @@ pub fn paint_icon_ex(
             painter.line_segment([p(4.2, -4.2), p(-4.2, 4.2)], stroke);
         }
         Icon::UserPlus => {
-            painter.circle_stroke(p(-1.5, -2.5), 2.8 * s, stroke);
-            painter.line_segment([p(-5.8, 5.2), p(-4.4, 2.2)], stroke);
-            painter.line_segment([p(-4.4, 2.2), p(1.4, 2.2)], stroke);
-            painter.line_segment([p(1.4, 2.2), p(2.8, 5.2)], stroke);
+            painter.circle_stroke(p(-1.5, -2.5), 2.7 * s, stroke);
+            let shoulders = arc_points(
+                p(-1.5, 6.2),
+                4.3 * s,
+                std::f32::consts::PI * 1.12,
+                std::f32::consts::PI * 1.88,
+                10,
+            );
+            painter.add(egui::Shape::line(shoulders, stroke));
             painter.line_segment([p(4.6, -2.2), p(4.6, 2.2)], stroke);
             painter.line_segment([p(2.4, 0.0), p(6.8, 0.0)], stroke);
         }
         Icon::UsersPlus => {
-            painter.circle_stroke(p(-2.4, -2.4), 2.4 * s, stroke);
-            painter.line_segment([p(-6.2, 4.8), p(-4.8, 2.0)], stroke);
-            painter.line_segment([p(-4.8, 2.0), p(0.2, 2.0)], stroke);
-            painter.circle_stroke(p(2.6, -2.0), 1.8 * s, stroke);
+            painter.circle_stroke(p(-2.3, -2.4), 2.35 * s, stroke);
+            let shoulders = arc_points(
+                p(-2.3, 5.8),
+                3.9 * s,
+                std::f32::consts::PI * 1.12,
+                std::f32::consts::PI * 1.88,
+                9,
+            );
+            painter.add(egui::Shape::line(shoulders, stroke));
+            painter.circle_stroke(p(2.6, -2.0), 1.75 * s, stroke);
             painter.line_segment([p(4.6, 1.0), p(4.6, 5.0)], stroke);
             painter.line_segment([p(2.6, 3.0), p(6.6, 3.0)], stroke);
         }
@@ -505,17 +567,25 @@ pub fn paint_icon_ex(
             painter.line_segment([p(1.8, -5.0), p(1.8, 5.0)], stroke);
         }
         Icon::Stranger => {
-            painter.circle_stroke(p(-1.4, -2.2), 2.6 * s, stroke);
-            painter.line_segment([p(-5.6, 5.0), p(-4.4, 2.2)], stroke);
-            painter.line_segment([p(-4.4, 2.2), p(1.6, 2.2)], stroke);
-            painter.line_segment([p(1.6, 2.2), p(2.8, 5.0)], stroke);
-            painter.text(
-                p(4.4, -1.6),
-                egui::Align2::CENTER_CENTER,
-                "?",
-                egui::FontId::proportional(7.5 * s),
-                color,
+            painter.circle_stroke(p(-1.4, -2.2), 2.55 * s, stroke);
+            let shoulders = arc_points(
+                p(-1.4, 6.2),
+                4.1 * s,
+                std::f32::consts::PI * 1.12,
+                std::f32::consts::PI * 1.88,
+                10,
             );
+            painter.add(egui::Shape::line(shoulders, stroke));
+            let q_arc = arc_points(
+                p(4.4, -2.6),
+                1.4 * s,
+                std::f32::consts::PI * 1.05,
+                std::f32::consts::PI * 2.35,
+                7,
+            );
+            painter.add(egui::Shape::line(q_arc, stroke));
+            painter.line_segment([p(4.4, -1.2), p(4.4, -0.3)], stroke);
+            painter.circle_filled(p(4.4, 1.2), 0.75 * s, color);
         }
         Icon::WinMinimize => {
             painter.line_segment([p(-5.0, 0.0), p(5.0, 0.0)], stroke);
@@ -640,35 +710,45 @@ pub fn paint_icon_ex(
         }
         Icon::Lock => {
             painter.rect_stroke(
-                egui::Rect::from_min_max(p(-4.5, -0.5), p(4.5, 5.5)),
-                2.0,
+                egui::Rect::from_min_max(p(-4.6, -0.5), p(4.6, 5.5)),
+                1.8 * s,
                 stroke,
-                egui::StrokeKind::Inside,
+                egui::StrokeKind::Middle,
             );
-            painter.line_segment([p(-2.6, -0.5), p(-2.6, -3.2)], stroke);
-            painter.line_segment([p(-2.6, -3.2), p(0.0, -4.8)], stroke);
-            painter.line_segment([p(0.0, -4.8), p(2.6, -3.2)], stroke);
-            painter.line_segment([p(2.6, -3.2), p(2.6, -0.5)], stroke);
+            let shackle = arc_points(
+                p(0.0, -2.5),
+                2.5 * s,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                9,
+            );
+            painter.add(egui::Shape::line(shackle, stroke));
+            painter.line_segment([p(-2.5, -2.5), p(-2.5, -0.5)], stroke);
+            painter.line_segment([p(2.5, -2.5), p(2.5, -0.5)], stroke);
         }
         Icon::RotateLeft => {
-            painter.line_segment([p(-4.5, -1.0), p(-2.0, -4.5)], stroke);
-            painter.line_segment([p(-2.0, -4.5), p(3.0, -4.5)], stroke);
-            painter.line_segment([p(3.0, -4.5), p(5.0, -1.0)], stroke);
-            painter.line_segment([p(5.0, -1.0), p(4.5, 3.5)], stroke);
-            painter.line_segment([p(4.5, 3.5), p(0.0, 5.0)], stroke);
-            painter.line_segment([p(0.0, 5.0), p(-4.0, 3.5)], stroke);
-            painter.line_segment([p(-4.5, -1.0), p(-6.2, -3.2)], stroke);
-            painter.line_segment([p(-4.5, -1.0), p(-1.8, -1.2)], stroke);
+            let arc = arc_points(
+                center,
+                4.6 * s,
+                std::f32::consts::PI * 1.18,
+                std::f32::consts::PI * 2.78,
+                14,
+            );
+            painter.add(egui::Shape::line(arc, stroke));
+            painter.line_segment([p(-4.0, -2.4), p(-5.6, -5.0)], stroke);
+            painter.line_segment([p(-4.0, -2.4), p(-1.4, -2.8)], stroke);
         }
         Icon::RotateRight => {
-            painter.line_segment([p(4.5, -1.0), p(2.0, -4.5)], stroke);
-            painter.line_segment([p(2.0, -4.5), p(-3.0, -4.5)], stroke);
-            painter.line_segment([p(-3.0, -4.5), p(-5.0, -1.0)], stroke);
-            painter.line_segment([p(-5.0, -1.0), p(-4.5, 3.5)], stroke);
-            painter.line_segment([p(-4.5, 3.5), p(0.0, 5.0)], stroke);
-            painter.line_segment([p(0.0, 5.0), p(4.0, 3.5)], stroke);
-            painter.line_segment([p(4.5, -1.0), p(6.2, -3.2)], stroke);
-            painter.line_segment([p(4.5, -1.0), p(1.8, -1.2)], stroke);
+            let arc = arc_points(
+                center,
+                4.6 * s,
+                std::f32::consts::PI * 0.22,
+                std::f32::consts::PI * 1.82,
+                14,
+            );
+            painter.add(egui::Shape::line(arc, stroke));
+            painter.line_segment([p(4.0, -2.4), p(5.6, -5.0)], stroke);
+            painter.line_segment([p(4.0, -2.4), p(1.4, -2.8)], stroke);
         }
     }
 }
@@ -686,6 +766,7 @@ pub fn icon_button(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(box_size, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let bg = if active {
         p.primary_soft
     } else if resp.hovered() {
