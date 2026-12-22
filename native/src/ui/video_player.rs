@@ -422,6 +422,8 @@ pub fn render_video_player_modal(
         format!("Video — {}", state.file_name.trim())
     };
 
+    let dp = &theme::ZALO_DARK;
+    let _ = p;
     egui::Window::new(title)
         .id(egui::Id::new("zalo_video_player_modal"))
         .open(&mut open)
@@ -429,33 +431,36 @@ pub fn render_video_player_modal(
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(theme::modal_window_frame(ctx, p))
-        .default_size([720.0, 520.0])
+        .frame(theme::modal_window_frame(ctx, dp).fill(egui::Color32::from_rgb(20, 24, 31)))
+        .default_size([740.0, 520.0])
         .show(ctx, |ui| {
-            let canvas_h = (ui.available_height() - 62.0).max(200.0);
+            let canvas_h = (ui.available_height() - 56.0).max(200.0);
             let canvas_w = ui.available_width().max(320.0);
             let (canvas_rect, _) =
                 ui.allocate_exact_size(egui::vec2(canvas_w, canvas_h), egui::Sense::hover());
             ui.painter()
-                .rect_filled(canvas_rect, 8.0, egui::Color32::from_rgb(12, 16, 22));
+                .rect_filled(canvas_rect, 8.0, egui::Color32::from_rgb(10, 12, 16));
 
             if state.loading {
-                ui.put(
-                    canvas_rect,
-                    egui::Label::new(
-                        egui::RichText::new("Đang tải video từ máy chủ Zalo...")
-                            .color(egui::Color32::WHITE),
-                    ),
-                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.colored_label(
+                                dp.text,
+                                "Đang tải video từ máy chủ Zalo...",
+                            );
+                        });
+                    });
+                });
             } else if let Some(ref err) = state.error {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
-                            // Always-dark video canvas needs the dark-palette danger red for readable contrast.
-                            ui.colored_label(theme::ZALO_DARK.danger, err);
+                            ui.colored_label(dp.danger, err);
                             ui.add_space(8.0);
                             if state.url.starts_with("https://")
-                                && theme::secondary_button(ui, p, "Mở bằng trình duyệt").clicked()
+                                && theme::secondary_button(ui, dp, "Mở bằng trình duyệt").clicked()
                             {
                                 actions.push(VideoPlayerAction::OpenExternal(state.url.clone()));
                             }
@@ -476,7 +481,7 @@ pub fn render_video_player_modal(
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
                             ui.colored_label(
-                                egui::Color32::from_rgb(180, 190, 205),
+                                dp.subtext,
                                 if cfg!(windows) {
                                     "Đang giải mã khung hình video..."
                                 } else {
@@ -485,7 +490,7 @@ pub fn render_video_player_modal(
                             );
                             if !cfg!(windows) && state.url.starts_with("https://") {
                                 ui.add_space(8.0);
-                                if theme::secondary_button(ui, p, "Mở bằng trình duyệt").clicked() {
+                                if theme::secondary_button(ui, dp, "Mở bằng trình duyệt").clicked() {
                                     actions.push(VideoPlayerAction::OpenExternal(state.url.clone()));
                                 }
                             }
@@ -498,11 +503,11 @@ pub fn render_video_player_modal(
             ui.horizontal(|ui| {
                 if icons::icon_button(
                     ui,
-                    p,
+                    dp,
                     if state.playing { Icon::Pause } else { Icon::Play },
                     16.0,
                     egui::vec2(32.0, 32.0),
-                    p.text,
+                    dp.text,
                     false,
                     if state.playing {
                         "Tạm dừng (Space)"
@@ -543,7 +548,7 @@ pub fn render_video_player_modal(
 
                 if icons::icon_button(
                     ui,
-                    p,
+                    dp,
                     if state.muted {
                         Icon::VolumeOff
                     } else {
@@ -551,7 +556,7 @@ pub fn render_video_player_modal(
                     },
                     16.0,
                     egui::vec2(32.0, 32.0),
-                    p.subtext,
+                    dp.subtext,
                     state.muted,
                     if state.muted { "Bật tiếng" } else { "Tắt tiếng" },
                 )
@@ -569,18 +574,43 @@ pub fn render_video_player_modal(
                         format_mm_ss(state.duration_ms)
                     ))
                     .small()
-                    .color(p.subtext),
+                    .color(dp.subtext),
                 );
 
-                let slider_w = (ui.available_width() - 140.0).max(80.0);
-                let slider_resp = ui.add_sized(
-                    [slider_w, 22.0],
-                    egui::Slider::new(&mut state.seek_slider_ms, 0.0..=max_ms)
-                        .show_value(false),
+                let save_reserve = if state.url.starts_with("https://") {
+                    108.0
+                } else {
+                    12.0
+                };
+                let bar_w = (ui.available_width() - save_reserve).max(80.0);
+                let (bar_rect, bar_resp) = ui.allocate_exact_size(
+                    egui::vec2(bar_w, 22.0),
+                    egui::Sense::click_and_drag(),
                 );
-                state.dragging_seek = slider_resp.dragged();
-                let commit_seek =
-                    slider_resp.drag_stopped() || (slider_resp.changed() && !slider_resp.dragged());
+                let bar_resp = bar_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                state.dragging_seek = bar_resp.dragged();
+                let frac = (state.seek_slider_ms / max_ms).clamp(0.0, 1.0) as f32;
+                let track = egui::Rect::from_center_size(bar_rect.center(), egui::vec2(bar_w, 4.0));
+                ui.painter().rect_filled(track, 2.0, dp.border);
+                let filled = egui::Rect::from_min_max(
+                    track.min,
+                    egui::pos2(track.left() + bar_w * frac, track.max.y),
+                );
+                ui.painter().rect_filled(filled, 2.0, dp.nav_blue);
+                let thumb_x = track.left() + bar_w * frac;
+                let thumb_r = if bar_resp.hovered() || bar_resp.dragged() { 7.0 } else { 5.5 };
+                ui.painter().circle_filled(
+                    egui::pos2(thumb_x, track.center().y),
+                    thumb_r,
+                    egui::Color32::WHITE,
+                );
+                if bar_resp.dragged() || bar_resp.clicked() {
+                    if let Some(pos) = bar_resp.interact_pointer_pos() {
+                        let new_frac = ((pos.x - track.left()) / bar_w).clamp(0.0, 1.0) as f64;
+                        state.seek_slider_ms = new_frac * max_ms;
+                    }
+                }
+                let commit_seek = bar_resp.drag_stopped() || bar_resp.clicked();
                 if commit_seek {
                     let target = state.seek_slider_ms.max(0.0) as u64;
                     state.position_ms = target;
@@ -595,7 +625,7 @@ pub fn render_video_player_modal(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if state.url.starts_with("https://")
-                        && theme::secondary_button(ui, p, "Lưu video").clicked()
+                        && theme::secondary_button(ui, dp, "Lưu video").clicked()
                     {
                         let fname = if state.file_name.trim().is_empty() {
                             format!("video_{}.mp4", state.msg_id)

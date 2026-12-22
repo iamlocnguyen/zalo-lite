@@ -80,15 +80,14 @@ pub fn render_contacts_workspace(
     let mut actions = Vec::new();
     let mut queued_avatars: HashSet<String> = HashSet::new();
 
-    // Left sub-navigation matching official Zalo PC Contacts sidebar (304px)
-    egui::SidePanel::left("contacts_sidebar")
+    // Left sub-navigation matching official Zalo PC Contacts sidebar (344px)
+    let csb_resp = egui::SidePanel::left("contacts_sidebar")
         .exact_width(theme::SIDEBAR_W)
         .resizable(false)
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
                 .fill(p.sidebar)
-                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
                 .inner_margin(egui::Margin {
                     left: 12,
                     right: 12,
@@ -161,6 +160,7 @@ pub fn render_contacts_workspace(
                     egui::vec2(ui.available_width(), theme::CONTACTS_ITEM_H),
                     egui::Sense::click(),
                 );
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let bg = if selected {
                     p.row_active
                 } else if resp.hovered() {
@@ -213,6 +213,9 @@ pub fn render_contacts_workspace(
                     );
                 }
                 if resp.clicked() {
+                    if state.tab != tab {
+                        state.search.clear();
+                    }
                     state.tab = tab;
                     match tab {
                         ContactsTab::Friends => actions.push(ContactsAction::RefreshOnline),
@@ -227,6 +230,16 @@ pub fn render_contacts_workspace(
                 ui.add_space(2.0);
             }
         });
+    let csb_rect = csb_resp.response.rect;
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("contacts_sidebar_border"),
+    ))
+    .vline(
+        csb_rect.right(),
+        csb_rect.y_range(),
+        egui::Stroke::new(1.0_f32, p.border_soft),
+    );
 
     // Central panel displaying the 68px official Zalo header bar + active Contacts tab
     egui::CentralPanel::default()
@@ -538,48 +551,48 @@ fn render_friends_tab(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let disp_menu = disp.clone().into_owned();
-                                        let more = ui.menu_button(
-                                            egui::RichText::new("•••")
-                                                .color(p.subtext)
-                                                .size(14.0),
-                                            |ui| {
-                                                if ui.button("Xem hồ sơ").clicked() {
-                                                    actions.push(ContactsAction::ViewUserProfile(
-                                                        f.thread_id.clone(),
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                if ui.button("Nhắn tin").clicked() {
-                                                    actions.push(ContactsAction::OpenConversation(
-                                                        0,
-                                                        f.thread_id.clone(),
-                                                        disp_menu.clone(),
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                if ui.button("Chặn người này").clicked() {
-                                                    actions.push(ContactsAction::SetBlockUser(
-                                                        f.thread_id.clone(),
-                                                        true,
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                ui.separator();
-                                                if ui
-                                                    .button(
-                                                        egui::RichText::new("Hủy kết bạn")
-                                                            .color(p.danger),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    actions.push(ContactsAction::RemoveFriend(
-                                                        f.thread_id.clone(),
-                                                    ));
-                                                    ui.close();
-                                                }
-                                            },
+                                        let more = icons::icon_button(
+                                            ui,
+                                            p,
+                                            Icon::More,
+                                            15.0,
+                                            egui::vec2(28.0, 28.0),
+                                            p.subtext,
+                                            false,
+                                            "Tùy chọn bạn bè",
                                         );
-                                        if more.response.clicked() || more.response.hovered() {
+                                        egui::Popup::menu(&more).show(|ui| {
+                                            ui.set_min_width(175.0);
+                                            if theme::menu_row(ui, p, Some(Icon::Info), "Xem hồ sơ", false, false).clicked() {
+                                                actions.push(ContactsAction::ViewUserProfile(
+                                                    f.thread_id.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                            if theme::menu_row(ui, p, Some(Icon::Chat), "Nhắn tin", false, false).clicked() {
+                                                actions.push(ContactsAction::OpenConversation(
+                                                    0,
+                                                    f.thread_id.clone(),
+                                                    disp_menu.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                            if theme::menu_row(ui, p, Some(Icon::AlertCircle), "Chặn người này", false, false).clicked() {
+                                                actions.push(ContactsAction::SetBlockUser(
+                                                    f.thread_id.clone(),
+                                                    true,
+                                                ));
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if theme::menu_row(ui, p, None, "Hủy kết bạn", true, false).clicked() {
+                                                actions.push(ContactsAction::RemoveFriend(
+                                                    f.thread_id.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                        });
+                                        if more.clicked() || more.hovered() {
                                             menu_open_click = true;
                                         }
                                     },
@@ -783,26 +796,32 @@ fn render_groups_tab(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let disp_menu = disp.clone().into_owned();
-                                        let more = ui.menu_button(
-                                            egui::RichText::new("•••")
-                                                .color(p.subtext)
-                                                .size(14.0),
-                                            |ui| {
-                                                if ui.button("Mở trò chuyện").clicked() {
-                                                    actions.push(ContactsAction::OpenConversation(
-                                                        1,
-                                                        g.thread_id.clone(),
-                                                        disp_menu.clone(),
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                if ui.button("Sao chép ID nhóm").clicked() {
-                                                    ui.ctx().copy_text(g.thread_id.clone());
-                                                    ui.close();
-                                                }
-                                            },
+                                        let more = icons::icon_button(
+                                            ui,
+                                            p,
+                                            Icon::More,
+                                            15.0,
+                                            egui::vec2(28.0, 28.0),
+                                            p.subtext,
+                                            false,
+                                            "Tùy chọn nhóm",
                                         );
-                                        if more.response.clicked() || more.response.hovered() {
+                                        egui::Popup::menu(&more).show(|ui| {
+                                            ui.set_min_width(175.0);
+                                            if theme::menu_row(ui, p, Some(Icon::Chat), "Mở trò chuyện", false, false).clicked() {
+                                                actions.push(ContactsAction::OpenConversation(
+                                                    1,
+                                                    g.thread_id.clone(),
+                                                    disp_menu.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                            if theme::menu_row(ui, p, Some(Icon::Link), "Sao chép ID nhóm", false, false).clicked() {
+                                                ui.ctx().copy_text(g.thread_id.clone());
+                                                ui.close();
+                                            }
+                                        });
+                                        if more.clicked() || more.hovered() {
                                             menu_open_click = true;
                                         }
                                     },
@@ -854,38 +873,71 @@ fn render_oa_tab(
                 || o.thread_id.contains(&q)
         });
     }
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new(format!("Tài khoản Official Account ({})", oas.len()))
+            egui::RichText::new(format!("Official Account ({})", oas.len()))
                 .strong()
-                .size(16.5)
+                .size(14.5)
                 .color(p.text),
         );
-        ui.add_space(8.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut state.search)
-                .hint_text("Tìm Official Account...")
-                .desired_width(220.0),
-        );
-        if !state.search.is_empty() && theme::ghost_button(ui, p, "×").clicked() {
-            state.search.clear();
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::Frame::NONE
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                .corner_radius(5.0)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_width(220.0);
+                    ui.horizontal(|ui| {
+                        let (sr, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        icons::paint_icon(ui.painter(), sr.center(), 13.0, Icon::Search, p.muted);
+                        let clear_w = if state.search.is_empty() { 0.0 } else { 22.0 };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.search)
+                                .frame(false)
+                                .hint_text("Tìm Official Account...")
+                                .desired_width((ui.available_width() - clear_w).max(80.0)),
+                        );
+                        if !state.search.is_empty()
+                            && icons::icon_button(
+                                ui,
+                                p,
+                                Icon::Close,
+                                11.0,
+                                egui::vec2(18.0, 18.0),
+                                p.muted,
+                                false,
+                                "Xóa tìm kiếm",
+                            )
+                            .clicked()
+                        {
+                            state.search.clear();
+                        }
+                    });
+                });
+        });
     });
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
+    ui.add_space(10.0);
 
     egui::ScrollArea::vertical()
         .id_salt("contacts_oa_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             if oas.is_empty() {
-                ui.colored_label(p.muted, "Chưa có tài khoản Official Account (OA) nào.");
+                ui.vertical_centered(|ui| {
+                    ui.add_space(56.0);
+                    let (er, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                    ui.painter().circle_filled(er.center(), 24.0, p.elevated);
+                    icons::paint_icon(ui.painter(), er.center(), 22.0, Icon::Important, p.muted);
+                    ui.add_space(10.0);
+                    ui.colored_label(p.muted, "Chưa có tài khoản Official Account (OA) nào.");
+                });
                 return;
             }
             for oa in oas {
                 let disp = oa.display_name(own_id);
                 theme::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let av_tex = queue_avatar_if_missing(
                             &oa.avatar_url,
@@ -894,7 +946,7 @@ fn render_oa_tab(
                             actions,
                         );
                         theme::draw_avatar_ex(ui, p, &disp, 44.0, false, false, av_tex, None);
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 theme::badge_pill(ui, "OA", p.primary);
@@ -927,7 +979,7 @@ fn render_oa_tab(
                         });
                     });
                 });
-                ui.add_space(5.0);
+                ui.add_space(6.0);
             }
         });
 }
@@ -951,166 +1003,297 @@ fn render_requests_tab(
 ) {
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Lời mời kết bạn")
-                .strong()
-                .size(16.5)
-                .color(p.text),
+            egui::RichText::new(format!(
+                "Lời mời đã nhận ({})",
+                state.incoming_requests.len()
+            ))
+            .strong()
+            .size(14.5)
+            .color(p.text),
         );
-        if theme::secondary_button(ui, p, "Tải lại").clicked() {
-            actions.push(ContactsAction::RefreshRecommendations);
-            actions.push(ContactsAction::RefreshSentRequests);
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::secondary_button(ui, p, "Tải lại").clicked() {
+                actions.push(ContactsAction::RefreshRecommendations);
+                actions.push(ContactsAction::RefreshSentRequests);
+            }
+        });
     });
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
     egui::ScrollArea::vertical()
         .id_salt("contacts_requests_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(format!(
-                "Lời mời đã nhận ({})",
-            state.incoming_requests.len()
-        )).strong());
-        ui.add_space(4.0);
-        if state.incoming_requests.is_empty() {
-            ui.colored_label(p.muted, "Không có lời mời kết bạn mới.");
-        }
-        for req in &state.incoming_requests {
-            theme::card_frame(p).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let av_url = lookup_conv_avatar(conversations, 0, &req.user_id);
-                    let av_tex = queue_avatar_if_missing(
-                        av_url,
-                        avatar_cache,
-                        queued_avatars,
-                        actions,
-                    );
-                    theme::draw_avatar_ex(
-                        ui,
-                        p,
-                        &req.display_name,
-                        44.0,
-                        false,
-                        false,
-                        av_tex,
-                        None,
-                    );
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&req.display_name).strong());
-                        if !req.message.is_empty() {
-                            ui.colored_label(
-                                p.subtext,
-                                egui::RichText::new(&req.message).small(),
-                            );
-                        }
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::secondary_button(ui, p, "Từ chối").clicked() {
-                            actions.push(ContactsAction::RejectFriend(req.user_id.clone()));
-                        }
-                        if theme::primary_button(ui, p, "Đồng ý").clicked() {
-                            actions.push(ContactsAction::AcceptFriend(req.user_id.clone()));
-                        }
-                    });
-                });
-            });
-            ui.add_space(5.0);
-        }
+            let total_w = ui.available_width();
+            let cols = if total_w >= 860.0 {
+                3usize
+            } else if total_w >= 540.0 {
+                2usize
+            } else {
+                1usize
+            };
+            let gap = 10.0_f32;
+            let card_w = ((total_w - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
 
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new(format!(
-            "Lời mời đã gửi ({})",
-            state.sent_requests.len()
-        )).strong());
-        ui.add_space(4.0);
-        if state.sent_requests.is_empty() {
-            ui.colored_label(p.muted, "Không có lời mời đã gửi nào.");
-        }
-        for s in &state.sent_requests {
-            theme::card_frame(p).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
-                    let av_tex = queue_avatar_if_missing(
-                        av_url,
-                        avatar_cache,
-                        queued_avatars,
-                        actions,
-                    );
-                    theme::draw_avatar_ex(
-                        ui,
-                        p,
-                        &s.display_name,
-                        38.0,
-                        false,
-                        false,
-                        av_tex,
-                        None,
-                    );
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(&s.display_name).strong()).truncate());
-                        if !s.message.trim().is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&s.message)
-                                        .small()
-                                        .color(p.muted),
-                                )
-                                .truncate(),
-                            );
-                        }
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::secondary_button(ui, p, "Thu hồi lời mời").clicked() {
-                            actions.push(ContactsAction::UndoFriendRequest(s.user_id.clone()));
-                        }
+            if state.incoming_requests.is_empty() {
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(16.0);
+                        ui.colored_label(p.muted, "Không có lời mời kết bạn mới.");
+                        ui.add_space(16.0);
                     });
                 });
-            });
-            ui.add_space(4.0);
-        }
+            } else {
+                for chunk in state.incoming_requests.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for req in chunk {
+                            ui.allocate_ui(egui::vec2(card_w, 126.0), |ui| {
+                                theme::card_frame(p).show(ui, |ui| {
+                                    ui.set_width((card_w - 24.0).max(160.0));
+                                    ui.horizontal(|ui| {
+                                        let av_url = lookup_conv_avatar(conversations, 0, &req.user_id);
+                                        let av_tex = queue_avatar_if_missing(
+                                            av_url,
+                                            avatar_cache,
+                                            queued_avatars,
+                                            actions,
+                                        );
+                                        theme::draw_avatar_ex(
+                                            ui,
+                                            p,
+                                            &req.display_name,
+                                            46.0,
+                                            false,
+                                            false,
+                                            av_tex,
+                                            None,
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.vertical(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&req.display_name)
+                                                        .strong()
+                                                        .size(14.5)
+                                                        .color(p.text),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.colored_label(
+                                                p.muted,
+                                                egui::RichText::new("Muốn kết bạn với bạn").small(),
+                                            );
+                                        });
+                                    });
+                                    if !req.message.trim().is_empty() {
+                                        ui.add_space(6.0);
+                                        egui::Frame::NONE
+                                            .fill(p.input_bg)
+                                            .corner_radius(6.0)
+                                            .inner_margin(egui::Margin::symmetric(8, 5))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&req.message)
+                                                            .small()
+                                                            .color(p.subtext),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        let half = ((ui.available_width() - 8.0) * 0.5).max(70.0);
+                                        if ui
+                                            .add_sized(
+                                                [half, 28.0],
+                                                egui::Button::new(egui::RichText::new("Từ chối").color(p.text))
+                                                    .fill(p.elevated)
+                                                    .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                                                    .corner_radius(4.0),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            actions.push(ContactsAction::RejectFriend(req.user_id.clone()));
+                                        }
+                                        if ui
+                                            .add_sized(
+                                                [half, 28.0],
+                                                egui::Button::new(
+                                                    egui::RichText::new("Đồng ý")
+                                                        .color(egui::Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .fill(p.nav_blue)
+                                                .stroke(egui::Stroke::NONE)
+                                                .corner_radius(4.0),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            actions.push(ContactsAction::AcceptFriend(req.user_id.clone()));
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+            }
 
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new(format!(
-            "Gợi ý kết bạn ({})",
-            state.suggestions.len()
-        )).strong());
-        ui.add_space(4.0);
-        for s in state.suggestions.iter().take(15) {
-            theme::card_frame(p).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
-                    let av_tex = queue_avatar_if_missing(
-                        av_url,
-                        avatar_cache,
-                        queued_avatars,
-                        actions,
-                    );
-                    theme::draw_avatar_ex(
-                        ui,
-                        p,
-                        &s.display_name,
-                        38.0,
-                        false,
-                        false,
-                        av_tex,
-                        None,
-                    );
-                    ui.add_space(4.0);
-                    ui.label(&s.display_name);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::primary_button(ui, p, "Kết bạn").clicked() {
-                            actions.push(ContactsAction::SendFriendRequest(s.user_id.clone()));
-                        }
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new(format!("Lời mời đã gửi ({})", state.sent_requests.len()))
+                    .strong()
+                    .size(14.5)
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            if state.sent_requests.is_empty() {
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(12.0);
+                        ui.colored_label(p.muted, "Không có lời mời đã gửi nào.");
+                        ui.add_space(12.0);
                     });
                 });
-            });
-            ui.add_space(4.0);
-        }
-    });
+            } else {
+                for chunk in state.sent_requests.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for s in chunk {
+                            ui.allocate_ui(egui::vec2(card_w, 92.0), |ui| {
+                                theme::card_frame(p).show(ui, |ui| {
+                                    ui.set_width((card_w - 24.0).max(160.0));
+                                    ui.horizontal(|ui| {
+                                        let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
+                                        let av_tex = queue_avatar_if_missing(
+                                            av_url,
+                                            avatar_cache,
+                                            queued_avatars,
+                                            actions,
+                                        );
+                                        theme::draw_avatar_ex(
+                                            ui,
+                                            p,
+                                            &s.display_name,
+                                            42.0,
+                                            false,
+                                            false,
+                                            av_tex,
+                                            None,
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.vertical(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&s.display_name)
+                                                        .strong()
+                                                        .color(p.text),
+                                                )
+                                                .truncate(),
+                                            );
+                                            if !s.message.trim().is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&s.message)
+                                                            .small()
+                                                            .color(p.muted),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if theme::secondary_button(ui, p, "Thu hồi lời mời").clicked() {
+                                            actions.push(ContactsAction::UndoFriendRequest(s.user_id.clone()));
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+            }
+
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new(format!("Gợi ý kết bạn ({})", state.suggestions.len()))
+                    .strong()
+                    .size(14.5)
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            if !state.suggestions.is_empty() {
+                let items: Vec<_> = state.suggestions.iter().take(15).collect();
+                for chunk in items.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for s in chunk {
+                            ui.allocate_ui(egui::vec2(card_w, 66.0), |ui| {
+                                theme::card_frame(p).show(ui, |ui| {
+                                    ui.set_width((card_w - 24.0).max(160.0));
+                                    ui.horizontal(|ui| {
+                                        let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
+                                        let av_tex = queue_avatar_if_missing(
+                                            av_url,
+                                            avatar_cache,
+                                            queued_avatars,
+                                            actions,
+                                        );
+                                        theme::draw_avatar_ex(
+                                            ui,
+                                            p,
+                                            &s.display_name,
+                                            40.0,
+                                            false,
+                                            false,
+                                            av_tex,
+                                            None,
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if theme::primary_button(ui, p, "Kết bạn").clicked() {
+                                                    actions.push(ContactsAction::SendFriendRequest(
+                                                        s.user_id.clone(),
+                                                    ));
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&s.display_name)
+                                                                    .strong()
+                                                                    .color(p.text),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+            }
+        });
 }
 
 fn render_group_invites_tab(
@@ -1124,21 +1307,28 @@ fn render_group_invites_tab(
 ) {
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new(format!("Lời mời vào nhóm ({})", state.group_invites.len()))
+            egui::RichText::new(format!("Lời mời chờ xác nhận ({})", state.group_invites.len()))
                 .strong()
-                .size(16.5)
+                .size(14.5)
                 .color(p.text),
         );
-        if theme::secondary_button(ui, p, "Tải lại").clicked() {
-            actions.push(ContactsAction::RefreshGroupInvites);
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::secondary_button(ui, p, "Tải lại").clicked() {
+                actions.push(ContactsAction::RefreshGroupInvites);
+            }
+        });
     });
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(6.0);
+    ui.add_space(10.0);
 
     if state.group_invites.is_empty() {
-        ui.colored_label(p.muted, "Không có lời mời vào nhóm nào.");
+        ui.vertical_centered(|ui| {
+            ui.add_space(56.0);
+            let (er, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+            ui.painter().circle_filled(er.center(), 24.0, p.elevated);
+            icons::paint_icon(ui.painter(), er.center(), 22.0, Icon::UsersPlus, p.muted);
+            ui.add_space(10.0);
+            ui.colored_label(p.muted, "Không có lời mời vào nhóm nào.");
+        });
         return;
     }
 
@@ -1147,45 +1337,51 @@ fn render_group_invites_tab(
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             for inv in &state.group_invites {
-            theme::card_frame(p).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let av_url = lookup_conv_avatar(conversations, 1, &inv.group_id);
-                    let av_tex = queue_avatar_if_missing(
-                        av_url,
-                        avatar_cache,
-                        queued_avatars,
-                        actions,
-                    );
-                    theme::draw_avatar_ex(
-                        ui,
-                        p,
-                        &inv.group_name,
-                        44.0,
-                        true,
-                        false,
-                        av_tex,
-                        None,
-                    );
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&inv.group_name).strong());
-                        ui.colored_label(
-                            p.subtext,
-                            egui::RichText::new(format!(
-                                "Người mời: {} • {} thành viên",
-                                inv.inviter_name, inv.total_member
-                            ))
-                            .small(),
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let av_url = lookup_conv_avatar(conversations, 1, &inv.group_id);
+                        let av_tex = queue_avatar_if_missing(
+                            av_url,
+                            avatar_cache,
+                            queued_avatars,
+                            actions,
                         );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::primary_button(ui, p, "Tham gia").clicked() {
-                            actions.push(ContactsAction::JoinGroupInvite(inv.group_id.clone()));
-                        }
+                        theme::draw_avatar_ex(
+                            ui,
+                            p,
+                            &inv.group_name,
+                            44.0,
+                            true,
+                            false,
+                            av_tex,
+                            None,
+                        );
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&inv.group_name).strong().color(p.text),
+                                )
+                                .truncate(),
+                            );
+                            ui.colored_label(
+                                p.subtext,
+                                egui::RichText::new(format!(
+                                    "Người mời: {} • {} thành viên",
+                                    inv.inviter_name, inv.total_member
+                                ))
+                                .small(),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::primary_button(ui, p, "Tham gia").clicked() {
+                                actions.push(ContactsAction::JoinGroupInvite(inv.group_id.clone()));
+                            }
+                        });
                     });
                 });
-            });
-            ui.add_space(5.0);
-        }
-    });
+                ui.add_space(6.0);
+            }
+        });
 }

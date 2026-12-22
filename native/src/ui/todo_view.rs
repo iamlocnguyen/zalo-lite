@@ -173,38 +173,78 @@ pub fn render_todo_workspace(
     );
 
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::NONE
-                .fill(p.bg_canvas)
-                .inner_margin(egui::Margin::same(18)),
-        )
+        .frame(egui::Frame::NONE.fill(p.bg_canvas))
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                egui::Frame::NONE
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width((ui.available_width() - 130.0).max(160.0));
-                        ui.horizontal(|ui| {
-                            let (sr, _) =
-                                ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                            icons::paint_icon(ui.painter(), sr.center(), 14.0, Icon::Search, p.muted);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.search)
-                                    .frame(false)
-                                    .hint_text("Tìm công việc theo tiêu đề, mô tả...")
-                                    .desired_width(f32::INFINITY),
-                            );
+            let hdr_title = match state.filter {
+                TodoFilterTab::Open => "Cần làm",
+                TodoFilterTab::MineAssigned => "Tôi giao",
+                TodoFilterTab::Done => "Đã hoàn thành",
+                TodoFilterTab::All => "Tất cả công việc",
+            };
+            let hdr_resp = egui::Frame::NONE
+                .fill(p.surface)
+                .inner_margin(egui::Margin::symmetric(22, 0))
+                .show(ui, |ui| {
+                    ui.set_min_height(theme::CONTACTS_HEADER_H);
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                        icons::paint_icon(ui.painter(), ir.center(), 18.0, Icon::Todo, p.subtext);
+                        ui.label(
+                            egui::RichText::new(hdr_title)
+                                .strong()
+                                .size(16.0)
+                                .color(p.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::primary_button(ui, p, "+ Tạo công việc").clicked() {
+                                state.open_create_modal(String::new(), 0, String::new(), String::new());
+                            }
                         });
                     });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::primary_button(ui, p, "+ Tạo công việc").clicked() {
-                        state.open_create_modal(String::new(), 0, String::new(), String::new());
-                    }
+                })
+                .response;
+            ui.painter().hline(
+                hdr_resp.rect.x_range(),
+                hdr_resp.rect.bottom(),
+                egui::Stroke::new(1.0_f32, p.border_soft),
+            );
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(22, 16))
+                .show(ui, |ui| {
+            egui::Frame::NONE
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (sr, _) =
+                            ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                        icons::paint_icon(ui.painter(), sr.center(), 14.0, Icon::Search, p.muted);
+                        let clear_w = if state.search.is_empty() { 0.0 } else { 24.0 };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.search)
+                                .frame(false)
+                                .hint_text("Tìm công việc theo tiêu đề, mô tả...")
+                                .desired_width((ui.available_width() - clear_w).max(80.0)),
+                        );
+                        if !state.search.is_empty()
+                            && icons::icon_button(
+                                ui,
+                                p,
+                                Icon::Close,
+                                11.0,
+                                egui::vec2(18.0, 18.0),
+                                p.muted,
+                                false,
+                                "Xóa tìm kiếm",
+                            )
+                            .clicked()
+                        {
+                            state.search.clear();
+                        }
+                    });
                 });
-            });
             ui.add_space(12.0);
 
             let q_folded = theme::fold_vietnamese_ascii(state.search.trim());
@@ -228,9 +268,22 @@ pub fn render_todo_workspace(
                 .cloned()
                 .collect();
 
+            if state.loading && filtered.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(64.0);
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.colored_label(p.muted, "Đang tải danh sách công việc...");
+                });
+                return;
+            }
             if filtered.is_empty() {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(48.0);
+                    ui.add_space(64.0);
+                    let (er, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                    ui.painter().circle_filled(er.center(), 24.0, p.elevated);
+                    icons::paint_icon(ui.painter(), er.center(), 22.0, Icon::Todo, p.muted);
+                    ui.add_space(10.0);
                     ui.colored_label(
                         p.muted,
                         egui::RichText::new("Chưa có công việc nào trong mục này.").size(14.5),
@@ -312,7 +365,18 @@ pub fn render_todo_workspace(
                                 });
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if theme::ghost_button(ui, p, "Xóa").clicked() {
+                                if icons::icon_button(
+                                    ui,
+                                    p,
+                                    Icon::Close,
+                                    13.0,
+                                    egui::vec2(26.0, 26.0),
+                                    p.muted,
+                                    false,
+                                    "Xóa công việc",
+                                )
+                                .clicked()
+                                {
                                     actions.push(TodoAction::DeleteTask(item.id.clone()));
                                 }
                             });
@@ -320,6 +384,7 @@ pub fn render_todo_workspace(
                     });
                     ui.add_space(6.0);
                 }
+            });
             });
         });
 
@@ -421,7 +486,7 @@ pub fn render_create_todo_modal(
                 );
             }
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_save = !state.draft_title.trim().is_empty();
                 ui.add_enabled_ui(can_save, |ui| {
                     if theme::primary_button(ui, p, "Lưu công việc").clicked() {

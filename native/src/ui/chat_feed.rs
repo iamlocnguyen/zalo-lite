@@ -2007,7 +2007,7 @@ pub fn render_chat_feed(
                             .stroke(if is_highlighted || is_batch_selected {
                                 egui::Stroke::new(1.5_f32, bubble_border)
                             } else {
-                                egui::Stroke::NONE
+                                egui::Stroke::new(0.75_f32, bubble_border)
                             })
                             .shadow(theme::bubble_shadow(p))
                             .corner_radius(bubble_rounding(meta.pos, m.is_self))
@@ -2016,6 +2016,10 @@ pub fn render_chat_feed(
 
                     let bubble_resp = frame
                         .show(ui, |ui| {
+                            ui.style_mut().text_styles.insert(
+                                egui::TextStyle::Body,
+                                egui::FontId::proportional(15.0 * font_scale),
+                            );
                             if m.is_self {
                                 ui.set_width(self_content_w);
                             } else {
@@ -2772,7 +2776,9 @@ pub fn render_chat_feed(
                 if !m.deleted && !m.reactions.is_empty() {
                     ui.add_space(-8.0);
                     let mut reaction_row = |ui: &mut egui::Ui| {
-                        for r in &m.reactions {
+                        let n_react = m.reactions.len();
+                        for ri in 0..n_react {
+                            let r = &m.reactions[if m.is_self { n_react - 1 - ri } else { ri }];
                             let (icon, name) = reaction_label(&r.icon);
                             let pill_resp = egui::Frame::NONE
                                 .fill(p.reaction_bg)
@@ -3079,10 +3085,17 @@ pub fn render_chat_feed(
                         let pill_pos = egui::pos2(pill_x, pill_y);
                         let pill_rect = egui::Rect::from_min_size(pill_pos, pill_size);
 
-                        let react_btn_center = egui::pos2(
-                            (b_rect.right() - 10.0).min(feed_clip.right() - 16.0),
-                            (b_rect.bottom() - 2.0).min(feed_clip.bottom() - 16.0),
-                        );
+                        let react_btn_center = if m.is_self && !m.reactions.is_empty() {
+                            egui::pos2(
+                                (b_rect.left() + 10.0).max(feed_clip.left() + 16.0),
+                                (b_rect.bottom() - 2.0).min(feed_clip.bottom() - 16.0),
+                            )
+                        } else {
+                            egui::pos2(
+                                (b_rect.right() - 10.0).min(feed_clip.right() - 16.0),
+                                (b_rect.bottom() - 2.0).min(feed_clip.bottom() - 16.0),
+                            )
+                        };
                         let react_btn_rect = egui::Rect::from_center_size(
                             react_btn_center,
                             egui::vec2(26.0, 26.0),
@@ -3611,6 +3624,12 @@ pub fn render_chat_feed(
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
                 let fill = if resp.hovered() { p.primary_soft } else { p.surface };
+                let shadow_alpha = if p.is_dark { 85 } else { 26 };
+                ui.painter().circle_filled(
+                    rect.center() + egui::vec2(0.0, 2.0),
+                    18.5,
+                    egui::Color32::from_black_alpha(shadow_alpha),
+                );
                 ui.painter().circle_filled(rect.center(), 17.5, fill);
                 ui.painter().circle_stroke(
                     rect.center(),

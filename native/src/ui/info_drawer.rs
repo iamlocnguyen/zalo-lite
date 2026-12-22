@@ -436,7 +436,7 @@ pub fn render_info_drawer(
                     });
             });
     } else {
-        egui::SidePanel::right("info_drawer")
+        let dr_resp = egui::SidePanel::right("info_drawer")
             .resizable(true)
             .show_separator_line(false)
             .default_width(theme::DRAWER_W)
@@ -461,6 +461,16 @@ pub fn render_info_drawer(
                 );
                 draw_contents(ui, state, &mut queued_avatars, &mut actions);
             });
+        let dr = dr_resp.response.rect;
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("info_drawer_left_border"),
+        ))
+        .vline(
+            dr.left(),
+            dr.y_range(),
+            egui::Stroke::new(1.0_f32, p.border_soft),
+        );
     }
 
     state.queued_avatars = queued_avatars;
@@ -527,7 +537,16 @@ fn render_info_tab(
         let show_edit_pencil = !is_cloud && !is_oa && !conv.is_confirmed_stranger(own_id);
         ui.horizontal(|ui| {
             let pencil_pad = if show_edit_pencil { 30.0 } else { 0.0 };
-            let w_est = (conv_disp.chars().count() as f32 * 8.0 + pencil_pad).min(ui.available_width());
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(
+                    conv_disp.to_string(),
+                    egui::FontId::proportional(16.0),
+                    p.text,
+                )
+                .size()
+                .x;
+            let w_est = (text_w + pencil_pad).min(ui.available_width());
             let side_pad = ((ui.available_width() - w_est) * 0.5).max(0.0);
             ui.add_space(side_pad);
             ui.add(
@@ -641,47 +660,28 @@ fn render_info_tab(
     theme::drawer_band_divider(ui, p);
 
     // Reminders & Group Board quick rows ("Danh sách nhắc hẹn", "Ghi chú, ghim, bình chọn")
-    let rem_resp = ui
-        .horizontal(|ui| {
-            let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), egui::Sense::hover());
-            icons::paint_icon(ui.painter(), ir.center(), 14.5, Icon::Clock, p.subtext);
-            ui.label(egui::RichText::new("Danh sách nhắc hẹn").color(p.text));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (cr, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                icons::paint_icon(ui.painter(), cr.center(), 11.0, Icon::ChevronRight, p.muted);
-            });
-        })
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if rem_resp.clicked() {
+    if theme::menu_row(ui, p, Some(Icon::Clock), "Danh sách nhắc hẹn", false, true).clicked() {
         state.tab = DrawerTab::Board;
         if conv.thread_type == 1 {
             actions.push(DrawerAction::LoadGroupBoard);
         }
         actions.push(DrawerAction::LoadReminders);
     }
-    if conv.thread_type == 1 {
-        let board_resp = ui
-            .horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), egui::Sense::hover());
-                icons::paint_icon(ui.painter(), ir.center(), 14.5, Icon::Pin, p.subtext);
-                ui.label(egui::RichText::new("Ghi chú, ghim, bình chọn").color(p.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (cr, _) =
-                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    icons::paint_icon(ui.painter(), cr.center(), 11.0, Icon::ChevronRight, p.muted);
-                });
-            })
-            .response
-            .interact(egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if board_resp.clicked() {
-            state.tab = DrawerTab::Board;
-            state.board_filter = 0;
-            actions.push(DrawerAction::LoadGroupBoard);
-            actions.push(DrawerAction::LoadReminders);
-        }
+    if conv.thread_type == 1
+        && theme::menu_row(
+            ui,
+            p,
+            Some(Icon::Pin),
+            "Ghi chú, ghim, bình chọn",
+            false,
+            true,
+        )
+        .clicked()
+    {
+        state.tab = DrawerTab::Board;
+        state.board_filter = 0;
+        actions.push(DrawerAction::LoadGroupBoard);
+        actions.push(DrawerAction::LoadReminders);
     }
     theme::drawer_band_divider(ui, p);
 
@@ -1321,50 +1321,50 @@ fn render_info_tab(
                         ui.colored_label(p.primary, egui::RichText::new("Bạn").small());
                     } else {
                         // Gom các thao tác quản trị thành viên vào menu ••• để chừa chỗ hiển thị tên.
-                        ui.menu_button(
-                            egui::RichText::new("•••").small().color(p.subtext),
-                            |ui| {
-                                if ui.button("Xem hồ sơ").clicked() {
-                                    actions.push(DrawerAction::ViewUserProfile(m.user_id.clone()));
-                                    ui.close();
-                                }
-                                if ui.button("Bổ nhiệm phó nhóm").clicked() {
-                                    actions.push(DrawerAction::ToggleGroupDeputy(
-                                        m.user_id.clone(),
-                                        true,
-                                    ));
-                                    ui.close();
-                                }
-                                if ui.button("Gỡ quyền phó nhóm").clicked() {
-                                    actions.push(DrawerAction::ToggleGroupDeputy(
-                                        m.user_id.clone(),
-                                        false,
-                                    ));
-                                    ui.close();
-                                }
-                                if ui.button("Chuyển quyền trưởng nhóm").clicked() {
-                                    actions.push(DrawerAction::TransferGroupOwner(
-                                        m.user_id.clone(),
-                                    ));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui
-                                    .button(
-                                        egui::RichText::new("Mời khỏi nhóm...")
-                                            .color(p.danger),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(DrawerAction::RemoveGroupMember(
-                                        m.user_id.clone(),
-                                    ));
-                                    ui.close();
-                                }
-                            },
-                        )
-                        .response
-                        .on_hover_text("Thao tác thành viên");
+                        let more_resp = icons::icon_button(
+                            ui,
+                            p,
+                            Icon::More,
+                            13.5,
+                            egui::vec2(24.0, 22.0),
+                            p.subtext,
+                            false,
+                            "Tùy chọn thành viên",
+                        );
+                        egui::Popup::menu(&more_resp).show(|ui| {
+                            ui.set_min_width(195.0);
+                            if theme::menu_row(ui, p, Some(Icon::Info), "Xem hồ sơ", false, false).clicked() {
+                                actions.push(DrawerAction::ViewUserProfile(m.user_id.clone()));
+                                ui.close();
+                            }
+                            if theme::menu_row(ui, p, Some(Icon::UserPlus), "Bổ nhiệm phó nhóm", false, false).clicked() {
+                                actions.push(DrawerAction::ToggleGroupDeputy(
+                                    m.user_id.clone(),
+                                    true,
+                                ));
+                                ui.close();
+                            }
+                            if theme::menu_row(ui, p, Some(Icon::Contacts), "Gỡ quyền phó nhóm", false, false).clicked() {
+                                actions.push(DrawerAction::ToggleGroupDeputy(
+                                    m.user_id.clone(),
+                                    false,
+                                ));
+                                ui.close();
+                            }
+                            if theme::menu_row(ui, p, Some(Icon::Check), "Chuyển quyền trưởng nhóm", false, false).clicked() {
+                                actions.push(DrawerAction::TransferGroupOwner(
+                                    m.user_id.clone(),
+                                ));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if theme::menu_row(ui, p, None, "Mời khỏi nhóm...", true, false).clicked() {
+                                actions.push(DrawerAction::RemoveGroupMember(
+                                    m.user_id.clone(),
+                                ));
+                                ui.close();
+                            }
+                        });
                     }
                 });
             });

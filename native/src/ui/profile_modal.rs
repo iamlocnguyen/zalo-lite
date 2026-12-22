@@ -86,7 +86,7 @@ pub fn render_peer_profile_modal(
         open = false;
     }
 
-    egui::Window::new("Thông tin người dùng")
+    egui::Window::new("Thông tin tài khoản")
         .id(egui::Id::new("zalo_peer_profile_modal"))
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -115,243 +115,360 @@ pub fn render_peer_profile_modal(
                 return;
             };
 
-            let banner_w = ui.available_width();
-            let (banner_rect, _) =
-                ui.allocate_exact_size(egui::vec2(banner_w, 68.0), egui::Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(banner_rect, 8.0, p.primary);
-            painter.circle_filled(
-                egui::pos2(banner_rect.right() - 28.0, banner_rect.top() + 24.0),
-                44.0,
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            );
-            painter.circle_filled(
-                egui::pos2(banner_rect.left() + 40.0, banner_rect.bottom() - 10.0),
-                26.0,
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-            );
+            egui::ScrollArea::vertical()
+                .max_height(480.0)
+                .show(ui, |ui| {
+                    let banner_w = ui.available_width();
+                    let (banner_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(banner_w, 86.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(banner_rect, 8.0, p.primary);
+                    painter.circle_filled(
+                        egui::pos2(banner_rect.right() - 28.0, banner_rect.top() + 26.0),
+                        48.0,
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                    );
+                    painter.circle_filled(
+                        egui::pos2(banner_rect.left() + 44.0, banner_rect.bottom() - 10.0),
+                        28.0,
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                    );
 
-            ui.add_space(8.0);
-            if !detail.avatar.is_empty() && !avatar_cache.contains_key(&detail.avatar) {
-                actions.push(PeerProfileAction::FetchAvatar(detail.avatar.clone()));
-            }
-            let av_tex = avatar_cache.get(&detail.avatar);
-            let st_low = detail.online_status.trim().to_ascii_lowercase();
-            let is_online = if st_low.is_empty() {
-                None
-            } else if st_low.contains("offline")
-                || st_low.contains("truy cập")
-                || st_low.contains("trước")
-                || st_low.contains("ago")
-            {
-                Some(false)
-            } else if st_low.contains("online")
-                || st_low.contains("đang hoạt động")
-                || st_low.contains("vừa mới")
-            {
-                Some(true)
-            } else {
-                None
-            };
-            let title_name = if !detail.alias.trim().is_empty() {
-                detail.alias.clone()
-            } else if !detail.display_name.trim().is_empty() {
-                detail.display_name.clone()
-            } else {
-                "Người dùng Zalo".to_string()
-            };
-
-            ui.horizontal(|ui| {
-                theme::draw_avatar_ex(
-                    ui,
-                    p,
-                    &title_name,
-                    64.0,
-                    false,
-                    false,
-                    av_tex,
-                    is_online,
-                );
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    if state.editing_alias {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.alias_input)
-                                    .char_limit(60)
-                                    .desired_width(170.0),
-                            );
-                            if theme::primary_button(ui, p, "Lưu").clicked() {
-                                let trimmed = state.alias_input.trim().to_string();
-                                if !trimmed.is_empty() {
-                                    actions.push(PeerProfileAction::SaveAlias {
-                                        user_id: detail.user_id.clone(),
-                                        alias: trimmed,
-                                    });
-                                    state.editing_alias = false;
-                                }
-                            }
-                            if theme::ghost_button(ui, p, "Hủy").clicked() {
-                                state.editing_alias = false;
-                            }
-                        });
+                    if !detail.avatar.is_empty() && !avatar_cache.contains_key(&detail.avatar) {
+                        actions.push(PeerProfileAction::FetchAvatar(detail.avatar.clone()));
+                    }
+                    let av_tex = avatar_cache.get(&detail.avatar);
+                    let st_low = detail.online_status.trim().to_ascii_lowercase();
+                    let is_online = if st_low.is_empty() {
+                        None
+                    } else if st_low.contains("offline")
+                        || st_low.contains("truy cập")
+                        || st_low.contains("trước")
+                        || st_low.contains("ago")
+                    {
+                        Some(false)
+                    } else if st_low.contains("online")
+                        || st_low.contains("đang hoạt động")
+                        || st_low.contains("vừa mới")
+                    {
+                        Some(true)
                     } else {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&title_name)
-                                    .size(16.5)
-                                    .strong()
-                                    .color(p.text),
-                            );
-                            if !own_uid.is_empty()
-                                && detail.user_id != own_uid
-                                && !detail.is_oa
-                                && theme::ghost_button(ui, p, "Đổi tên gợi nhớ").clicked()
-                            {
-                                state.editing_alias = true;
+                        None
+                    };
+                    let title_name = if !detail.alias.trim().is_empty() {
+                        detail.alias.clone()
+                    } else if !detail.display_name.trim().is_empty() {
+                        detail.display_name.clone()
+                    } else {
+                        "Người dùng Zalo".to_string()
+                    };
+
+                    // Overlap 72px avatar across the bottom edge of the cover banner (signature Zalo PC look)
+                    let av_size = 72.0_f32;
+                    let av_rect = egui::Rect::from_min_size(
+                        egui::pos2(banner_rect.left() + 14.0, banner_rect.bottom() - av_size * 0.52),
+                        egui::vec2(av_size, av_size),
+                    );
+                    ui.painter().circle_filled(av_rect.center(), av_size * 0.5 + 3.0, p.surface);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(av_rect), |ui| {
+                        theme::draw_avatar_ex(
+                            ui,
+                            p,
+                            &title_name,
+                            av_size,
+                            false,
+                            false,
+                            av_tex,
+                            is_online,
+                        );
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(av_size + 26.0);
+                        ui.vertical(|ui| {
+                            if state.editing_alias {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.alias_input)
+                                            .char_limit(60)
+                                            .desired_width(150.0),
+                                    );
+                                    if theme::primary_button(ui, p, "Lưu").clicked() {
+                                        let trimmed = state.alias_input.trim().to_string();
+                                        if !trimmed.is_empty() {
+                                            actions.push(PeerProfileAction::SaveAlias {
+                                                user_id: detail.user_id.clone(),
+                                                alias: trimmed,
+                                            });
+                                            state.editing_alias = false;
+                                        }
+                                    }
+                                    if theme::ghost_button(ui, p, "Hủy").clicked() {
+                                        state.editing_alias = false;
+                                    }
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&title_name)
+                                            .size(17.0)
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                    if !own_uid.is_empty()
+                                        && detail.user_id != own_uid
+                                        && !detail.is_oa
+                                        && crate::ui::icons::icon_button(
+                                            ui,
+                                            p,
+                                            crate::ui::icons::Icon::Edit,
+                                            13.0,
+                                            egui::vec2(22.0, 22.0),
+                                            p.subtext,
+                                            false,
+                                            "Đổi tên gợi nhớ",
+                                        )
+                                        .clicked()
+                                    {
+                                        state.editing_alias = true;
+                                    }
+                                });
+                            }
+                            if !detail.zalo_name.is_empty() && detail.zalo_name != title_name {
+                                ui.colored_label(
+                                    p.subtext,
+                                    egui::RichText::new(format!("Tên Zalo: {}", detail.zalo_name)).small(),
+                                );
+                            }
+                            if is_online == Some(true) {
+                                ui.colored_label(
+                                    p.online,
+                                    egui::RichText::new("● Đang hoạt động").small(),
+                                );
+                            } else if !detail.online_status.is_empty() {
+                                ui.colored_label(
+                                    p.subtext,
+                                    egui::RichText::new(&detail.online_status).small(),
+                                );
+                            } else if detail.is_oa {
+                                theme::badge_pill(ui, "Official Account", p.primary);
+                            } else if detail.is_friend == Some(true) {
+                                ui.colored_label(p.subtext, egui::RichText::new("Bạn bè").small());
+                            } else if detail.is_friend == Some(false) {
+                                ui.colored_label(p.warn, egui::RichText::new("Người lạ chưa kết bạn").small());
                             }
                         });
-                    }
-                    if !detail.zalo_name.is_empty() && detail.zalo_name != title_name {
-                        ui.colored_label(
-                            p.subtext,
-                            egui::RichText::new(format!("Tên Zalo: {}", detail.zalo_name)).small(),
-                        );
-                    }
-                    if !detail.online_status.is_empty() {
-                        ui.colored_label(
-                            p.online,
-                            egui::RichText::new("● Đang hoạt động").small(),
-                        );
-                    } else if detail.is_oa {
-                        theme::badge_pill(ui, "Official Account", p.primary);
-                    } else if detail.is_friend == Some(true) {
-                        ui.colored_label(p.subtext, egui::RichText::new("Bạn bè").small());
-                    } else if detail.is_friend == Some(false) {
-                        ui.colored_label(p.warn, egui::RichText::new("Người lạ chưa kết bạn").small());
-                    }
-                });
-            });
-
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if theme::primary_button(ui, p, "Nhắn tin").clicked() {
-                    actions.push(PeerProfileAction::OpenConversation {
-                        thread_type: 0,
-                        thread_id: detail.user_id.clone(),
-                        name: title_name.clone(),
                     });
-                    state.open = false;
-                }
-                if detail.user_id != own_uid && !detail.is_oa {
-                    if detail.is_friend == Some(true) {
-                        if theme::secondary_button(ui, p, "Hủy kết bạn").clicked() {
-                            actions.push(PeerProfileAction::RemoveFriend(detail.user_id.clone()));
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let btn_w = if detail.user_id != own_uid && !detail.is_oa && detail.is_friend != Some(true) {
+                            (ui.available_width() - 8.0) * 0.5
+                        } else {
+                            ui.available_width()
+                        };
+                        if ui
+                            .add_sized(
+                                [btn_w, 32.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Nhắn tin")
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(p.nav_blue)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(4.0),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            actions.push(PeerProfileAction::OpenConversation {
+                                thread_type: 0,
+                                thread_id: detail.user_id.clone(),
+                                name: title_name.clone(),
+                            });
+                            state.open = false;
                         }
-                    } else if theme::secondary_button(ui, p, "Kết bạn").clicked() {
-                        state.show_friend_req_box = !state.show_friend_req_box;
-                    }
-                    let blk_lbl = if detail.is_blocked { "Bỏ chặn" } else { "Chặn" };
-                    if theme::danger_button(ui, p, blk_lbl).clicked() {
-                        actions.push(PeerProfileAction::ToggleBlock {
-                            user_id: detail.user_id.clone(),
-                            blocked: !detail.is_blocked,
-                        });
-                    }
-                }
-            });
-
-            if state.show_friend_req_box {
-                ui.add_space(6.0);
-                theme::card_frame(p).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(egui::RichText::new("Lời nhắn kết bạn:").small().color(p.subtext));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.friend_req_msg)
-                            .char_limit(150)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(4.0);
-                    if theme::primary_button(ui, p, "Gửi lời mời kết bạn").clicked() {
-                        actions.push(PeerProfileAction::SendFriendRequest {
-                            user_id: detail.user_id.clone(),
-                            message: state.friend_req_msg.clone(),
-                        });
-                        state.show_friend_req_box = false;
-                    }
-                });
-            }
-
-            ui.add_space(8.0);
-            theme::card_frame(p).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(egui::RichText::new("Thông tin cá nhân").strong().color(p.text));
-                ui.add_space(4.0);
-                let gender_lbl = match detail.gender {
-                    1 => "Nam",
-                    2 => "Nữ",
-                    _ => "Chưa cập nhật",
-                };
-                ui.horizontal(|ui| {
-                    ui.colored_label(p.subtext, "Giới tính:");
-                    ui.label(gender_lbl);
-                });
-                if !detail.dob.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(p.subtext, "Ngày sinh:");
-                        ui.label(&detail.dob);
-                    });
-                }
-                if !detail.phone.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(p.subtext, "Điện thoại:");
-                        ui.label(&detail.phone);
-                    });
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(p.subtext, "Giới thiệu:");
-                    ui.label(if detail.bio.trim().is_empty() {
-                        "Chưa có tiểu sử"
-                    } else {
-                        detail.bio.trim()
-                    });
-                });
-            });
-
-            if !detail.mutual_groups.is_empty() {
-                ui.add_space(8.0);
-                theme::card_frame(p).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        egui::RichText::new(format!("Nhóm chung ({})", detail.mutual_groups.len()))
-                            .strong()
-                            .color(p.text),
-                    );
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
-                        for g in &detail.mutual_groups {
-                            let gname = g.display_name(own_uid);
-                            if ui
+                        if detail.user_id != own_uid
+                            && !detail.is_oa
+                            && detail.is_friend != Some(true)
+                            && ui
                                 .add_sized(
-                                    [ui.available_width(), 28.0],
-                                    egui::Button::new(gname.as_ref())
+                                    [btn_w, 32.0],
+                                    egui::Button::new(egui::RichText::new("Kết bạn").color(p.text))
                                         .fill(p.elevated)
-                                        .stroke(egui::Stroke::NONE),
+                                        .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                                        .corner_radius(4.0),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
-                            {
-                                actions.push(PeerProfileAction::OpenConversation {
-                                    thread_type: 1,
-                                    thread_id: g.thread_id.clone(),
-                                    name: gname.into_owned(),
-                                });
-                                state.open = false;
-                            }
+                        {
+                            state.show_friend_req_box = !state.show_friend_req_box;
                         }
                     });
+
+                    if state.show_friend_req_box {
+                        ui.add_space(6.0);
+                        theme::card_frame(p).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(egui::RichText::new("Lời nhắn kết bạn:").small().color(p.subtext));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.friend_req_msg)
+                                    .char_limit(150)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::primary_button(ui, p, "Gửi lời mời").clicked() {
+                                    actions.push(PeerProfileAction::SendFriendRequest {
+                                        user_id: detail.user_id.clone(),
+                                        message: state.friend_req_msg.clone(),
+                                    });
+                                    state.show_friend_req_box = false;
+                                }
+                                if theme::secondary_button(ui, p, "Hủy").clicked() {
+                                    state.show_friend_req_box = false;
+                                }
+                            });
+                        });
+                    }
+
+                    ui.add_space(10.0);
+                    theme::card_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(egui::RichText::new("Thông tin cá nhân").strong().color(p.text));
+                        ui.add_space(6.0);
+                        let gender_lbl = match detail.gender {
+                            1 => "Nam",
+                            2 => "Nữ",
+                            _ => "Chưa cập nhật",
+                        };
+                        let info_row = |ui: &mut egui::Ui, lbl: &str, val: &str| {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [86.0, 18.0],
+                                    egui::Label::new(egui::RichText::new(lbl).color(p.subtext)),
+                                );
+                                ui.add(egui::Label::new(egui::RichText::new(val).color(p.text)).wrap());
+                            });
+                        };
+                        info_row(ui, "Giới tính", gender_lbl);
+                        if !detail.dob.is_empty() {
+                            info_row(ui, "Ngày sinh", &detail.dob);
+                        }
+                        if !detail.phone.is_empty() {
+                            info_row(ui, "Điện thoại", &detail.phone);
+                        }
+                        info_row(
+                            ui,
+                            "Giới thiệu",
+                            if detail.bio.trim().is_empty() {
+                                "Chưa có tiểu sử"
+                            } else {
+                                detail.bio.trim()
+                            },
+                        );
+                    });
+
+                    if !detail.mutual_groups.is_empty() {
+                        ui.add_space(8.0);
+                        theme::card_frame(p).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(format!("Nhóm chung ({})", detail.mutual_groups.len()))
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.add_space(4.0);
+                            for g in &detail.mutual_groups {
+                                let gname = g.display_name(own_uid);
+                                let g_tex = if g.avatar_url.is_empty() {
+                                    None
+                                } else {
+                                    avatar_cache.get(&g.avatar_url)
+                                };
+                                let (gr, gresp) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 34.0),
+                                    egui::Sense::click(),
+                                );
+                                let gresp = gresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if gresp.hovered() {
+                                    ui.painter().rect_filled(gr, 4.0, p.row_hover);
+                                }
+                                ui.scope_builder(
+                                    egui::UiBuilder::new().max_rect(gr.shrink2(egui::vec2(4.0, 3.0))),
+                                    |ui| {
+                                        ui.horizontal(|ui| {
+                                            theme::draw_avatar_ex(
+                                                ui,
+                                                p,
+                                                gname.as_ref(),
+                                                26.0,
+                                                true,
+                                                false,
+                                                g_tex,
+                                                None,
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(gname.as_ref()).color(p.text),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    },
+                                );
+                                if gresp.clicked() {
+                                    actions.push(PeerProfileAction::OpenConversation {
+                                        thread_type: 1,
+                                        thread_id: g.thread_id.clone(),
+                                        name: gname.into_owned(),
+                                    });
+                                    state.open = false;
+                                }
+                            }
+                        });
+                    }
+
+                    if detail.user_id != own_uid && !detail.is_oa {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        let blk_lbl = if detail.is_blocked {
+                            "Bỏ chặn tin nhắn"
+                        } else {
+                            "Chặn tin nhắn và cuộc gọi"
+                        };
+                        if theme::menu_row(
+                            ui,
+                            p,
+                            Some(crate::ui::icons::Icon::AlertCircle),
+                            blk_lbl,
+                            !detail.is_blocked,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            actions.push(PeerProfileAction::ToggleBlock {
+                                user_id: detail.user_id.clone(),
+                                blocked: !detail.is_blocked,
+                            });
+                        }
+                        if detail.is_friend == Some(true)
+                            && theme::menu_row(
+                                ui,
+                                p,
+                                Some(crate::ui::icons::Icon::Close),
+                                "Xóa khỏi danh sách bạn bè",
+                                true,
+                                false,
+                            )
+                            .clicked()
+                        {
+                            actions.push(PeerProfileAction::RemoveFriend(detail.user_id.clone()));
+                        }
+                    }
                 });
-            }
         });
 
     if !open {

@@ -152,6 +152,7 @@ pub fn render_custom_titlebar(
                         egui::Id::new(("zalo_title_btn", code)),
                         egui::Sense::click(),
                     )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(tip);
                 let is_hovered = resp.hovered() || (is_max && max_nc_hovered);
                 if is_hovered {
@@ -214,36 +215,38 @@ pub fn render_auth_screen(
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(p.auth_bg))
         .show(ctx, |ui| {
-            // Subtle Zalo PC background geometric wave accents
+            // Subtle Zalo PC curved background wave accents
             let bg_rect = ui.max_rect();
-            ui.painter().circle_filled(
-                egui::pos2(bg_rect.left() + 80.0, bg_rect.bottom() - 40.0),
-                240.0,
-                egui::Color32::from_rgba_unmultiplied(
-                    0x00,
-                    0x68,
-                    0xFF,
-                    if p.is_dark { 18 } else { 12 },
-                ),
+            let wave_col_a = egui::Color32::from_rgba_unmultiplied(
+                0x00,
+                0x68,
+                0xFF,
+                if p.is_dark { 18 } else { 14 },
+            );
+            let wave_col_b = egui::Color32::from_rgba_unmultiplied(
+                0x00,
+                0x68,
+                0xFF,
+                if p.is_dark { 12 } else { 9 },
             );
             ui.painter().circle_filled(
-                egui::pos2(bg_rect.right() - 70.0, bg_rect.top() + 90.0),
-                210.0,
-                egui::Color32::from_rgba_unmultiplied(
-                    0x00,
-                    0x68,
-                    0xFF,
-                    if p.is_dark { 14 } else { 10 },
-                ),
+                egui::pos2(bg_rect.left() + bg_rect.width() * 0.14, bg_rect.bottom() + 260.0),
+                440.0,
+                wave_col_a,
+            );
+            ui.painter().circle_filled(
+                egui::pos2(bg_rect.right() - bg_rect.width() * 0.12, bg_rect.top() - 180.0),
+                360.0,
+                wave_col_b,
             );
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(((ui.available_height() - 520.0) * 0.32).max(20.0));
+                    ui.add_space(((ui.available_height() - 540.0) * 0.30).max(20.0));
                     // Official Zalo PC brand wordmark + subtitle above the login card
                     ui.label(
                         egui::RichText::new("Zalo")
-                            .size(42.0)
+                            .size(44.0)
                             .strong()
                             .color(p.nav_blue),
                     );
@@ -267,13 +270,14 @@ pub fn render_auth_screen(
                             spread: 0,
                             color: egui::Color32::from_black_alpha(if p.is_dark { 95 } else { 20 }),
                         })
-                        .inner_margin(egui::Margin::symmetric(28, 20))
+                        .inner_margin(egui::Margin::symmetric(24, 18))
                         .show(ui, |ui| {
-                            ui.set_width(356.0);
+                            ui.set_width(372.0);
                             ui.vertical_centered(|ui| {
                                 ui.horizontal(|ui| {
-                                    let half_w = (ui.available_width() - 8.0) * 0.5;
-                                    ui.allocate_ui(egui::vec2(half_w, 28.0), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let half_w = ui.available_width() * 0.5;
+                                    ui.allocate_ui(egui::vec2(half_w, 30.0), |ui| {
                                         ui.centered_and_justified(|ui| {
                                             if theme::underline_tab(
                                                 ui,
@@ -287,7 +291,7 @@ pub fn render_auth_screen(
                                             }
                                         });
                                     });
-                                    ui.allocate_ui(egui::vec2(half_w, 28.0), |ui| {
+                                    ui.allocate_ui(egui::vec2(half_w, 30.0), |ui| {
                                         ui.centered_and_justified(|ui| {
                                             if theme::underline_tab(
                                                 ui,
@@ -302,28 +306,59 @@ pub fn render_auth_screen(
                                         });
                                     });
                                 });
-                                ui.add_space(2.0);
-                                ui.separator();
-                                ui.add_space(12.0);
+                                let sep_y = ui.cursor().top();
+                                let sep_r = ui.max_rect();
+                                ui.painter().hline(
+                                    (sep_r.left() - 24.0)..=(sep_r.right() + 24.0),
+                                    sep_y,
+                                    egui::Stroke::new(1.0_f32, p.border_soft),
+                                );
+                                ui.add_space(16.0);
 
                                 if auth_tab == 1 {
                                     ui.colored_label(
                                         p.text,
                                         egui::RichText::new("Đăng nhập nhanh với Zalo trên điện thoại")
                                             .strong()
-                                            .size(14.0),
+                                            .size(14.5),
                                     );
-                                    ui.add_space(8.0);
+                                    ui.add_space(10.0);
                                     theme::card_frame(p).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        for (num, text) in [
+                                            ("1", "Mở ứng dụng Zalo trên điện thoại của bạn"),
+                                            ("2", "Chọn biểu tượng Quét mã QR ở góc trên bên phải"),
+                                            ("3", "Hướng camera vào mã QR và nhấn Xác nhận đăng nhập"),
+                                        ] {
+                                            ui.horizontal(|ui| {
+                                                let (nr, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                                                ui.painter().circle_filled(nr.center(), 10.0, p.primary_soft);
+                                                ui.painter().text(
+                                                    nr.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    num,
+                                                    egui::FontId::proportional(11.5),
+                                                    p.primary,
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(text).size(13.0).color(p.text),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                        }
+                                        ui.add_space(2.0);
                                         ui.colored_label(
-                                            p.subtext,
+                                            p.muted,
                                             egui::RichText::new(
-                                                "Để bảo mật tài khoản và xác thực tức thì trên máy tính, hãy mở ứng dụng Zalo trên điện thoại và quét mã QR ở tab bên cạnh.",
+                                                "Zalo Lite chỉ hỗ trợ đăng nhập qua mã QR để bảo vệ tối đa tài khoản và tránh nhập mật khẩu.",
                                             )
                                             .small(),
                                         );
                                     });
-                                    ui.add_space(12.0);
+                                    ui.add_space(14.0);
                                     if theme::primary_button(
                                         ui,
                                         p,
@@ -348,7 +383,7 @@ pub fn render_auth_screen(
                                             .inner_margin(egui::Margin::symmetric(14, 12))
                                             .show(ui, |ui| {
                                                 ui.vertical_centered(|ui| {
-                                                    ui.image((tex.id(), egui::vec2(192.0, 192.0)));
+                                                    ui.image((tex.id(), egui::vec2(196.0, 196.0)));
                                                     ui.add_space(6.0);
                                                     ui.colored_label(
                                                         p.nav_blue_active,
@@ -403,10 +438,10 @@ pub fn render_auth_screen(
                                             .corner_radius(16.0)
                                             .inner_margin(egui::Margin::same(16))
                                             .show(ui, |ui| {
-                                                ui.set_min_size(egui::vec2(192.0, 192.0));
-                                                ui.set_max_size(egui::vec2(192.0, 192.0));
+                                                ui.set_min_size(egui::vec2(196.0, 196.0));
+                                                ui.set_max_size(egui::vec2(196.0, 196.0));
                                                 ui.vertical_centered(|ui| {
-                                                    ui.add_space(64.0);
+                                                    ui.add_space(66.0);
                                                     ui.spinner();
                                                     ui.add_space(10.0);
                                                     ui.colored_label(
@@ -472,7 +507,12 @@ pub fn render_auth_screen(
                                 }
                             });
                         });
-                    ui.add_space(24.0);
+                    ui.add_space(18.0);
+                    ui.colored_label(
+                        p.muted,
+                        egui::RichText::new("Tiếng Việt  •  Zalo Lite Desktop").size(12.0),
+                    );
+                    ui.add_space(20.0);
                 });
             });
         });

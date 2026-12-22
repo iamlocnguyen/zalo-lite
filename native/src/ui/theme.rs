@@ -478,6 +478,10 @@ pub fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
         egui::TextStyle::Small,
         egui::FontId::new(12.0, egui::FontFamily::Proportional),
     );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::new(13.0, egui::FontFamily::Monospace),
+    );
 
     let mut visuals = if p.is_dark {
         egui::Visuals::dark()
@@ -493,7 +497,7 @@ pub fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
     visuals.selection.bg_fill = p.selection_bg;
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, p.text);
     visuals.hyperlink_color = p.primary;
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.window_shadow = egui::Shadow {
         offset: [0, 6],
@@ -503,16 +507,18 @@ pub fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
     };
     visuals.popup_shadow = egui::Shadow {
         offset: [0, 4],
-        blur: 12,
+        blur: 14,
         spread: 0,
-        color: egui::Color32::from_black_alpha(shadow_alpha),
+        color: egui::Color32::from_black_alpha(if p.is_dark { 130 } else { 48 }),
     };
 
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.noninteractive.bg_fill = p.surface;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border_soft);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    visuals.widgets.noninteractive.expansion = 0.0;
 
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.inactive.weak_bg_fill = p.elevated;
     // Boost unchecked checkbox/radio borders and fills in Dark Mode so controls stay crisp.
     visuals.widgets.inactive.bg_fill = if visuals.dark_mode {
@@ -521,28 +527,34 @@ pub fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
         p.elevated
     };
     visuals.widgets.inactive.bg_stroke = if visuals.dark_mode {
-        egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(104, 118, 138))
+        egui::Stroke::new(1.1_f32, egui::Color32::from_rgb(104, 118, 138))
     } else {
         egui::Stroke::new(1.0_f32, p.border)
     };
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.2_f32, p.text);
+    visuals.widgets.inactive.expansion = 0.0;
 
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+    // Zalo PC buttons/menus/tabs use flat subtle hover fills without harsh blue outline boxes.
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.hovered.weak_bg_fill = p.row_hover;
-    visuals.widgets.hovered.bg_fill = p.primary_soft;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.primary);
+    visuals.widgets.hovered.bg_fill = p.row_hover;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    visuals.widgets.hovered.expansion = 0.0;
 
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.active.weak_bg_fill = p.primary_soft;
     visuals.widgets.active.bg_fill = p.primary_soft;
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.primary);
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.primary);
+    visuals.widgets.active.expansion = 0.0;
 
-    visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.open.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.open.weak_bg_fill = p.primary_soft;
     visuals.widgets.open.bg_fill = p.primary_soft;
-    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, p.primary);
+    visuals.widgets.open.expansion = 0.0;
 
     style.visuals = visuals;
     ctx.set_style(style);
@@ -780,12 +792,23 @@ pub fn draw_group_avatar(
 
 /// Primary Zalo Blue CTA button.
 pub fn primary_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE).strong())
-            .fill(p.nav_blue)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(6.0),
-    )
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.hovered.weak_bg_fill = p.nav_blue_active;
+        widgets.hovered.bg_fill = p.nav_blue_active;
+        widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+        widgets.active.weak_bg_fill = p.nav_blue_active;
+        widgets.active.bg_fill = p.nav_blue_active;
+        widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+        ui.add(
+            egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE).strong())
+                .fill(p.nav_blue)
+                .stroke(egui::Stroke::NONE)
+                .corner_radius(4.0),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    })
+    .inner
 }
 
 /// Secondary subtle button matched to the active `ThemePalette`.
@@ -793,9 +816,10 @@ pub fn secondary_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egu
     ui.add(
         egui::Button::new(egui::RichText::new(label).color(p.text))
             .fill(p.elevated)
-            .stroke(egui::Stroke::new(1.0_f32, p.border))
-            .corner_radius(6.0),
+            .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+            .corner_radius(4.0),
     )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Compact ghost button for quiet inline/footer actions.
@@ -804,8 +828,9 @@ pub fn ghost_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::R
         egui::Button::new(egui::RichText::new(label).color(p.subtext).small())
             .fill(egui::Color32::TRANSPARENT)
             .stroke(egui::Stroke::NONE)
-            .corner_radius(6.0),
+            .corner_radius(4.0),
     )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Destructive red button for danger-zone actions.
@@ -814,8 +839,111 @@ pub fn danger_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::
         egui::Button::new(egui::RichText::new(label).color(p.danger).strong())
             .fill(p.danger_bg)
             .stroke(egui::Stroke::new(1.0_f32, p.danger_border))
-            .corner_radius(6.0),
+            .corner_radius(4.0),
     )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Flat Zalo PC popup menu row (`34px`, subtle hover fill, optional left icon & right chevron).
+pub fn menu_row(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: Option<crate::ui::icons::Icon>,
+    label: &str,
+    danger: bool,
+    has_chevron: bool,
+) -> egui::Response {
+    let w = ui.available_width().max(150.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, p.row_hover);
+    }
+    let fg = if danger { p.danger } else { p.text };
+    let text_x = if let Some(ic) = icon {
+        crate::ui::icons::paint_icon(
+            ui.painter(),
+            egui::pos2(rect.left() + 16.0, rect.center().y),
+            14.5,
+            ic,
+            if danger { p.danger } else { p.subtext },
+        );
+        rect.left() + 34.0
+    } else {
+        rect.left() + 12.0
+    };
+    ui.painter().text(
+        egui::pos2(text_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        fg,
+    );
+    if has_chevron {
+        crate::ui::icons::paint_icon(
+            ui.painter(),
+            egui::pos2(rect.right() - 12.0, rect.center().y),
+            11.0,
+            crate::ui::icons::Icon::ChevronRight,
+            p.subtext,
+        );
+    }
+    resp
+}
+
+/// Flat Zalo PC popup checkable row with optional color dot (for `Phân loại` and filters).
+pub fn menu_check_row(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    checked: bool,
+    dot_color: Option<egui::Color32>,
+    label: &str,
+) -> egui::Response {
+    let w = ui.available_width().max(160.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, p.row_hover);
+    }
+    let mut x = rect.left() + 10.0;
+    let check_rect =
+        egui::Rect::from_center_size(egui::pos2(x + 7.0, rect.center().y), egui::vec2(14.0, 14.0));
+    if checked {
+        ui.painter().rect_filled(check_rect, 3.0, p.primary);
+        crate::ui::icons::paint_icon(
+            ui.painter(),
+            check_rect.center(),
+            9.5,
+            crate::ui::icons::Icon::Check,
+            egui::Color32::WHITE,
+        );
+    } else {
+        ui.painter().rect_stroke(
+            check_rect,
+            3.0,
+            egui::Stroke::new(1.2_f32, p.muted),
+            egui::StrokeKind::Inside,
+        );
+    }
+    x += 22.0;
+    if let Some(col) = dot_color {
+        crate::ui::icons::paint_icon(
+            ui.painter(),
+            egui::pos2(x + 6.0, rect.center().y),
+            12.0,
+            crate::ui::icons::Icon::Tag,
+            col,
+        );
+        x += 19.0;
+    }
+    ui.painter().text(
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        p.text,
+    );
+    resp
 }
 
 /// Clean pill-style selectable tab button.
@@ -840,6 +968,7 @@ pub fn pill_tab(
             .stroke(stroke)
             .corner_radius(14.0),
     )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Official Zalo PC flat underline tab (`Tất cả`, `Chưa đọc`, `Lưu trữ`).
@@ -850,17 +979,32 @@ pub fn underline_tab(
     selected: bool,
     label: &str,
 ) -> egui::Response {
-    let fg = if selected { p.primary } else { p.subtext };
-    let resp = ui.add(
-        egui::Button::new(egui::RichText::new(label).color(fg).size(14.5).strong())
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE)
-            .min_size(egui::vec2(0.0, 28.0)),
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(14.0),
+        if selected { p.primary } else { p.subtext },
+    );
+    let desired = egui::vec2(galley.size().x + 8.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fg = if selected {
+        p.primary
+    } else if resp.hovered() {
+        p.text
+    } else {
+        p.subtext
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(14.0),
+        fg,
     );
     if selected {
         let bar = egui::Rect::from_min_size(
-            egui::pos2(resp.rect.left() + 4.0, resp.rect.bottom() - 2.0),
-            egui::vec2((resp.rect.width() - 8.0).max(16.0), 2.0),
+            egui::pos2(rect.left() + 2.0, rect.bottom() - 2.0),
+            egui::vec2((rect.width() - 4.0).max(16.0), 2.0),
         );
         ui.painter().rect_filled(bar, 1.0, p.primary);
     }
@@ -917,11 +1061,11 @@ pub fn badge_pill(ui: &mut egui::Ui, text: &str, bg: egui::Color32) {
     egui::Frame::NONE
         .fill(bg)
         .corner_radius(10.0)
-        .inner_margin(egui::Margin::symmetric(6, 1))
+        .inner_margin(egui::Margin::symmetric(5, 1))
         .show(ui, |ui| {
             ui.colored_label(
                 egui::Color32::WHITE,
-                egui::RichText::new(text).size(10.5).strong(),
+                egui::RichText::new(text).size(10.0).strong(),
             );
         });
 }
@@ -1006,9 +1150,9 @@ pub fn toggle_switch(
         let track_bg = if *on {
             p.primary
         } else if p.is_dark {
-            egui::Color32::from_rgb(72, 82, 96)
+            p.border
         } else {
-            egui::Color32::from_rgb(194, 203, 214)
+            p.muted.gamma_multiply(0.55)
         };
         painter.rect_filled(track_rect, track_h * 0.5, track_bg);
         let thumb_r = 7.5_f32;

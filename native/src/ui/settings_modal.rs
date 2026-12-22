@@ -6,6 +6,7 @@ use crate::models::{
     BlockedUserItem, ConversationStorageStat, OwnProfile, OwnProfileUpdate, PrivacySettings,
     QuickMessageItem, SavedAccountSummary,
 };
+use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemeMode, ThemePalette};
 use crate::updater::UpdateUiStatus;
 use crate::version;
@@ -185,12 +186,12 @@ pub fn render_profile_modal(
             ui.set_min_width(390.0);
             let banner_w = ui.available_width();
             let (banner_rect, _) =
-                ui.allocate_exact_size(egui::vec2(banner_w, 60.0), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(banner_w, 82.0), egui::Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(banner_rect, 8.0, p.primary);
             painter.circle_filled(
                 egui::pos2(banner_rect.right() - 34.0, banner_rect.top() + 26.0),
-                42.0,
+                44.0,
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
             );
             painter.circle_filled(
@@ -199,20 +200,28 @@ pub fn render_profile_modal(
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18),
             );
 
-            ui.add_space(8.0);
             if let Some(prof) = &state.profile {
-                ui.horizontal(|ui| {
+                let av_size = 72.0_f32;
+                let av_rect = egui::Rect::from_min_size(
+                    egui::pos2(banner_rect.left() + 14.0, banner_rect.bottom() - av_size * 0.52),
+                    egui::vec2(av_size, av_size),
+                );
+                ui.painter().circle_filled(av_rect.center(), av_size * 0.5 + 3.0, p.surface);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(av_rect), |ui| {
                     theme::draw_avatar_ex(
                         ui,
                         p,
                         &prof.name,
-                        72.0,
+                        av_size,
                         false,
                         false,
                         own_avatar_tex,
                         Some(true),
                     );
-                    ui.add_space(10.0);
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(av_size + 26.0);
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(&prof.name)
@@ -286,7 +295,7 @@ pub fn render_profile_modal(
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::primary_button(ui, p, "Lưu cập nhật hồ sơ").clicked() {
                         actions.push(SettingsAction::UpdateOwnProfile(OwnProfileUpdate {
                             name: state.name_input.trim().to_string(),
@@ -420,15 +429,15 @@ pub fn render_settings_modal(
                             ui.set_width(theme::SETTINGS_MENU_W - 16.0);
                             ui.set_min_height(460.0);
                             ui.add_space(4.0);
-                        for (tab, lbl) in [
-                            (SettingsTab::General, "Cài đặt chung"),
-                            (SettingsTab::Security, "Tài khoản & Bảo mật"),
-                            (SettingsTab::Privacy, "Quyền riêng tư"),
-                            (SettingsTab::DataStorage, "Quản lý dữ liệu"),
-                            (SettingsTab::Appearance, "Giao diện"),
-                            (SettingsTab::Notifications, "Thông báo"),
-                            (SettingsTab::QuickMessages, "Tin nhắn nhanh (/)"),
-                            (SettingsTab::SyncAndUpdate, "Đồng bộ & Cập nhật"),
+                        for (tab, icon, lbl) in [
+                            (SettingsTab::General, Icon::Settings, "Cài đặt chung"),
+                            (SettingsTab::Security, Icon::Lock, "Tài khoản & Bảo mật"),
+                            (SettingsTab::Privacy, Icon::Contacts, "Quyền riêng tư"),
+                            (SettingsTab::DataStorage, Icon::Folder, "Quản lý dữ liệu"),
+                            (SettingsTab::Appearance, Icon::Image, "Giao diện"),
+                            (SettingsTab::Notifications, Icon::VolumeOn, "Thông báo"),
+                            (SettingsTab::QuickMessages, Icon::QuickMsg, "Tin nhắn nhanh (/)"),
+                            (SettingsTab::SyncAndUpdate, Icon::Cloud, "Đồng bộ & Cập nhật"),
                         ] {
                             let selected = state.tab == tab;
                             let (rect, resp) = ui.allocate_exact_size(
@@ -445,11 +454,18 @@ pub fn render_settings_modal(
                             if bg != egui::Color32::TRANSPARENT {
                                 ui.painter().rect_filled(rect, 6.0, bg);
                             }
+                            icons::paint_icon(
+                                ui.painter(),
+                                egui::pos2(rect.left() + 18.0, rect.center().y),
+                                15.5,
+                                icon,
+                                if selected { p.primary } else { p.subtext },
+                            );
                             ui.painter().text(
-                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                egui::pos2(rect.left() + 36.0, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 lbl,
-                                egui::FontId::proportional(14.0),
+                                egui::FontId::proportional(13.5),
                                 if selected { p.primary } else { p.text },
                             );
                             if resp
@@ -1109,7 +1125,8 @@ pub fn render_settings_modal(
                                             );
                                             ui.add_space(4.0);
                                             ui.vertical(|ui| {
-                                                ui.set_max_width(256.0);
+                                                let name_w = (ui.available_width() - 88.0).max(120.0);
+                                                ui.set_max_width(name_w);
                                                 ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(&st.name)
@@ -1400,8 +1417,31 @@ pub fn render_settings_modal(
                                 {
                                     actions.push(SettingsAction::ChangeTheme(mode));
                                 }
-                                ui.add_space(4.0);
-                                if ui.radio(selected, mode.label()).clicked() && !selected {
+                                ui.add_space(5.0);
+                                let (rr, rresp) = ui.allocate_exact_size(
+                                    egui::vec2(142.0, 22.0),
+                                    egui::Sense::click(),
+                                );
+                                let rresp = rresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let rc = egui::pos2(rr.left() + 10.0, rr.center().y);
+                                if selected {
+                                    ui.painter().circle_filled(rc, 7.5, p.primary);
+                                    ui.painter().circle_filled(rc, 3.0, egui::Color32::WHITE);
+                                } else {
+                                    ui.painter().circle_stroke(
+                                        rc,
+                                        7.5,
+                                        egui::Stroke::new(1.3_f32, p.muted),
+                                    );
+                                }
+                                ui.painter().text(
+                                    egui::pos2(rr.left() + 25.0, rr.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    mode.label(),
+                                    egui::FontId::proportional(13.5),
+                                    if selected { p.primary } else { p.text },
+                                );
+                                if rresp.clicked() && !selected {
                                     actions.push(SettingsAction::ChangeTheme(mode));
                                 }
                             });

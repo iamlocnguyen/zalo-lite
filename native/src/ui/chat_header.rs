@@ -30,7 +30,7 @@ impl ZaloLiteApp {
         let active_meta = active_meta.cloned();
         let mut local_esc = *esc_consumed;
         // Top header bar (68px exact Zalo PC geometry: crisp surface + 48px avatar + bottom hairline divider)
-        egui::TopBottomPanel::top("chat_header")
+        let hdr_resp = egui::TopBottomPanel::top("chat_header")
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
@@ -39,11 +39,6 @@ impl ZaloLiteApp {
             )
             .show(ctx, |ui| {
                 let header_rect = ui.max_rect().expand2(egui::vec2(16.0, 10.0));
-                ui.painter().hline(
-                    header_rect.x_range(),
-                    header_rect.bottom(),
-                    egui::Stroke::new(1.0_f32, p.border),
-                );
                 ui.horizontal(|ui| {
                     let own_uid = self
                         .state
@@ -53,7 +48,7 @@ impl ZaloLiteApp {
                         .unwrap_or("");
                     let is_cloud_header = active_tt == 0 && !own_uid.is_empty() && own_uid == active_tid;
                     // Reserve exact right-cluster width (Cloud only renders Search + Drawer).
-                    let right_cluster_w = if is_cloud_header { 80.0_f32 } else { 152.0_f32 };
+                    let right_cluster_w = if is_cloud_header { 80.0_f32 } else { 160.0_f32 };
                     let left_max_w = (ui.available_width() - right_cluster_w).max(96.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(left_max_w, theme::AVATAR_L),
@@ -198,65 +193,57 @@ impl ZaloLiteApp {
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
-                            let tag_resp = icons::icon_button(
-                                ui,
-                                &p,
-                                Icon::Tag,
-                                12.5,
-                                egui::vec2(20.0, 18.0),
-                                p.subtext,
-                                self.labels.iter().any(|l| l.conversations.iter().any(|id| id == &active_tid)),
-                                "Gắn nhãn phân loại",
-                            );
-                            egui::Popup::menu(&tag_resp).show(|ui| {
-                                if self.labels.is_empty() {
-                                    if ui.button("Tải nhãn phân loại từ Zalo").clicked() {
-                                        self.spawn_task(ctx, |api, tx| match api.get_labels() {
-                                            Ok(labels) => {
-                                                let _ = tx.send(UiEvent::LabelsLoaded(labels));
-                                            }
-                                            Err(e) => {
-                                                let _ = tx.send(UiEvent::Toast(e));
-                                            }
-                                        });
-                                        ui.close();
-                                    }
-                                } else {
-                                    for l in &self.labels {
-                                        let assigned = l.conversations.iter().any(|id| id == &active_tid);
-                                        let l_col = theme::parse_hex_color(&l.color, p.primary);
-                                        let row_resp = ui
-                                            .horizontal(|ui| {
-                                                let (dot_r, _) = ui.allocate_exact_size(
-                                                    egui::vec2(12.0, 18.0),
-                                                    egui::Sense::hover(),
-                                                );
-                                                ui.painter().circle_filled(dot_r.center(), 4.5, l_col);
-                                                let prefix = if assigned { "✓ " } else { "" };
-                                                ui.button(format!("{prefix}{}", l.text))
-                                            })
-                                            .inner;
-                                        if row_resp.clicked() {
-                                            let lid = l.id;
-                                            let tid = active_tid.clone();
-                                            self.spawn_task(ctx, move |api, tx| {
-                                                match api.toggle_conversation_label(lid, &tid) {
-                                                    Ok(updated) => {
-                                                        let _ = tx.send(UiEvent::LabelsLoaded(updated));
-                                                    }
-                                                    Err(e) => {
-                                                        let _ = tx.send(UiEvent::Toast(e));
-                                                    }
+                            if !is_cloud_header {
+                                let tag_resp = icons::icon_button(
+                                    ui,
+                                    &p,
+                                    Icon::Tag,
+                                    12.5,
+                                    egui::vec2(20.0, 18.0),
+                                    p.subtext,
+                                    self.labels.iter().any(|l| l.conversations.iter().any(|id| id == &active_tid)),
+                                    "Gắn nhãn phân loại",
+                                );
+                                egui::Popup::menu(&tag_resp).show(|ui| {
+                                    ui.set_min_width(185.0);
+                                    if self.labels.is_empty() {
+                                        if theme::menu_row(ui, &p, Some(Icon::Tag), "Tải nhãn phân loại", false, false).clicked() {
+                                            self.spawn_task(ctx, |api, tx| match api.get_labels() {
+                                                Ok(labels) => {
+                                                    let _ = tx.send(UiEvent::LabelsLoaded(labels));
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx.send(UiEvent::Toast(e));
                                                 }
                                             });
                                             ui.close();
                                         }
+                                    } else {
+                                        for l in &self.labels {
+                                            let assigned = l.conversations.iter().any(|id| id == &active_tid);
+                                            let tag_col = theme::parse_hex_color(&l.color, p.primary);
+                                            if theme::menu_check_row(ui, &p, assigned, Some(tag_col), &l.text).clicked() {
+                                                let lid = l.id;
+                                                let tid = active_tid.clone();
+                                                self.spawn_task(ctx, move |api, tx| {
+                                                    match api.toggle_conversation_label(lid, &tid) {
+                                                        Ok(updated) => {
+                                                            let _ = tx.send(UiEvent::LabelsLoaded(updated));
+                                                        }
+                                                        Err(e) => {
+                                                            let _ = tx.send(UiEvent::Toast(e));
+                                                        }
+                                                    }
+                                                });
+                                                ui.close();
+                                            }
+                                        }
                                     }
+                                });
+                                for l in self.labels.iter().filter(|l| l.conversations.iter().any(|id| id == &active_tid)).take(2) {
+                                    let l_col = theme::parse_hex_color(&l.color, p.primary);
+                                    theme::badge_pill(ui, &truncate_chars(&l.text, 10), l_col);
                                 }
-                            });
-                            for l in self.labels.iter().filter(|l| l.conversations.iter().any(|id| id == &active_tid)).take(2) {
-                                let l_col = theme::parse_hex_color(&l.color, p.primary);
-                                theme::badge_pill(ui, &truncate_chars(&l.text, 10), l_col);
                             }
                             let is_personal_cloud = active_tt == 0
                                 && self
@@ -374,7 +361,7 @@ impl ZaloLiteApp {
                                 .as_ref()
                                 .is_some_and(|a| !a.user_id.is_empty() && a.user_id == active_tid);
                         if !is_cloud_header_rt {
-                        // Overflow menu (•••): flat vector Icon::More trigger matching header icon buttons
+                        // Overflow menu (•••): flat borderless Icon::More trigger matching header icon buttons
                         let more_resp = icons::icon_button(
                             ui,
                             &p,
@@ -386,12 +373,13 @@ impl ZaloLiteApp {
                             "Tùy chọn hội thoại",
                         );
                         egui::Popup::menu(&more_resp).show(|ui| {
+                            ui.set_min_width(205.0);
                             let pin_lbl = if is_pinned {
                                 "Bỏ ghim hội thoại"
                             } else {
                                 "Ghim hội thoại"
                             };
-                            if ui.button(pin_lbl).clicked() {
+                            if theme::menu_row(ui, &p, Some(Icon::Pin), pin_lbl, false, false).clicked() {
                                 let tid = active_tid.clone();
                                 let next = !is_pinned;
                                 self.spawn_task(ctx, move |api, tx| {
@@ -416,7 +404,7 @@ impl ZaloLiteApp {
                             }
 
                             if is_muted {
-                                if ui.button("Bật thông báo").clicked() {
+                                if theme::menu_row(ui, &p, Some(Icon::VolumeOn), "Bật thông báo", false, false).clicked() {
                                     let tid = active_tid.clone();
                                     self.spawn_task(ctx, move |api, tx| {
                                         match api.toggle_mute_duration(active_tt, &tid, 0) {
@@ -437,13 +425,14 @@ impl ZaloLiteApp {
                                 }
                             } else {
                                 ui.menu_button("Tắt thông báo", |ui| {
+                                    ui.set_min_width(180.0);
                                     for (lbl, dur) in [
                                         ("Trong 1 giờ", 3600i64),
                                         ("Trong 4 giờ", 14400i64),
                                         ("Đến 8:00 sáng", seconds_until_next_8am_local()),
                                         ("Cho đến khi tôi mở lại", -1i64),
                                     ] {
-                                        if ui.button(lbl).clicked() {
+                                        if theme::menu_row(ui, &p, None, lbl, false, false).clicked() {
                                             let tid = active_tid.clone();
                                             self.spawn_task(ctx, move |api, tx| {
                                                 match api.toggle_mute_duration(active_tt, &tid, dur) {
@@ -466,7 +455,7 @@ impl ZaloLiteApp {
                                 });
                             }
 
-                            if ui.button("Đánh dấu chưa đọc").clicked() {
+                            if theme::menu_row(ui, &p, Some(Icon::Chat), "Đánh dấu chưa đọc", false, false).clicked() {
                                 let tid = active_tid.clone();
                                 self.spawn_task(ctx, move |api, tx| {
                                     if let Err(e) = api.mark_unread(active_tt, &tid) {
@@ -483,7 +472,7 @@ impl ZaloLiteApp {
 
                             if active_tt == 1 {
                                 ui.separator();
-                                if ui.button("Tạo bình chọn nhóm").clicked() {
+                                if theme::menu_row(ui, &p, Some(Icon::Important), "Tạo bình chọn nhóm", false, false).clicked() {
                                     self.show_poll_modal = true;
                                     self.poll_question.clear();
                                     self.poll_options = vec![String::new(), String::new()];
@@ -703,6 +692,16 @@ impl ZaloLiteApp {
                         });
                 }
             });
+        let hdr_rect = hdr_resp.response.rect;
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("chat_header_divider"),
+        ))
+        .hline(
+            hdr_rect.x_range(),
+            hdr_rect.bottom(),
+            egui::Stroke::new(1.0_f32, p.border_soft),
+        );
 
         // Floating Zalo PC in-chat search bar (`Ctrl+F`) with `k/N` hit counter & ‹/› stepping
         if self.inline_search_open {
