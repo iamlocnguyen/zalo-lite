@@ -138,7 +138,7 @@ pub fn render_peer_profile_modal(
                         actions.push(PeerProfileAction::FetchAvatar(detail.avatar.clone()));
                     }
                     let av_tex = avatar_cache.get(&detail.avatar);
-                    let st_low = detail.online_status.trim().to_ascii_lowercase();
+                    let st_low = detail.online_status.trim().to_lowercase();
                     let is_online = if st_low.is_empty() {
                         None
                     } else if st_low.contains("offline")

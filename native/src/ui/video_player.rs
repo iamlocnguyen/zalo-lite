@@ -194,7 +194,8 @@ impl VideoPlayerState {
 
                 match dec.next_frame() {
                     Ok(Some(frame)) => {
-                        let target_elapsed = frame.pos_ms.saturating_sub(anchor_pos_ms);
+                        let mut target_elapsed = frame.pos_ms.saturating_sub(anchor_pos_ms);
+                        let saved_anchor_pos_ms = anchor_pos_ms;
                         loop {
                             while let Ok(cmd) = cmd_rx.try_recv() {
                                 match cmd {
@@ -204,6 +205,9 @@ impl VideoPlayerState {
                                         paused = true;
                                     }
                                     DecoderCmd::Resume => {
+                                        if paused {
+                                            anchor_pos_ms = saved_anchor_pos_ms;
+                                        }
                                         paused = false;
                                         play_anchor = Instant::now();
                                     }
@@ -211,6 +215,7 @@ impl VideoPlayerState {
                                         let _ = dec.seek_ms(target_ms);
                                         anchor_pos_ms = target_ms;
                                         play_anchor = Instant::now();
+                                        target_elapsed = 0;
                                     }
                                 }
                             }
@@ -247,7 +252,17 @@ impl VideoPlayerState {
                                 let _ = dec.seek_ms(target_ms);
                                 anchor_pos_ms = target_ms;
                                 play_anchor = Instant::now();
-                                paused = false;
+                                // Keep decoder paused to match UI `state.playing == false`; show preview frame.
+                                paused = true;
+                                if let Ok(Some(frame)) = dec.next_frame() {
+                                    let _ = ev_tx.try_send(DecoderEvent::Frame {
+                                        width: frame.width,
+                                        height: frame.height,
+                                        rgba: frame.rgba,
+                                        pos_ms: frame.pos_ms,
+                                    });
+                                    ctx_bg.request_repaint();
+                                }
                             }
                             Ok(DecoderCmd::Resume) => {
                                 let _ = dec.seek_ms(0);

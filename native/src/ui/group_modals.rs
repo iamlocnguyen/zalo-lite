@@ -27,7 +27,7 @@ pub fn render_create_group_modal(
 
     let mut submit: Option<(String, Vec<String>)> = None;
     let mut open = state.open;
-    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     egui::Window::new("Tạo nhóm")
         .open(&mut open)
         .order(egui::Order::Foreground)

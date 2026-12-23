@@ -641,7 +641,7 @@ pub fn render_composer_popover(
     };
     let est_h = match state.active {
         ComposerPopup::Sticker | ComposerPopup::Gif => 348.0_f32,
-        ComposerPopup::More => if is_group { 216.0_f32 } else { 152.0_f32 },
+        ComposerPopup::More => if is_group { 244.0_f32 } else { 168.0_f32 },
         _ => 336.0_f32,
     };
     let anchor_x = match state.active {
@@ -676,7 +676,7 @@ pub fn render_composer_popover(
                 })
                 .show(ui, |ui| {
                     ui.set_width(if state.active == ComposerPopup::More {
-                        pop_w
+                        pop_w - 2.0
                     } else {
                         pop_w - 20.0
                     });

@@ -473,31 +473,56 @@ pub fn render_screenshot_overlay(
                                     from_norm(norm_rect.min),
                                     from_norm(norm_rect.max),
                                 );
-                                let cell = 10.0_f32;
-                                let cols = ((r.width() / cell).ceil() as usize).clamp(1, 64);
-                                let rows = ((r.height() / cell).ceil() as usize).clamp(1, 64);
+                                // Adaptive cell size + single Mesh draw call keeps preview fast and covers any box size.
+                                let cell = 12.0_f32
+                                    .max(r.width() / 24.0)
+                                    .max(r.height() / 24.0);
+                                let cols = ((r.width() / cell).ceil() as usize).max(1);
+                                let rows = ((r.height() / cell).ceil() as usize).max(1);
+                                let mut mesh = egui::Mesh::default();
+                                mesh.vertices.reserve(cols * rows * 4);
+                                mesh.indices.reserve(cols * rows * 6);
+                                let light = egui::Color32::from_rgba_unmultiplied(120, 130, 145, 195);
+                                let dark = egui::Color32::from_rgba_unmultiplied(60, 70, 85, 195);
                                 for gy in 0..rows {
+                                    let y0 = r.top() + gy as f32 * cell;
+                                    let y1 = (y0 + cell).min(r.bottom());
                                     for gx in 0..cols {
-                                        let min_p = egui::pos2(
-                                            r.left() + gx as f32 * cell,
-                                            r.top() + gy as f32 * cell,
-                                        );
-                                        let max_p = egui::pos2(
-                                            (min_p.x + cell).min(r.right()),
-                                            (min_p.y + cell).min(r.bottom()),
-                                        );
-                                        let shade = if (gx + gy) % 2 == 0 {
-                                            egui::Color32::from_rgba_unmultiplied(120, 130, 145, 195)
-                                        } else {
-                                            egui::Color32::from_rgba_unmultiplied(60, 70, 85, 195)
-                                        };
-                                        painter.rect_filled(
-                                            egui::Rect::from_min_max(min_p, max_p),
-                                            0.0,
-                                            shade,
-                                        );
+                                        let x0 = r.left() + gx as f32 * cell;
+                                        let x1 = (x0 + cell).min(r.right());
+                                        let shade = if (gx + gy) % 2 == 0 { light } else { dark };
+                                        let base = mesh.vertices.len() as u32;
+                                        mesh.vertices.push(egui::epaint::Vertex {
+                                            pos: egui::pos2(x0, y0),
+                                            uv: egui::epaint::WHITE_UV,
+                                            color: shade,
+                                        });
+                                        mesh.vertices.push(egui::epaint::Vertex {
+                                            pos: egui::pos2(x1, y0),
+                                            uv: egui::epaint::WHITE_UV,
+                                            color: shade,
+                                        });
+                                        mesh.vertices.push(egui::epaint::Vertex {
+                                            pos: egui::pos2(x1, y1),
+                                            uv: egui::epaint::WHITE_UV,
+                                            color: shade,
+                                        });
+                                        mesh.vertices.push(egui::epaint::Vertex {
+                                            pos: egui::pos2(x0, y1),
+                                            uv: egui::epaint::WHITE_UV,
+                                            color: shade,
+                                        });
+                                        mesh.indices.extend_from_slice(&[
+                                            base,
+                                            base + 1,
+                                            base + 2,
+                                            base,
+                                            base + 2,
+                                            base + 3,
+                                        ]);
                                     }
                                 }
+                                painter.add(egui::Shape::mesh(mesh));
                                 painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0_f32, egui::Color32::WHITE), egui::StrokeKind::Middle);
                             }
                         }

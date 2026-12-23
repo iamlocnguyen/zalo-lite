@@ -453,12 +453,6 @@ pub fn render_info_drawer(
                     }),
             )
             .show(ctx, |ui| {
-                let inner = ui.max_rect();
-                ui.painter().vline(
-                    inner.left() - 14.0 + 0.5,
-                    inner.top()..=(inner.bottom() + 10.0),
-                    egui::Stroke::new(1.0_f32, p.border_soft),
-                );
                 draw_contents(ui, state, &mut queued_avatars, &mut actions);
             });
         let dr = dr_resp.response.rect;
@@ -692,13 +686,14 @@ fn render_info_tab(
         conv.thread_type.hash(&mut h);
         conv.thread_id.hash(&mut h);
         messages.len().hash(&mut h);
-        if let Some(first) = messages.first() {
-            first.msg_id.hash(&mut h);
-        }
-        if let Some(last) = messages.last() {
-            last.msg_id.hash(&mut h);
-            last.deleted.hash(&mut h);
-            last.url.hash(&mut h);
+        for m in messages {
+            m.msg_id.hash(&mut h);
+            m.deleted.hash(&mut h);
+            m.url.hash(&mut h);
+            m.attachments.len().hash(&mut h);
+            for att in &m.attachments {
+                att.url.hash(&mut h);
+            }
         }
         h.finish().max(1)
     };
@@ -720,7 +715,10 @@ fn render_info_tab(
             if m.kind == "image" {
                 let full = if !m.url.is_empty() { &m.url } else { &m.thumb };
                 let thumb = if !m.thumb.is_empty() { &m.thumb } else { &m.url };
-                if full.starts_with("https://") && state.recent_images.len() < 8 {
+                if full.starts_with("https://")
+                    && state.recent_images.len() < 8
+                    && !state.recent_images.iter().any(|(f, _)| f == full)
+                {
                     state.recent_images.push((full.to_string(), thumb.to_string()));
                 }
             }
@@ -1331,7 +1329,8 @@ fn render_info_tab(
                             false,
                             "Tùy chọn thành viên",
                         );
-                        egui::Popup::menu(&more_resp).show(|ui| {
+                        let more_popup_id = ui.id().with(("drawer_member_menu", &m.user_id));
+                        egui::Popup::menu(&more_resp).id(more_popup_id).show(|ui| {
                             ui.set_min_width(195.0);
                             if theme::menu_row(ui, p, Some(Icon::Info), "Xem hồ sơ", false, false).clicked() {
                                 actions.push(DrawerAction::ViewUserProfile(m.user_id.clone()));

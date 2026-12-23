@@ -478,6 +478,7 @@ fn render_forward_modal(
         "Chuyển tiếp tin nhắn (tối đa 5)".to_string()
     };
 
+    let mut close_now = false;
     egui::Window::new(fwd_title)
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -514,7 +515,7 @@ fn render_forward_modal(
             let right_w = (total_w - left_w - 14.0).max(140.0);
 
             ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
+                let left_resp = ui.vertical(|ui| {
                     ui.set_width(left_w);
                     ui.label(egui::RichText::new("Trò chuyện gần đây").small().strong().color(p.subtext));
                     ui.add_space(4.0);
@@ -532,6 +533,7 @@ fn render_forward_modal(
                                 }
                                 let key = format!("{}:{}", c.thread_type, c.thread_id);
                                 let checked = ui_state.forward_selected.contains_key(&key);
+                                let at_limit = !checked && ui_state.forward_selected.len() >= 5;
                                 let is_cloud = c.is_personal_cloud(mctx.own_uid);
                                 let av_tex = if is_cloud {
                                     None
@@ -540,10 +542,20 @@ fn render_forward_modal(
                                 };
                                 let (rr, rresp) = ui.allocate_exact_size(
                                     egui::vec2(left_w - 8.0, 38.0),
-                                    egui::Sense::click(),
+                                    if at_limit {
+                                        egui::Sense::hover()
+                                    } else {
+                                        egui::Sense::click()
+                                    },
                                 );
-                                let rresp = rresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if rresp.hovered() {
+                                let rresp = if at_limit {
+                                    rresp.on_hover_text(
+                                        "Chỉ có thể chuyển tiếp tối đa 5 cuộc trò chuyện cùng lúc.",
+                                    )
+                                } else {
+                                    rresp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                };
+                                if rresp.hovered() && !at_limit {
                                     ui.painter().rect_filled(rr, 6.0, p.row_hover);
                                 }
                                 let cc = egui::pos2(rr.left() + 14.0, rr.center().y);
@@ -551,7 +563,14 @@ fn render_forward_modal(
                                     ui.painter().circle_filled(cc, 8.5, p.primary);
                                     icons::paint_icon(ui.painter(), cc, 10.0, Icon::Check, egui::Color32::WHITE);
                                 } else {
-                                    ui.painter().circle_stroke(cc, 8.5, egui::Stroke::new(1.3_f32, p.muted));
+                                    ui.painter().circle_stroke(
+                                        cc,
+                                        8.5,
+                                        egui::Stroke::new(
+                                            1.3_f32,
+                                            if at_limit { p.border_soft } else { p.muted },
+                                        ),
+                                    );
                                 }
                                 ui.scope_builder(
                                     egui::UiBuilder::new().max_rect(
@@ -574,24 +593,20 @@ fn render_forward_modal(
                                             );
                                             ui.add(
                                                 egui::Label::new(
-                                                    egui::RichText::new(disp.as_ref()).color(p.text),
+                                                    egui::RichText::new(disp.as_ref()).color(
+                                                        if at_limit { p.muted } else { p.text },
+                                                    ),
                                                 )
                                                 .truncate(),
                                             );
                                         });
                                     },
                                 );
-                                if rresp.clicked() {
+                                if rresp.clicked() && !at_limit {
                                     if !checked {
-                                        if ui_state.forward_selected.len() < 5 {
-                                            ui_state
-                                                .forward_selected
-                                                .insert(key, (c.thread_type, c.thread_id.clone()));
-                                        } else {
-                                            actions.push(AppModalAction::Toast(
-                                                "Chỉ có thể chuyển tiếp tối đa 5 cuộc trò chuyện cùng lúc.".into(),
-                                            ));
-                                        }
+                                        ui_state
+                                            .forward_selected
+                                            .insert(key, (c.thread_type, c.thread_id.clone()));
                                     } else {
                                         ui_state.forward_selected.remove(&key);
                                     }
@@ -603,7 +618,7 @@ fn render_forward_modal(
                 let sep_r = ui.available_rect_before_wrap();
                 ui.painter().vline(
                     sep_r.left(),
-                    sep_r.top()..=(sep_r.top() + 266.0),
+                    left_resp.response.rect.top()..=left_resp.response.rect.bottom(),
                     egui::Stroke::new(1.0_f32, p.border_soft),
                 );
                 ui.add_space(10.0);
@@ -630,7 +645,7 @@ fn render_forward_modal(
                                     egui::RichText::new("Chọn tối đa 5 hội thoại").small(),
                                 );
                             }
-                            for (k, (tt, tid)) in &ui_state.forward_selected {
+                            for (k, (tt, tid)) in ui_state.forward_selected.iter() {
                                 let name = mctx
                                     .conversations
                                     .iter()
@@ -692,10 +707,14 @@ fn render_forward_modal(
                     }
                 });
                 if theme::secondary_button(ui, p, "Hủy").clicked() {
-                    open = false;
+                    close_now = true;
                 }
             });
         });
+
+    if close_now {
+        open = false;
+    }
 
     if do_forward {
         if let Some((src_tt, src_tid, _)) = mctx.active_thread {

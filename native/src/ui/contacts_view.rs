@@ -1046,12 +1046,12 @@ fn render_requests_tab(
                 });
             } else {
                 for chunk in state.incoming_requests.chunks(cols) {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for req in chunk {
                             ui.allocate_ui(egui::vec2(card_w, 126.0), |ui| {
                                 theme::card_frame(p).show(ui, |ui| {
-                                    ui.set_width((card_w - 24.0).max(160.0));
+                                    ui.set_width((card_w - 26.0).max(160.0));
                                     ui.horizontal(|ui| {
                                         let av_url = lookup_conv_avatar(conversations, 0, &req.user_id);
                                         let av_tex = queue_avatar_if_missing(
@@ -1166,12 +1166,12 @@ fn render_requests_tab(
                 });
             } else {
                 for chunk in state.sent_requests.chunks(cols) {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for s in chunk {
                             ui.allocate_ui(egui::vec2(card_w, 92.0), |ui| {
                                 theme::card_frame(p).show(ui, |ui| {
-                                    ui.set_width((card_w - 24.0).max(160.0));
+                                    ui.set_width((card_w - 26.0).max(160.0));
                                     ui.horizontal(|ui| {
                                         let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
                                         let av_tex = queue_avatar_if_missing(
@@ -1237,12 +1237,12 @@ fn render_requests_tab(
             if !state.suggestions.is_empty() {
                 let items: Vec<_> = state.suggestions.iter().take(15).collect();
                 for chunk in items.chunks(cols) {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for s in chunk {
                             ui.allocate_ui(egui::vec2(card_w, 66.0), |ui| {
                                 theme::card_frame(p).show(ui, |ui| {
-                                    ui.set_width((card_w - 24.0).max(160.0));
+                                    ui.set_width((card_w - 26.0).max(160.0));
                                     ui.horizontal(|ui| {
                                         let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
                                         let av_tex = queue_avatar_if_missing(

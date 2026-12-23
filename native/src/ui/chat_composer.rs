@@ -1115,8 +1115,6 @@ impl ZaloLiteApp {
                             });
                         ui.add_space(4.0);
                     }
-                    // Tier 1 / Tier 2 separator is drawn full-width below the clipboard check.
-
                     // Unified rounded input card with integrated Send pill (`composer_id` & `ime_busy_flag` read above).
                     let (plain_enter, ime_commit) = ctx.input(|i| {
                         let ime = ime_busy_flag

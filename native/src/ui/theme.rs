@@ -327,7 +327,7 @@ pub struct ThemePalette {
 pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     is_dark: false,
     nav_blue: egui::Color32::from_rgb(0x00, 0x68, 0xFF),
-    nav_blue_active: egui::Color32::from_rgb(0x00, 0x5A, 0xE0),
+    nav_blue_active: egui::Color32::from_rgb(0x00, 0x45, 0xAD), // --button-primary-hover
     nav_rail_bg: egui::Color32::from_rgb(0x00, 0x5A, 0xE0),
     nav_rail_active: egui::Color32::from_black_alpha(64), // rgba(0, 0, 0, 0.25)
     nav_rail_hover: egui::Color32::from_black_alpha(38),  // rgba(0, 0, 0, 0.15)
@@ -378,7 +378,7 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
 pub const ZALO_DARK: ThemePalette = ThemePalette {
     is_dark: true,
     nav_blue: egui::Color32::from_rgb(0x00, 0x68, 0xFF),
-    nav_blue_active: egui::Color32::from_rgb(0x00, 0x5A, 0xE0),
+    nav_blue_active: egui::Color32::from_rgb(0x00, 0x45, 0xAD), // --button-primary-hover
     nav_rail_bg: egui::Color32::from_rgb(0x12, 0x14, 0x16),
     // Opaque tile matching `#121416` blended with `hsla(0,0%,100%,0.05)` so icon cutouts stay crisp.
     nav_rail_active: egui::Color32::from_rgb(0x1E, 0x20, 0x22),
@@ -1039,7 +1039,7 @@ pub fn bubble_shadow(p: &ThemePalette) -> egui::Shadow {
             21,
             39,
             71,
-            if p.is_dark { 60 } else { 24 },
+            if p.is_dark { 64 } else { 42 },
         ),
     }
 }

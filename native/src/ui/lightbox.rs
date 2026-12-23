@@ -164,27 +164,58 @@ pub fn render_lightbox(
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         open = false;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::R) && !i.modifiers.any()) {
-        state.rotate(ctx, true);
-    }
-    if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Num0)) {
-        state.zoom = 1.0;
-    }
-    if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Equals)) {
-        state.zoom = (state.zoom + 0.25).min(6.0);
-    }
-    if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Minus)) {
-        state.zoom = (state.zoom - 0.25).max(0.5);
-    }
-
     let (can_prev, can_next) = nav_pos
         .map(|(cur, total)| (cur > 1, cur < total))
         .unwrap_or((false, false));
-    if can_prev && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-        actions.push(LightboxAction::Prev);
-    }
-    if can_next && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-        actions.push(LightboxAction::Next);
+    if !ctx.wants_keyboard_input() {
+        let mut do_rotate = false;
+        let mut zoom_op = 0i8;
+        let mut do_prev = false;
+        let mut do_next = false;
+        ctx.input_mut(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.command;
+            let cmd_mod = if i.modifiers.command {
+                egui::Modifiers::COMMAND
+            } else {
+                egui::Modifiers::CTRL
+            };
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::R) {
+                do_rotate = true;
+            }
+            if cmd && i.consume_key(cmd_mod, egui::Key::Num0) {
+                zoom_op = 1;
+            }
+            if cmd
+                && (i.consume_key(cmd_mod, egui::Key::Equals)
+                    || i.consume_key(cmd_mod, egui::Key::Plus))
+            {
+                zoom_op = 2;
+            }
+            if cmd && i.consume_key(cmd_mod, egui::Key::Minus) {
+                zoom_op = -1;
+            }
+            if can_prev && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                do_prev = true;
+            }
+            if can_next && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                do_next = true;
+            }
+        });
+        if do_rotate {
+            state.rotate(ctx, true);
+        }
+        match zoom_op {
+            1 => state.zoom = 1.0,
+            2 => state.zoom = (state.zoom + 0.25).min(6.0),
+            -1 => state.zoom = (state.zoom - 0.25).max(0.5),
+            _ => {}
+        }
+        if do_prev {
+            actions.push(LightboxAction::Prev);
+        }
+        if do_next {
+            actions.push(LightboxAction::Next);
+        }
     }
 
     // Always render the photo viewer in unified dark chrome matching real Zalo PC.

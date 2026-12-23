@@ -2566,9 +2566,7 @@ pub fn render_chat_feed(
                                             && att_kind != "sticker"
                                             && att_kind != "image"
                                         {
-                                            let lbl = if att_kind == "image" {
-                                                "Ảnh đính kèm"
-                                            } else if !att_name.is_empty() {
+                                            let lbl = if !att_name.is_empty() {
                                                 att_name
                                             } else {
                                                 "Tệp đính kèm"
@@ -2840,18 +2838,25 @@ pub fn render_chat_feed(
                             }
                         }
                     };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-                        if m.is_self {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if m.is_self {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
                                 ui.add_space(10.0);
                                 reaction_row(ui);
+                            },
+                        );
+                    } else {
+                        let indent = theme::AVATAR_M + select_gutter + 16.0;
+                        ui.horizontal(|ui| {
+                            ui.add_space(indent);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                                reaction_row(ui);
                             });
-                        } else {
-                            ui.add_space(theme::AVATAR_M + select_gutter + 16.0);
-                            reaction_row(ui);
-                        }
-                    });
+                        });
+                    }
                     ui.add_space(2.0);
                 }
 

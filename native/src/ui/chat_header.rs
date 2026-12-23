@@ -424,34 +424,48 @@ impl ZaloLiteApp {
                                     ui.close();
                                 }
                             } else {
-                                ui.menu_button("Tắt thông báo", |ui| {
-                                    ui.set_min_width(180.0);
-                                    for (lbl, dur) in [
-                                        ("Trong 1 giờ", 3600i64),
-                                        ("Trong 4 giờ", 14400i64),
-                                        ("Đến 8:00 sáng", seconds_until_next_8am_local()),
-                                        ("Cho đến khi tôi mở lại", -1i64),
-                                    ] {
-                                        if theme::menu_row(ui, &p, None, lbl, false, false).clicked() {
-                                            let tid = active_tid.clone();
-                                            self.spawn_task(ctx, move |api, tx| {
-                                                match api.toggle_mute_duration(active_tt, &tid, dur) {
-                                                    Ok(muted) => {
-                                                        let _ = tx.send(UiEvent::ConversationMuted(
-                                                            active_tt,
-                                                            tid,
-                                                            muted,
-                                                        ));
-                                                        let _ = tx.send(UiEvent::Toast("Đã tắt thông báo hội thoại.".into()));
-                                                    }
-                                                    Err(e) => {
-                                                        let _ = tx.send(UiEvent::Toast(e));
-                                                    }
+                                ui.scope(|ui| {
+                                    let w = &mut ui.style_mut().visuals.widgets;
+                                    w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                                    w.inactive.bg_stroke = egui::Stroke::NONE;
+                                    w.inactive.corner_radius = egui::CornerRadius::same(4);
+                                    w.hovered.weak_bg_fill = p.row_hover;
+                                    w.hovered.bg_fill = p.row_hover;
+                                    w.hovered.bg_stroke = egui::Stroke::NONE;
+                                    w.hovered.corner_radius = egui::CornerRadius::same(4);
+                                    ui.style_mut().spacing.button_padding = egui::vec2(12.0, 6.0);
+                                    ui.menu_button(
+                                        egui::RichText::new("Tắt thông báo").size(13.5).color(p.text),
+                                        |ui| {
+                                            ui.set_min_width(180.0);
+                                            for (lbl, dur) in [
+                                                ("Trong 1 giờ", 3600i64),
+                                                ("Trong 4 giờ", 14400i64),
+                                                ("Đến 8:00 sáng", seconds_until_next_8am_local()),
+                                                ("Cho đến khi tôi mở lại", -1i64),
+                                            ] {
+                                                if theme::menu_row(ui, &p, None, lbl, false, false).clicked() {
+                                                    let tid = active_tid.clone();
+                                                    self.spawn_task(ctx, move |api, tx| {
+                                                        match api.toggle_mute_duration(active_tt, &tid, dur) {
+                                                            Ok(muted) => {
+                                                                let _ = tx.send(UiEvent::ConversationMuted(
+                                                                    active_tt,
+                                                                    tid,
+                                                                    muted,
+                                                                ));
+                                                                let _ = tx.send(UiEvent::Toast("Đã tắt thông báo hội thoại.".into()));
+                                                            }
+                                                            Err(e) => {
+                                                                let _ = tx.send(UiEvent::Toast(e));
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.close();
                                                 }
-                                            });
-                                            ui.close();
-                                        }
-                                    }
+                                            }
+                                        },
+                                    );
                                 });
                             }
 
