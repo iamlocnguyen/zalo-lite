@@ -127,7 +127,7 @@ pub fn render_peer_profile_modal(
                     let (banner_rect, _) =
                         ui.allocate_exact_size(egui::vec2(banner_w, 86.0), egui::Sense::hover());
                     let painter = ui.painter();
-                    painter.rect_filled(banner_rect, 8.0, p.primary);
+                    painter.rect_filled(banner_rect, 8.0, p.nav_blue);
                     painter.circle_filled(
                         egui::pos2(banner_rect.right() - 28.0, banner_rect.top() + 26.0),
                         48.0,

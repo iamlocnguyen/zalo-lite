@@ -680,7 +680,7 @@ fn render_info_tab(
                 actions.push(DrawerAction::TogglePin(!conv.pinned));
             }
             if conv.thread_type == 1 {
-                if drawer_round_action(&mut cols[2], p, Icon::Contacts, false, "Bảng tin\nnhóm") {
+                if drawer_round_action(&mut cols[2], p, Icon::Group, false, "Bảng tin\nnhóm") {
                     state.tab = DrawerTab::Board;
                     actions.push(DrawerAction::LoadGroupBoard);
                     actions.push(DrawerAction::LoadReminders);
@@ -868,17 +868,21 @@ fn render_info_tab(
                         egui::Color32::WHITE,
                     );
                     ui.vertical(|ui| {
-                        let short_name = if fname.chars().count() > 34 {
-                            let s: String = fname.chars().take(33).collect();
-                            format!("{s}…")
-                        } else {
-                            fname.clone()
-                        };
-                        ui.hyperlink_to(
-                            egui::RichText::new(short_name).small().strong().color(p.text),
-                            url,
-                        )
-                        .on_hover_text(fname);
+                        ui.set_max_width((ui.available_width() - 4.0).max(80.0));
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(fname).small().strong().color(p.text),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(fname)
+                            .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        }
                         ui.colored_label(
                             p.muted,
                             egui::RichText::new(format_drawer_ts(*ts)).size(10.5),
@@ -912,14 +916,18 @@ fn render_info_tab(
             ui.colored_label(p.muted, egui::RichText::new("Chưa có liên kết nào").small());
         } else {
             for (lbl, url, ts) in recent_links {
-                let short_lbl = if lbl.chars().count() > 40 {
-                    let s: String = lbl.chars().take(39).collect();
-                    format!("{s}…")
-                } else {
-                    lbl.clone()
-                };
-                ui.hyperlink_to(egui::RichText::new(short_lbl).small().color(p.primary), url)
-                    .on_hover_text(url);
+                if ui
+                    .add(
+                        egui::Label::new(egui::RichText::new(lbl).small().color(p.primary))
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(url)
+                    .clicked()
+                {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
                 ui.colored_label(
                     p.muted,
                     egui::RichText::new(format_drawer_ts(*ts)).size(10.5),
@@ -1007,15 +1015,14 @@ fn render_info_tab(
                     );
                     let row = ui
                         .horizontal(|ui| {
-                            theme::draw_avatar_ex(
+                            theme::draw_group_avatar(
                                 ui,
                                 p,
                                 &g_disp,
                                 28.0,
-                                true,
-                                false,
                                 g_av,
-                                None,
+                                &[],
+                                g.member_count,
                             );
                             ui.add(
                                 egui::Label::new(
@@ -1292,7 +1299,11 @@ fn render_info_tab(
                 }
             }
         } else {
-            egui::CollapsingHeader::new("Thêm nhanh từ danh bạ").show(ui, |ui| {
+            let quick_open_id = egui::Id::new("drawer_quick_add_contacts_open");
+            let mut quick_open = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(quick_open_id).unwrap_or(false));
+            if drawer_section_header(ui, p, "Thêm nhanh từ danh bạ", &mut quick_open) {
                 let mut shown = 0_usize;
                 for f in add_candidates {
                     shown += 1;
@@ -1322,7 +1333,9 @@ fn render_info_tab(
                         egui::RichText::new("Tất cả bạn bè gợi ý đã có trong nhóm.").small(),
                     );
                 }
-            });
+            }
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(quick_open_id, quick_open));
         }
 
         if members.len() > 8 || !state.member_search.is_empty() {
@@ -1442,7 +1455,7 @@ fn render_info_tab(
                                     ui.close();
                                 }
                                 if m.role == 1
-                                    && theme::menu_row(ui, p, Some(Icon::Contacts), "Gỡ quyền phó nhóm", false, false).clicked()
+                                    && theme::menu_row(ui, p, Some(Icon::User), "Gỡ quyền phó nhóm", false, false).clicked()
                                 {
                                     actions.push(DrawerAction::ToggleGroupDeputy(
                                         m.user_id.clone(),
@@ -1587,15 +1600,9 @@ fn render_info_tab(
     }
 
     if !conv.is_personal_cloud(own_id) {
-        ui.add_space(10.0);
-        theme::drawer_band_divider(ui, p);
         ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("Vùng nguy hiểm")
-                .strong()
-                .color(p.danger),
-        );
-        ui.add_space(4.0);
+        theme::drawer_band_divider(ui, p);
+        ui.add_space(2.0);
         if state.confirm_danger.as_deref() == Some("delete_chat") {
             ui.horizontal(|ui| {
                 if theme::danger_button(ui, p, "Xác nhận xóa lịch sử").clicked() {
@@ -1606,7 +1613,7 @@ fn render_info_tab(
                     state.confirm_danger = None;
                 }
             });
-        } else if theme::danger_button(ui, p, "Xóa lịch sử trò chuyện").clicked() {
+        } else if theme::menu_row(ui, p, Some(Icon::Trash), "Xóa lịch sử trò chuyện", true, false).clicked() {
             state.confirm_danger = Some("delete_chat".to_string());
         }
     }
@@ -1617,7 +1624,6 @@ fn render_info_tab(
             || members
                 .iter()
                 .any(|m| !own_id.is_empty() && m.user_id == own_id && m.role == 2);
-        ui.add_space(6.0);
         if state.confirm_danger.as_deref() == Some("leave") {
             ui.horizontal(|ui| {
                 if theme::danger_button(ui, p, "Xác nhận rời nhóm").clicked() {
@@ -1628,12 +1634,11 @@ fn render_info_tab(
                     state.confirm_danger = None;
                 }
             });
-        } else if theme::danger_button(ui, p, "Rời nhóm").clicked() {
+        } else if theme::menu_row(ui, p, Some(Icon::Logout), "Rời nhóm", true, false).clicked() {
             state.confirm_danger = Some("leave".to_string());
         }
 
         if own_is_owner {
-            ui.add_space(6.0);
             if state.confirm_danger.as_deref() == Some("disperse") {
                 ui.horizontal(|ui| {
                     if theme::danger_button(ui, p, "Xác nhận giải tán nhóm").clicked() {
@@ -1644,7 +1649,7 @@ fn render_info_tab(
                         state.confirm_danger = None;
                     }
                 });
-            } else if theme::danger_button(ui, p, "Giải tán nhóm (Trưởng nhóm)").clicked() {
+            } else if theme::menu_row(ui, p, Some(Icon::Trash), "Giải tán nhóm", true, false).clicked() {
                 state.confirm_danger = Some("disperse".to_string());
             }
         }
@@ -1667,9 +1672,12 @@ fn render_image_thumb_tile(
         full
     };
     if let Some(tex) = image_cache.get(key) {
+        let box_sz = egui::vec2(cell_sz, cell_sz);
+        let uv = theme::cover_crop_uv(tex.size_vec2(), box_sz);
         let resp = ui
             .add(
-                egui::Image::new((tex.id(), egui::vec2(cell_sz, cell_sz)))
+                egui::Image::new((tex.id(), box_sz))
+                    .uv(uv)
                     .corner_radius(6.0)
                     .sense(egui::Sense::click()),
             )
@@ -1773,14 +1781,21 @@ fn render_media_tab(
                         Icon::File,
                         p.primary,
                     );
-                    let short_name = if fname.chars().count() > 36 {
-                        let s: String = fname.chars().take(35).collect();
-                        format!("{s}…")
-                    } else {
-                        fname.clone()
-                    };
                     if item.url.starts_with("https://") || item.url.starts_with("http://") {
-                        ui.hyperlink_to(short_name, &item.url).on_hover_text(&fname);
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(&fname).small().color(p.primary),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(&fname)
+                            .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&item.url));
+                        }
                     } else {
                         ui.add(egui::Label::new(egui::RichText::new(fname).small()).truncate());
                     }
@@ -1800,14 +1815,21 @@ fn render_media_tab(
                 } else {
                     &item.url
                 };
-                let short_disp = if display.chars().count() > 46 {
-                    let s: String = display.chars().take(45).collect();
-                    format!("{s}…")
-                } else {
-                    display.to_string()
-                };
                 if item.url.starts_with("http") {
-                    ui.hyperlink_to(short_disp, &item.url).on_hover_text(&item.url);
+                    if ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(display).small().color(p.primary),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(&item.url)
+                        .clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&item.url));
+                    }
                 } else {
                     ui.add(
                         egui::Label::new(egui::RichText::new(display).small())
@@ -2185,10 +2207,17 @@ fn render_search_tab(
                 .unwrap_or("Đã chọn");
             format!("{name} ▾")
         };
-        ui.menu_button(egui::RichText::new(sender_lbl).small(), |ui| {
-            if ui
-                .selectable_label(state.search_sender_id.is_empty(), "Tất cả người gửi")
-                .clicked()
+        let sender_btn = theme::pill_tab(ui, p, !state.search_sender_id.is_empty(), &sender_lbl);
+        egui::Popup::menu(&sender_btn).show(|ui| {
+            ui.set_min_width(185.0);
+            if theme::menu_check_row(
+                ui,
+                p,
+                state.search_sender_id.is_empty(),
+                None,
+                "Tất cả người gửi",
+            )
+            .clicked()
             {
                 state.search_sender_id.clear();
                 trigger_search = true;
@@ -2196,7 +2225,7 @@ fn render_search_tab(
             }
             for m in members.iter().take(40) {
                 let sel = state.search_sender_id == m.user_id;
-                if ui.selectable_label(sel, &m.display_name).clicked() {
+                if theme::menu_check_row(ui, p, sel, None, &m.display_name).clicked() {
                     state.search_sender_id = m.user_id.clone();
                     trigger_search = true;
                     ui.close();
@@ -2210,16 +2239,16 @@ fn render_search_tab(
             3 => "30 ngày qua ▾",
             _ => "Ngày gửi ▾",
         };
-        ui.menu_button(egui::RichText::new(date_lbl).small(), |ui| {
+        let date_btn = theme::pill_tab(ui, p, state.search_date_range != 0, date_lbl);
+        egui::Popup::menu(&date_btn).show(|ui| {
+            ui.set_min_width(160.0);
             for (idx, lbl) in [
                 (0_usize, "Mọi thời điểm"),
                 (1, "Hôm nay"),
                 (2, "7 ngày qua"),
                 (3, "30 ngày qua"),
             ] {
-                if ui
-                    .selectable_label(state.search_date_range == idx, lbl)
-                    .clicked()
+                if theme::menu_check_row(ui, p, state.search_date_range == idx, None, lbl).clicked()
                 {
                     state.search_date_range = idx;
                     trigger_search = true;

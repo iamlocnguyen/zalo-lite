@@ -81,7 +81,7 @@ impl ZaloLiteApp {
                             }
                         }
                         if remap_to_cloud {
-                            self.select_conversation(ctx, 0, own_uid, "Cloud của tôi".into());
+                            self.select_conversation(ctx, 0, own_uid, "My Documents".into());
                         }
                     }
                     self.sync_notify_state(ctx);
@@ -944,7 +944,7 @@ impl ZaloLiteApp {
                             .as_ref()
                             .is_some_and(|(tt, tid, _)| *tt == 0 && tid == &thread_id);
                         if !already_viewing {
-                            self.select_conversation(ctx, 0, thread_id, "Cloud của tôi".into());
+                            self.select_conversation(ctx, 0, thread_id, "My Documents".into());
                         } else if synced_count > 0 {
                             self.nav_gen = self.nav_gen.wrapping_add(1);
                             let gen = self.nav_gen;
@@ -969,7 +969,7 @@ impl ZaloLiteApp {
                         }
                     }
                     if synced_count > 0 {
-                        self.toast(format!("Đã đồng bộ {synced_count} tin Cloud của tôi."));
+                        self.toast(format!("Đã đồng bộ {synced_count} tin My Documents."));
                     }
                 }
                 UiEvent::ChatHistoryCleared {

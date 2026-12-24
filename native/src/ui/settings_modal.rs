@@ -219,7 +219,7 @@ pub fn render_profile_modal(
                     let (banner_rect, _) =
                         ui.allocate_exact_size(egui::vec2(banner_w, 82.0), egui::Sense::hover());
                     let painter = ui.painter();
-                    painter.rect_filled(banner_rect, 8.0, p.primary);
+                    painter.rect_filled(banner_rect, 8.0, p.nav_blue);
                     painter.circle_filled(
                         egui::pos2(banner_rect.right() - 34.0, banner_rect.top() + 26.0),
                         44.0,
@@ -459,17 +459,55 @@ pub fn render_settings_modal(
     let mut open = state.open;
     let close_now = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let avail_w = ctx.content_rect().width();
+    let win_w = 808.0_f32.min((avail_w - 32.0).max(460.0));
+    let inner_min_w = (win_w - 40.0).max(420.0);
+    let compact_settings = inner_min_w < 640.0;
     egui::Window::new("Cài đặt")
         .order(egui::Order::Foreground)
-        .open(&mut open)
+        .title_bar(false)
         .collapsible(false)
-        .resizable(true)
+        .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(theme::modal_window_frame(ctx, p))
-        .default_width(808.0_f32.min((avail_w - 32.0).max(480.0)))
+        .default_width(win_w)
         .show(ctx, |ui| {
-            // Zalo PC 26.12.10 geometry: 228px left setting-menu + gap + 28px card pad + >=480px content = 768px inner min.
-            ui.set_min_width(768.0_f32.min((avail_w - 64.0).max(440.0)));
+            // Fixed-size Zalo PC 26.12.10 geometry clamped cleanly to viewport on narrow windows.
+            ui.set_min_width(inner_min_w);
+            ui.set_max_width(inner_min_w);
+            // Left-aligned title header matching live Zalo PC 26.12.10 Settings modal.
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Cài đặt")
+                        .strong()
+                        .size(16.5)
+                        .color(p.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icons::icon_button(
+                        ui,
+                        p,
+                        Icon::Close,
+                        15.0,
+                        egui::vec2(28.0, 28.0),
+                        p.subtext,
+                        false,
+                        "Đóng (Esc)",
+                    )
+                    .clicked()
+                    {
+                        open = false;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let h_div_r = ui.max_rect();
+            let h_div_y = ui.cursor().top();
+            ui.painter().hline(
+                (h_div_r.left() - 16.0)..=(h_div_r.right() + 16.0),
+                h_div_y,
+                egui::Stroke::new(1.0_f32, p.border_soft),
+            );
+            ui.add_space(10.0);
             ui.horizontal_top(|ui| {
                 // Left category rail (matching official Zalo PC 26.12.10 2-column Settings layout)
                 egui::Frame::NONE
@@ -478,13 +516,14 @@ pub fn render_settings_modal(
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.set_width(theme::SETTINGS_MENU_W - 16.0);
+                            let rail_w = if compact_settings { 164.0 } else { theme::SETTINGS_MENU_W - 16.0 };
+                            ui.set_width(rail_w);
                             ui.set_min_height(460.0);
                             ui.add_space(4.0);
                         for (tab, icon, lbl) in [
                             (SettingsTab::General, Icon::Settings, "Cài đặt chung"),
                             (SettingsTab::Security, Icon::Lock, "Tài khoản & Bảo mật"),
-                            (SettingsTab::Privacy, Icon::Contacts, "Quyền riêng tư"),
+                            (SettingsTab::Privacy, Icon::User, "Quyền riêng tư"),
                             (SettingsTab::DataStorage, Icon::Folder, "Quản lý dữ liệu"),
                             (SettingsTab::Appearance, Icon::Image, "Giao diện"),
                             (SettingsTab::Notifications, Icon::VolumeOn, "Thông báo"),
@@ -557,10 +596,17 @@ pub fn render_settings_modal(
                     .inner_margin(egui::Margin::symmetric(14, 12))
                     .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.set_min_width(480.0);
+                    let content_w = if compact_settings {
+                        (inner_min_w - 164.0 - 52.0).max(200.0)
+                    } else {
+                        480.0
+                    };
+                    let max_h = (ctx.content_rect().height() - 160.0).clamp(260.0, 720.0);
+                    ui.set_min_width(content_w);
+                    ui.set_max_width(content_w);
                     egui::ScrollArea::vertical()
-                        .min_scrolled_height(460.0)
-                        .max_height((ctx.content_rect().height() - 120.0).clamp(360.0, 720.0))
+                        .min_scrolled_height(max_h.min(460.0))
+                        .max_height(max_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
             match state.tab {
@@ -1227,14 +1273,14 @@ pub fn render_settings_modal(
                         );
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            if theme::primary_button(ui, p, "Sao lưu dữ liệu (.db)").clicked() {
+                            if theme::primary_button(ui, p, "Sao lưu (.db)").clicked() {
                                 actions.push(SettingsAction::BackupDatabase);
                             }
-                            if theme::secondary_button(ui, p, "Khôi phục từ bản sao lưu...").clicked() {
+                            if theme::secondary_button(ui, p, "Khôi phục...").clicked() {
                                 actions.push(SettingsAction::RestoreDatabase);
                             }
                             ui.add_enabled_ui(has_active_thread, |ui| {
-                                if theme::secondary_button(ui, p, "Xuất chat đang mở (HTML)").clicked() {
+                                if theme::secondary_button(ui, p, "Xuất HTML").clicked() {
                                     actions.push(SettingsAction::ExportActiveChat);
                                 }
                             });
@@ -1310,16 +1356,30 @@ pub fn render_settings_modal(
                                             } else {
                                                 avatar_cache.get(&st.avatar_url)
                                             };
-                                            theme::draw_avatar_ex(
-                                                ui,
-                                                p,
-                                                &st.name,
-                                                28.0,
-                                                st.thread_type == 1,
-                                                false,
-                                                av_tex,
-                                                None,
-                                            );
+                                            let is_cloud_stat = st.thread_type == 0
+                                                && (st.name == "Cloud của tôi" || st.name == "My Documents");
+                                            if st.thread_type == 1 {
+                                                theme::draw_group_avatar(
+                                                    ui,
+                                                    p,
+                                                    &st.name,
+                                                    28.0,
+                                                    av_tex,
+                                                    &[],
+                                                    0,
+                                                );
+                                            } else {
+                                                theme::draw_avatar_ex(
+                                                    ui,
+                                                    p,
+                                                    if is_cloud_stat { "My Documents" } else { &st.name },
+                                                    28.0,
+                                                    false,
+                                                    is_cloud_stat,
+                                                    if is_cloud_stat { None } else { av_tex },
+                                                    None,
+                                                );
+                                            }
                                             ui.add_space(4.0);
                                             ui.vertical(|ui| {
                                                 let name_w = (ui.available_width() - 88.0).max(120.0);
@@ -2024,7 +2084,7 @@ pub fn render_shortcuts_modal(
             let m = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
             let shortcuts = [
                 (format!("{m} + 1 / 2 / 3"), "Chuyển nhanh Tin nhắn / Danh bạ / Việc cần làm"),
-                (format!("{m} + 4"), "Mở nhanh My Documents (Cloud của tôi)"),
+                (format!("{m} + 4"), "Mở nhanh My Documents"),
                 (format!("{m} + ,"), "Mở Cài đặt"),
                 (format!("{m} + K"), "Tìm kiếm nhanh hội thoại, bạn bè, tin nhắn"),
                 (format!("{m} + F"), "Tìm kiếm tin nhắn trong hội thoại đang mở"),

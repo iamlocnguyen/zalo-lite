@@ -5,7 +5,6 @@ use crate::models::{Conversation, UiEvent};
 use crate::ui::app_modals::{PendingConfirm, PendingConfirmAction};
 use crate::ui::icons::{self, Icon};
 use crate::ui::info_drawer::DrawerTab;
-use crate::ui::sidebar::seconds_until_next_8am_local;
 use crate::ui::theme::{self, ThemePalette};
 use crate::{truncate_chars, ZaloLiteApp};
 
@@ -47,9 +46,9 @@ impl ZaloLiteApp {
                         .map(|a| a.user_id.as_str())
                         .unwrap_or("");
                     let is_cloud_header = active_tt == 0 && !own_uid.is_empty() && own_uid == active_tid;
-                    // Reserve exact right-cluster width (Cloud only renders Search + Drawer).
-                    let right_cluster_w = if is_cloud_header { 80.0_f32 } else { 160.0_f32 };
-                    let left_max_w = (ui.available_width() - right_cluster_w).max(96.0);
+                    // Reserve exact right-cluster width (Cloud: Search+Drawer; others: UsersPlus+Search+Drawer).
+                    let right_cluster_w = if is_cloud_header { 80.0_f32 } else { 116.0_f32 };
+                    let left_max_w = (ui.available_width() - right_cluster_w).max(52.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(left_max_w, theme::AVATAR_L),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -153,7 +152,8 @@ impl ZaloLiteApp {
                     }
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
-                        ui.set_max_width((left_max_w - 60.0).max(60.0));
+                        let text_w = (left_max_w - 56.0).max(24.0);
+                        ui.set_max_width(text_w);
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Label::new(
@@ -193,6 +193,84 @@ impl ZaloLiteApp {
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
+                            let is_personal_cloud = active_tt == 0
+                                && self
+                                    .state
+                                    .account
+                                    .as_ref()
+                                    .is_some_and(|a| !a.user_id.is_empty() && a.user_id == active_tid);
+                            let is_oa_header = active_meta
+                                .as_ref()
+                                .is_some_and(Conversation::is_official_account);
+                            let is_stranger = active_meta.as_ref().is_some_and(|c| {
+                                let own_uid = self
+                                    .state
+                                    .account
+                                    .as_ref()
+                                    .map(|a| a.user_id.as_str())
+                                    .unwrap_or("");
+                                c.is_confirmed_stranger(own_uid)
+                            });
+                            let group_member_count = if active_tt == 1 {
+                                self.group_members.get(&active_tid).map(|v| v.len()).unwrap_or_else(|| {
+                                    active_meta.as_ref().map(|c| c.member_count as usize).unwrap_or(0)
+                                })
+                            } else {
+                                0
+                            };
+
+                            // Live Zalo PC 26.12.10 group subtitle order: `[person] N thành viên | [tag]`.
+                            if active_tt == 1 {
+                                let member_lbl = if group_member_count > 0 {
+                                    format!("{group_member_count} thành viên")
+                                } else {
+                                    "Nhóm trò chuyện".to_string()
+                                };
+                                let member_resp = ui
+                                    .horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let (ur, _) = ui.allocate_exact_size(
+                                            egui::vec2(14.0, 14.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        icons::paint_icon(
+                                            ui.painter(),
+                                            ur.center(),
+                                            13.0,
+                                            Icon::User,
+                                            p.subtext,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(member_lbl)
+                                                    .small()
+                                                    .color(p.subtext),
+                                            )
+                                            .truncate(),
+                                        );
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Xem danh sách thành viên nhóm");
+                                if member_resp.clicked() {
+                                    self.drawer.open = true;
+                                    self.drawer.tab = DrawerTab::Info;
+                                    if !self.group_members.contains_key(&active_tid) {
+                                        let gid = active_tid.clone();
+                                        self.spawn_task(ctx, move |api, tx| {
+                                            if let Ok(members) = api.get_group_members(&gid) {
+                                                let _ = tx.send(UiEvent::GroupMembers {
+                                                    group_id: gid,
+                                                    members,
+                                                });
+                                            }
+                                        });
+                                    }
+                                }
+                                ui.colored_label(p.border, egui::RichText::new("|").small());
+                            }
+
                             if !is_cloud_header {
                                 let tag_resp = icons::icon_button(
                                     ui,
@@ -245,37 +323,9 @@ impl ZaloLiteApp {
                                     theme::badge_pill(ui, &truncate_chars(&l.text, 10), l_col);
                                 }
                             }
-                            let is_personal_cloud = active_tt == 0
-                                && self
-                                    .state
-                                    .account
-                                    .as_ref()
-                                    .is_some_and(|a| !a.user_id.is_empty() && a.user_id == active_tid);
-                            let is_oa_header = active_meta
-                                .as_ref()
-                                .is_some_and(Conversation::is_official_account);
-                            let is_stranger = active_meta.as_ref().is_some_and(|c| {
-                                let own_uid = self
-                                    .state
-                                    .account
-                                    .as_ref()
-                                    .map(|a| a.user_id.as_str())
-                                    .unwrap_or("");
-                                c.is_confirmed_stranger(own_uid)
-                            });
-                            let group_member_count = if active_tt == 1 {
-                                self.group_members.get(&active_tid).map(|v| v.len()).unwrap_or_else(|| {
-                                    active_meta.as_ref().map(|c| c.member_count as usize).unwrap_or(0)
-                                })
-                            } else {
-                                0
-                            };
+
                             let kind = if active_tt == 1 {
-                                if group_member_count > 0 {
-                                    format!("{group_member_count} thành viên")
-                                } else {
-                                    "Nhóm trò chuyện".to_string()
-                                }
+                                String::new()
                             } else if is_personal_cloud {
                                 "Lưu trữ cá nhân".to_string()
                             } else if is_oa_header {
@@ -297,34 +347,9 @@ impl ZaloLiteApp {
                                 } else {
                                     p.subtext
                                 };
-                                let sub_resp = ui.add(
-                                    egui::Label::new(egui::RichText::new(kind).small().color(sub_color))
-                                        .sense(if active_tt == 1 {
-                                            egui::Sense::click()
-                                        } else {
-                                            egui::Sense::hover()
-                                        }),
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(kind).small().color(sub_color)),
                                 );
-                                if active_tt == 1
-                                    && sub_resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("Xem danh sách thành viên nhóm")
-                                        .clicked()
-                                {
-                                    self.drawer.open = true;
-                                    self.drawer.tab = DrawerTab::Info;
-                                    if !self.group_members.contains_key(&active_tid) {
-                                        let gid = active_tid.clone();
-                                        self.spawn_task(ctx, move |api, tx| {
-                                            if let Ok(members) = api.get_group_members(&gid) {
-                                                let _ = tx.send(UiEvent::GroupMembers {
-                                                    group_id: gid,
-                                                    members,
-                                                });
-                                            }
-                                        });
-                                    }
-                                }
                             }
                             let is_header_typing = !self.typing_threads.is_empty()
                                 && self
@@ -360,163 +385,6 @@ impl ZaloLiteApp {
                                 .account
                                 .as_ref()
                                 .is_some_and(|a| !a.user_id.is_empty() && a.user_id == active_tid);
-                        if !is_cloud_header_rt {
-                        // Overflow menu (•••): flat borderless Icon::More trigger matching header icon buttons
-                        let more_resp = icons::icon_button(
-                            ui,
-                            &p,
-                            Icon::More,
-                            16.5,
-                            egui::vec2(32.0, 32.0),
-                            p.subtext,
-                            false,
-                            "Tùy chọn hội thoại",
-                        );
-                        egui::Popup::menu(&more_resp).show(|ui| {
-                            ui.set_min_width(205.0);
-                            let pin_lbl = if is_pinned {
-                                "Bỏ ghim hội thoại"
-                            } else {
-                                "Ghim hội thoại"
-                            };
-                            if theme::menu_row(ui, &p, Some(Icon::Pin), pin_lbl, false, false).clicked() {
-                                let tid = active_tid.clone();
-                                let next = !is_pinned;
-                                self.spawn_task(ctx, move |api, tx| {
-                                    match api.toggle_pin(active_tt, &tid, next) {
-                                        Ok(p) => {
-                                            let _ = tx.send(UiEvent::ContactsSynced);
-                                            let _ = tx.send(UiEvent::Toast(
-                                                if p {
-                                                    "Đã ghim hội thoại."
-                                                } else {
-                                                    "Đã bỏ ghim hội thoại."
-                                                }
-                                                .into(),
-                                            ));
-                                        }
-                                        Err(e) => {
-                                            let _ = tx.send(UiEvent::Toast(e));
-                                        }
-                                    }
-                                });
-                                ui.close();
-                            }
-
-                            if is_muted {
-                                if theme::menu_row(ui, &p, Some(Icon::Bell), "Bật thông báo", false, false).clicked() {
-                                    let tid = active_tid.clone();
-                                    self.spawn_task(ctx, move |api, tx| {
-                                        match api.toggle_mute_duration(active_tt, &tid, 0) {
-                                            Ok(muted) => {
-                                                let _ = tx.send(UiEvent::ConversationMuted(
-                                                    active_tt,
-                                                    tid,
-                                                    muted,
-                                                ));
-                                                let _ = tx.send(UiEvent::Toast("Đã bật lại thông báo.".into()));
-                                            }
-                                            Err(e) => {
-                                                let _ = tx.send(UiEvent::Toast(e));
-                                            }
-                                        }
-                                    });
-                                    ui.close();
-                                }
-                            } else {
-                                ui.scope(|ui| {
-                                    let w = &mut ui.style_mut().visuals.widgets;
-                                    w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                                    w.inactive.bg_stroke = egui::Stroke::NONE;
-                                    w.inactive.corner_radius = egui::CornerRadius::same(4);
-                                    w.hovered.weak_bg_fill = p.row_hover;
-                                    w.hovered.bg_fill = p.row_hover;
-                                    w.hovered.bg_stroke = egui::Stroke::NONE;
-                                    w.hovered.corner_radius = egui::CornerRadius::same(4);
-                                    ui.style_mut().spacing.button_padding = egui::vec2(12.0, 6.0);
-                                    ui.menu_button(
-                                        egui::RichText::new("Tắt thông báo").size(13.5).color(p.text),
-                                        |ui| {
-                                            ui.set_min_width(180.0);
-                                            for (lbl, dur) in [
-                                                ("Trong 1 giờ", 3600i64),
-                                                ("Trong 4 giờ", 14400i64),
-                                                ("Đến 8:00 sáng", seconds_until_next_8am_local()),
-                                                ("Cho đến khi tôi mở lại", -1i64),
-                                            ] {
-                                                if theme::menu_row(ui, &p, None, lbl, false, false).clicked() {
-                                                    let tid = active_tid.clone();
-                                                    self.spawn_task(ctx, move |api, tx| {
-                                                        match api.toggle_mute_duration(active_tt, &tid, dur) {
-                                                            Ok(muted) => {
-                                                                let _ = tx.send(UiEvent::ConversationMuted(
-                                                                    active_tt,
-                                                                    tid,
-                                                                    muted,
-                                                                ));
-                                                                let _ = tx.send(UiEvent::Toast("Đã tắt thông báo hội thoại.".into()));
-                                                            }
-                                                            Err(e) => {
-                                                                let _ = tx.send(UiEvent::Toast(e));
-                                                            }
-                                                        }
-                                                    });
-                                                    ui.close();
-                                                }
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-
-                            if theme::menu_row(ui, &p, Some(Icon::Chat), "Đánh dấu chưa đọc", false, false).clicked() {
-                                let tid = active_tid.clone();
-                                self.spawn_task(ctx, move |api, tx| {
-                                    if let Err(e) = api.mark_unread(active_tt, &tid) {
-                                        let _ = tx.send(UiEvent::Toast(e));
-                                    } else {
-                                        let _ = tx.send(UiEvent::ContactsSynced);
-                                        let _ = tx.send(UiEvent::Toast(
-                                            "Đã đánh dấu chưa đọc.".into(),
-                                        ));
-                                    }
-                                });
-                                ui.close();
-                            }
-
-                            ui.separator();
-                            if theme::menu_row(ui, &p, Some(Icon::Clock), "Tạo nhắc hẹn", false, false).clicked() {
-                                self.show_reminder_modal = true;
-                                self.reminder_title.clear();
-                                self.reminder_preset = 0;
-                                self.reminder_repeat = 0;
-                                ui.close();
-                            }
-                            if active_tt == 1 {
-                                if theme::menu_row(ui, &p, Some(Icon::Note), "Tạo ghi chú nhóm", false, false).clicked() {
-                                    self.show_note_modal = true;
-                                    self.note_modal_title.clear();
-                                    self.note_modal_pin = false;
-                                    ui.close();
-                                }
-                                if theme::menu_row(ui, &p, Some(Icon::Poll), "Tạo bình chọn nhóm", false, false).clicked() {
-                                    self.show_poll_modal = true;
-                                    self.poll_question.clear();
-                                    self.poll_options = vec![String::new(), String::new()];
-                                    self.poll_allow_multi = true;
-                                    self.poll_is_anonymous = false;
-                                    self.poll_pin = false;
-                                    ui.close();
-                                }
-                            }
-                            if theme::menu_row(ui, &p, Some(Icon::Info), "Thông tin hội thoại", false, false).clicked() {
-                                self.drawer.open = true;
-                                self.drawer.tab = DrawerTab::Info;
-                                ui.close();
-                            }
-                        });
-                        }
-
                         if icons::icon_button(
                             ui,
                             &p,
@@ -637,97 +505,6 @@ impl ZaloLiteApp {
                         }
                     });
                 });
-
-                // Slim Zalo PC stranger bar directly below header for quick Kết bạn / Chặn
-                let is_stranger_bar = active_meta.as_ref().is_some_and(|c| {
-                    let own_uid = self
-                        .state
-                        .account
-                        .as_ref()
-                        .map(|a| a.user_id.as_str())
-                        .unwrap_or("");
-                    c.is_confirmed_stranger(own_uid)
-                });
-                if is_stranger_bar {
-                    ui.add_space(6.0);
-                    egui::Frame::NONE
-                        .fill(p.elevated)
-                        .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                // Bound the left label so Kết bạn / Chặn remain fully visible even with Drawer open.
-                                let btn_reserve_w = 148.0_f32;
-                                let label_max_w = (ui.available_width() - btn_reserve_w).max(60.0);
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(label_max_w, 24.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        let (ur, _) = ui.allocate_exact_size(
-                                            egui::vec2(16.0, 16.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        icons::paint_icon(
-                                            ui.painter(),
-                                            ur.center(),
-                                            13.5,
-                                            Icon::UserPlus,
-                                            p.subtext,
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(
-                                                    "Gửi yêu cầu kết bạn tới người này",
-                                                )
-                                                .small()
-                                                .color(p.subtext),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if theme::ghost_button(ui, &p, "Chặn").clicked() {
-                                            self.pending_confirm = Some(PendingConfirm {
-                                                title: "Chặn người dùng?".to_string(),
-                                                body: format!(
-                                                    "Chặn {}? Người này sẽ không thể gửi tin nhắn hoặc gọi cho bạn.",
-                                                    active_name
-                                                ),
-                                                confirm_label: "Chặn".to_string(),
-                                                is_danger: true,
-                                                action: PendingConfirmAction::SetBlockUser(
-                                                    active_tid.clone(),
-                                                    true,
-                                                ),
-                                            });
-                                        }
-                                        if theme::secondary_button(ui, &p, "Kết bạn").clicked() {
-                                            let uid = active_tid.clone();
-                                            self.spawn_task(ctx, move |api, tx| {
-                                                match api.send_friend_request(
-                                                    &uid,
-                                                    "Xin chào, kết bạn với mình nhé!",
-                                                ) {
-                                                    Ok(()) => {
-                                                        let _ = tx.send(UiEvent::Toast(
-                                                            "Đã gửi lời mời kết bạn.".into(),
-                                                        ));
-                                                    }
-                                                    Err(e) => {
-                                                        let _ = tx.send(UiEvent::Toast(e));
-                                                    }
-                                                }
-                                            });
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                }
             });
         let hdr_rect = hdr_resp.response.rect;
         ctx.layer_painter(egui::LayerId::new(
@@ -739,6 +516,103 @@ impl ZaloLiteApp {
             hdr_rect.bottom(),
             egui::Stroke::new(1.0_f32, p.border_soft),
         );
+
+        // Edge-to-edge stranger action strip flush below the chat header divider.
+        let is_stranger_bar = active_meta.as_ref().is_some_and(|c| {
+            let own_uid = self
+                .state
+                .account
+                .as_ref()
+                .map(|a| a.user_id.as_str())
+                .unwrap_or("");
+            c.is_confirmed_stranger(own_uid)
+        });
+        if is_stranger_bar {
+            let bar_resp = egui::TopBottomPanel::top("stranger_action_bar")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.elevated)
+                        .inner_margin(egui::Margin::symmetric(16, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        // Bound the left label so Kết bạn / Chặn remain fully visible even with Drawer open.
+                        let btn_reserve_w = 148.0_f32;
+                        let label_max_w = (ui.available_width() - btn_reserve_w).max(60.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(label_max_w, 24.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let (ur, _) = ui.allocate_exact_size(
+                                    egui::vec2(16.0, 16.0),
+                                    egui::Sense::hover(),
+                                );
+                                icons::paint_icon(
+                                    ui.painter(),
+                                    ur.center(),
+                                    13.5,
+                                    Icon::UserPlus,
+                                    p.subtext,
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("Gửi yêu cầu kết bạn tới người này")
+                                            .small()
+                                            .color(p.subtext),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::ghost_button(ui, &p, "Chặn").clicked() {
+                                self.pending_confirm = Some(PendingConfirm {
+                                    title: "Chặn người dùng?".to_string(),
+                                    body: format!(
+                                        "Chặn {}? Người này sẽ không thể gửi tin nhắn hoặc gọi cho bạn.",
+                                        active_name
+                                    ),
+                                    confirm_label: "Chặn".to_string(),
+                                    is_danger: true,
+                                    action: PendingConfirmAction::SetBlockUser(
+                                        active_tid.clone(),
+                                        true,
+                                    ),
+                                });
+                            }
+                            if theme::secondary_button(ui, &p, "Kết bạn").clicked() {
+                                let uid = active_tid.clone();
+                                self.spawn_task(ctx, move |api, tx| {
+                                    match api.send_friend_request(
+                                        &uid,
+                                        "Xin chào, kết bạn với mình nhé!",
+                                    ) {
+                                        Ok(()) => {
+                                            let _ = tx.send(UiEvent::Toast(
+                                                "Đã gửi lời mời kết bạn.".into(),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(UiEvent::Toast(e));
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+            let br = bar_resp.response.rect;
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("stranger_bar_divider"),
+            ))
+            .hline(
+                br.x_range(),
+                br.bottom(),
+                egui::Stroke::new(1.0_f32, p.border_soft),
+            );
+        }
 
         // Floating Zalo PC in-chat search bar (`Ctrl+F`) with `k/N` hit counter & ‹/› stepping
         if self.inline_search_open {

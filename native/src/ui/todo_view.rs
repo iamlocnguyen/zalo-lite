@@ -115,8 +115,14 @@ pub fn render_todo_workspace(
     };
     let is_following = |t: &TodoItem| !is_assigned_to_me(t) && !is_assigned_by_me(t);
 
+    let vp_w = ctx.content_rect().width();
+    let sidebar_w = if vp_w < 720.0 {
+        (vp_w - theme::NAV_RAIL_W - 220.0).clamp(210.0, theme::SIDEBAR_W)
+    } else {
+        theme::SIDEBAR_W
+    };
     let sb_resp = egui::SidePanel::left("todo_sidebar")
-        .exact_width(theme::SIDEBAR_W)
+        .exact_width(sidebar_w)
         .resizable(false)
         .show_separator_line(false)
         .frame(
@@ -248,7 +254,7 @@ pub fn render_todo_workspace(
                 .inner_margin(egui::Margin::symmetric(22, 0))
                 .show(ui, |ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), theme::CONTACTS_HEADER_H),
+                        egui::vec2(ui.available_width(), theme::HEADER_H),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());

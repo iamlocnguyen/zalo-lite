@@ -8,6 +8,8 @@ use crate::ui::theme;
 pub enum Icon {
     Chat,
     Contacts,
+    Group,
+    User,
     Cloud,
     QuickMsg,
     Settings,
@@ -125,27 +127,30 @@ pub fn paint_icon_ex(
 
     match icon {
         Icon::Chat => {
-            let rect = egui::Rect::from_center_size(p(0.0, -0.8), egui::vec2(12.2 * s, 9.6 * s));
+            // Larger rounded speech bubble with bottom-left tail matching Zalo PC 26.12.10.
+            let rect = egui::Rect::from_center_size(p(0.2, -0.7), egui::vec2(12.8 * s, 10.2 * s));
             if filled {
-                painter.rect_filled(rect, 3.6 * s, color);
+                painter.rect_filled(rect, 3.8 * s, color);
                 painter.add(egui::Shape::convex_polygon(
-                    vec![p(-3.4, 3.3), p(-4.8, 6.0), p(-0.5, 3.7)],
+                    vec![p(-3.6, 3.6), p(-5.3, 6.4), p(-0.4, 3.9)],
                     color,
                     egui::Stroke::NONE,
                 ));
-                painter.circle_filled(p(-2.8, -0.8), 1.05 * s, inner_col);
-                painter.circle_filled(p(0.0, -0.8), 1.05 * s, inner_col);
-                painter.circle_filled(p(2.8, -0.8), 1.05 * s, inner_col);
+                painter.circle_filled(p(-2.7, -0.7), 1.05 * s, inner_col);
+                painter.circle_filled(p(0.2, -0.7), 1.05 * s, inner_col);
+                painter.circle_filled(p(3.1, -0.7), 1.05 * s, inner_col);
             } else {
-                painter.rect_stroke(rect, 3.6 * s, stroke, egui::StrokeKind::Middle);
-                painter.line_segment([p(-2.6, 3.9), p(-4.8, 6.0)], stroke);
-                painter.line_segment([p(-4.8, 6.0), p(0.2, 3.9)], stroke);
-                painter.circle_filled(p(-2.8, -0.8), 0.9 * s, color);
-                painter.circle_filled(p(0.0, -0.8), 0.9 * s, color);
-                painter.circle_filled(p(2.8, -0.8), 0.9 * s, color);
+                painter.rect_stroke(rect, 3.8 * s, stroke, egui::StrokeKind::Middle);
+                painter.line_segment([p(-2.8, 4.2), p(-5.2, 6.4)], stroke);
+                painter.line_segment([p(-5.2, 6.4), p(0.2, 4.2)], stroke);
+                painter.circle_filled(p(-2.7, -0.7), 0.9 * s, color);
+                painter.circle_filled(p(0.2, -0.7), 0.9 * s, color);
+                painter.circle_filled(p(3.1, -0.7), 0.9 * s, color);
             }
         }
         Icon::Contacts => {
+            // Address-book card with left binding tabs matching Zalo PC 26.12.10.
+            let book = egui::Rect::from_min_max(p(-4.0, -5.8), p(5.6, 5.8));
             let shoulder_arc = |cx: f32, cy: f32, rx: f32, ry: f32| -> Vec<egui::Pos2> {
                 (0..=10)
                     .map(|i| {
@@ -155,21 +160,49 @@ pub fn paint_icon_ex(
                     .collect()
             };
             if filled {
-                painter.circle_filled(p(-1.6, -2.6), 2.7 * s, color);
-                let mut body = shoulder_arc(-1.6, 5.2, 4.4, 3.6);
-                body.push(p(2.8, 5.2));
-                body.push(p(-6.0, 5.2));
+                painter.rect_filled(book, 1.8 * s, color);
+                painter.line_segment([p(-6.0, -2.5), p(-3.2, -2.5)], egui::Stroke::new((1.6 * s).clamp(1.2, 2.2), color));
+                painter.line_segment([p(-6.0, 2.5), p(-3.2, 2.5)], egui::Stroke::new((1.6 * s).clamp(1.2, 2.2), color));
+                painter.circle_filled(p(0.8, -1.6), 1.9 * s, inner_col);
+                let mut body = shoulder_arc(0.8, 3.6, 3.1, 2.6);
+                body.push(p(3.9, 3.6));
+                body.push(p(-2.3, 3.6));
+                painter.add(egui::Shape::convex_polygon(body, inner_col, egui::Stroke::NONE));
+            } else {
+                painter.rect_stroke(book, 1.8 * s, stroke, egui::StrokeKind::Middle);
+                painter.line_segment([p(-6.0, -2.5), p(-4.0, -2.5)], stroke);
+                painter.line_segment([p(-6.0, 2.5), p(-4.0, 2.5)], stroke);
+                painter.circle_stroke(p(0.8, -1.6), 1.8 * s, stroke);
+                painter.add(egui::Shape::line(shoulder_arc(0.8, 3.6, 3.0, 2.3), stroke));
+            }
+        }
+        Icon::Group => {
+            // Two-person group silhouette used on sidebar group rows and group actions.
+            let shoulder_arc = |cx: f32, cy: f32, rx: f32, ry: f32| -> Vec<egui::Pos2> {
+                (0..=10)
+                    .map(|i| {
+                        let t = std::f32::consts::PI + (i as f32 / 10.0) * std::f32::consts::PI;
+                        p(cx + rx * t.cos(), cy + ry * t.sin())
+                    })
+                    .collect()
+            };
+            if filled {
+                painter.circle_filled(p(-1.8, -2.6), 2.7 * s, color);
+                let mut body = shoulder_arc(-1.8, 5.2, 4.4, 3.6);
+                body.push(p(2.6, 5.2));
+                body.push(p(-6.2, 5.2));
                 painter.add(egui::Shape::convex_polygon(body, color, egui::Stroke::NONE));
                 painter.circle_filled(p(3.8, -1.8), 2.0 * s, color);
-                let mut r_body = Vec::with_capacity(8);
-                for i in 0..=6 {
-                    let t = std::f32::consts::PI * 1.45 + (i as f32 / 6.0) * (std::f32::consts::PI * 0.55);
-                    r_body.push(p(3.8 + 2.8 * t.cos(), 5.0 + 3.0 * t.sin()));
-                }
-                painter.add(egui::Shape::line(r_body, egui::Stroke::new((1.8 * s).clamp(1.3, 2.4), color)));
+                let r_arc: Vec<egui::Pos2> = (0..=6)
+                    .map(|i| {
+                        let t = std::f32::consts::PI * 1.45 + (i as f32 / 6.0) * (std::f32::consts::PI * 0.55);
+                        p(3.8 + 2.8 * t.cos(), 5.0 + 3.0 * t.sin())
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(r_arc, egui::Stroke::new((1.8 * s).clamp(1.3, 2.4), color)));
             } else {
-                painter.circle_stroke(p(-1.6, -2.6), 2.6 * s, stroke);
-                painter.add(egui::Shape::line(shoulder_arc(-1.6, 5.2, 4.3, 3.3), stroke));
+                painter.circle_stroke(p(-1.8, -2.6), 2.6 * s, stroke);
+                painter.add(egui::Shape::line(shoulder_arc(-1.8, 5.2, 4.3, 3.3), stroke));
                 painter.circle_stroke(p(3.8, -1.8), 1.9 * s, stroke);
                 let r_arc: Vec<egui::Pos2> = (0..=6)
                     .map(|i| {
@@ -178,6 +211,27 @@ pub fn paint_icon_ex(
                     })
                     .collect();
                 painter.add(egui::Shape::line(r_arc, stroke));
+            }
+        }
+        Icon::User => {
+            // Single-person silhouette for profile menus and group member counts.
+            let shoulder_arc = |cx: f32, cy: f32, rx: f32, ry: f32| -> Vec<egui::Pos2> {
+                (0..=10)
+                    .map(|i| {
+                        let t = std::f32::consts::PI + (i as f32 / 10.0) * std::f32::consts::PI;
+                        p(cx + rx * t.cos(), cy + ry * t.sin())
+                    })
+                    .collect()
+            };
+            if filled {
+                painter.circle_filled(p(0.0, -2.6), 2.7 * s, color);
+                let mut body = shoulder_arc(0.0, 5.4, 4.8, 3.8);
+                body.push(p(4.8, 5.4));
+                body.push(p(-4.8, 5.4));
+                painter.add(egui::Shape::convex_polygon(body, color, egui::Stroke::NONE));
+            } else {
+                painter.circle_stroke(p(0.0, -2.6), 2.6 * s, stroke);
+                painter.add(egui::Shape::line(shoulder_arc(0.0, 5.4, 4.7, 3.5), stroke));
             }
         }
         Icon::Cloud => {
@@ -246,21 +300,22 @@ pub fn paint_icon_ex(
             }
         }
         Icon::Settings => {
-            let teeth = 8;
+            // Chunky 6-tooth gear matching live Zalo PC 26.12.10 rail icon.
+            let teeth = 6;
             if filled {
-                painter.circle_filled(center, 5.1 * s, color);
+                painter.circle_filled(center, 5.0 * s, color);
                 for i in 0..teeth {
                     let ang = (i as f32) * std::f32::consts::TAU / (teeth as f32);
                     let dx = ang.cos();
                     let dy = ang.sin();
-                    let px = -dy * 1.15;
-                    let py = dx * 1.15;
+                    let px = -dy * 1.55;
+                    let py = dx * 1.55;
                     painter.add(egui::Shape::convex_polygon(
                         vec![
-                            p(dx * 4.2 + px, dy * 4.2 + py),
-                            p(dx * 6.6 + px * 0.85, dy * 6.6 + py * 0.85),
-                            p(dx * 6.6 - px * 0.85, dy * 6.6 - py * 0.85),
-                            p(dx * 4.2 - px, dy * 4.2 - py),
+                            p(dx * 4.0 + px, dy * 4.0 + py),
+                            p(dx * 6.5 + px * 0.78, dy * 6.5 + py * 0.78),
+                            p(dx * 6.5 - px * 0.78, dy * 6.5 - py * 0.78),
+                            p(dx * 4.0 - px, dy * 4.0 - py),
                         ],
                         color,
                         egui::Stroke::NONE,
@@ -271,7 +326,7 @@ pub fn paint_icon_ex(
                 let mut pts = Vec::with_capacity(teeth * 4);
                 for i in 0..teeth {
                     let base = (i as f32) * std::f32::consts::TAU / (teeth as f32);
-                    for &(off, r) in &[(-0.22, 4.7), (-0.13, 6.4), (0.13, 6.4), (0.22, 4.7)] {
+                    for &(off, r) in &[(-0.31, 4.6), (-0.18, 6.4), (0.18, 6.4), (0.31, 4.6)] {
                         let a = base + off;
                         pts.push(p(a.cos() * r, a.sin() * r));
                     }

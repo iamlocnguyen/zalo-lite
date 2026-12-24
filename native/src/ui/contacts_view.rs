@@ -80,9 +80,16 @@ pub fn render_contacts_workspace(
     let mut actions = Vec::new();
     let mut queued_avatars: HashSet<String> = HashSet::new();
 
+    // Scale left sidebar down smoothly on narrow windows (down to Zalo PC's 550pt minimum width).
+    let vp_w = ctx.content_rect().width();
+    let sidebar_w = if vp_w < 720.0 {
+        (vp_w - theme::NAV_RAIL_W - 220.0).clamp(210.0, theme::SIDEBAR_W)
+    } else {
+        theme::SIDEBAR_W
+    };
     // Left sub-navigation matching official Zalo PC Contacts sidebar (344px)
     let csb_resp = egui::SidePanel::left("contacts_sidebar")
-        .exact_width(theme::SIDEBAR_W)
+        .exact_width(sidebar_w)
         .resizable(false)
         .show_separator_line(false)
         .frame(
@@ -259,7 +266,7 @@ pub fn render_contacts_workspace(
                 .show(ui, |ui| {
                     ui.set_min_width((full_w - 44.0).max(120.0));
                     ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), theme::CONTACTS_HEADER_H),
+                        egui::vec2(ui.available_width(), theme::HEADER_H),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.set_min_width(ui.available_width());
@@ -503,8 +510,9 @@ fn render_friends_tab(
                         }
                         shown += 1;
                         let is_on = online_set.contains(f.thread_id.as_str());
+                        let row_w = (ui.available_width() - 6.0).max(160.0);
                         let (row_r, row_resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 64.0),
+                            egui::vec2(row_w, 64.0),
                             egui::Sense::click(),
                         );
                         if row_resp.hovered() {
@@ -697,13 +705,31 @@ fn render_groups_tab(
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        let link_w = (ui.available_width() - 160.0).clamp(220.0, 440.0);
-        let lr = ui.add(
-            egui::TextEdit::singleline(&mut state.join_link_input)
-                .hint_text("Dán link nhóm https://zalo.me/g/... hoặc zalo.me/g/...")
-                .desired_width(link_w),
-        );
-        let enter = lr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let link_w = (ui.available_width() - 160.0).clamp(160.0, 440.0);
+        egui::Frame::NONE
+            .fill(p.input_bg)
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                let lr = ui.add(
+                    egui::TextEdit::singleline(&mut state.join_link_input)
+                        .frame(false)
+                        .hint_text("Dán link nhóm https://zalo.me/g/... hoặc zalo.me/g/...")
+                        .desired_width(link_w),
+                );
+                let enter = lr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if enter {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("contacts_join_link_enter"), true);
+                    });
+                }
+            });
+        let enter = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<bool>(egui::Id::new("contacts_join_link_enter")))
+            .unwrap_or(false);
+        ui.ctx()
+            .data_mut(|d| d.remove::<bool>(egui::Id::new("contacts_join_link_enter")));
         let trimmed = state.join_link_input.trim().to_string();
         let normalized = if trimmed.starts_with("zalo.me/") {
             format!("https://{trimmed}")
@@ -743,8 +769,9 @@ fn render_groups_tab(
                     }
                     for g in groups {
                         let disp = g.display_name(own_id);
+                        let row_w = (ui.available_width() - 6.0).max(160.0);
                         let (row_r, row_resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 68.0),
+                            egui::vec2(row_w, 68.0),
                             egui::Sense::click(),
                         );
                         if row_resp.hovered() {
@@ -894,8 +921,7 @@ fn render_oa_tab(
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             egui::Frame::NONE
-                .fill(p.surface)
-                .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                .fill(p.input_bg)
                 .corner_radius(5.0)
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
@@ -940,7 +966,15 @@ fn render_oa_tab(
                     ui.add_space(56.0);
                     let (er, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
                     ui.painter().circle_filled(er.center(), 24.0, p.elevated);
-                    icons::paint_icon(ui.painter(), er.center(), 22.0, Icon::Important, p.muted);
+                    icons::paint_icon_ex(
+                        ui.painter(),
+                        er.center(),
+                        22.0,
+                        Icon::Verified,
+                        p.muted,
+                        true,
+                        p.elevated,
+                    );
                     ui.add_space(10.0);
                     ui.colored_label(p.muted, "Chưa có tài khoản Official Account (OA) nào.");
                 });
@@ -961,12 +995,24 @@ fn render_oa_tab(
                         ui.add_space(6.0);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                theme::badge_pill(ui, "OA", p.primary);
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(disp.as_ref()).strong().color(p.text),
                                     )
                                     .truncate(),
+                                );
+                                let (vr, _) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                icons::paint_icon_ex(
+                                    ui.painter(),
+                                    vr.center(),
+                                    12.5,
+                                    Icon::Verified,
+                                    p.nav_blue,
+                                    true,
+                                    egui::Color32::WHITE,
                                 );
                             });
                             if !oa.last_message_preview.is_empty() {
@@ -1435,15 +1481,14 @@ fn render_group_invites_tab(
                             queued_avatars,
                             actions,
                         );
-                        theme::draw_avatar_ex(
+                        theme::draw_group_avatar(
                             ui,
                             p,
                             &inv.group_name,
                             44.0,
-                            true,
-                            false,
                             av_tex,
-                            None,
+                            &[],
+                            0,
                         );
                         ui.add_space(6.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -1382,9 +1382,9 @@ pub fn render_chat_feed(
         let mut pin_expanded = ctx.data(|d| d.get_temp::<bool>(pin_expand_id).unwrap_or(false));
         let banner_resp = egui::Frame::NONE
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(10, 6))
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(0.0)
+            .inner_margin(egui::Margin::symmetric(16, 7))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (ir, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
@@ -1497,17 +1497,31 @@ pub fn render_chat_feed(
                 }
             });
         ctx.data_mut(|d| d.insert_temp(pin_expand_id, pin_expanded));
-        let _ = banner_resp;
-        ui.add_space(6.0);
+        let br = banner_resp.response.rect;
+        ui.painter().hline(
+            br.x_range(),
+            br.bottom(),
+            egui::Stroke::new(1.0_f32, p.border_soft),
+        );
     }
 
+    let mut feed_scroll_out = None;
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: 16,
+            right: 16,
+            top: 8,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
     let scroll_out = egui::ScrollArea::vertical()
         // Key by thread identity so scroll offsets stay isolated per conversation.
         .id_salt(("chat_feed_scroll", feed.thread_type, feed.thread_id))
         .auto_shrink([false; 2])
         .stick_to_bottom(!feed.is_viewing_history_window && ui_state.scroll_state.at_bottom)
         .show(ui, |ui| {
-            let row_avail_w = ui.available_width().min((feed_w - 8.0).max(200.0));
+            let row_avail_w = ui.available_width().min((feed_w - 36.0).max(180.0));
+            ui.set_max_width(row_avail_w);
             let row_w_bits = row_avail_w.to_bits();
             let font_scale_bits = font_scale.to_bits();
             let layout_changed = match ui_state.scroll_state.cached_layout_key.as_ref() {
@@ -1563,6 +1577,16 @@ pub fn render_chat_feed(
                     });
                 });
                 ui.add_space(6.0);
+            } else if feed.messages.is_empty() && feed.loading_initial_messages {
+                ui.add_space(64.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.colored_label(
+                        p.subtext,
+                        egui::RichText::new("Đang tải tin nhắn...").small(),
+                    );
+                });
             } else if feed.messages.is_empty() && !feed.loading_initial_messages {
                 ui.add_space(36.0);
                 ui.vertical_centered(|ui| {
@@ -1578,7 +1602,7 @@ pub fn render_chat_feed(
                                     theme::draw_avatar_ex(
                                         ui,
                                         p,
-                                        "Cloud của tôi",
+                                        "My Documents",
                                         56.0,
                                         false,
                                         true,
@@ -1587,7 +1611,7 @@ pub fn render_chat_feed(
                                     );
                                     ui.add_space(8.0);
                                     ui.label(
-                                        egui::RichText::new("Cloud của tôi")
+                                        egui::RichText::new("My Documents")
                                             .strong()
                                             .size(15.5)
                                             .color(p.text),
@@ -1885,10 +1909,16 @@ pub fn render_chat_feed(
                         }
                     }
                     if m.is_self {
-                        // Align self bubbles tightly near the right edge (~8-10pt) matching live Zalo PC 26.12.10.
-                        let pad = if borderless_media { 4.0 } else { 20.0 };
+                        // Account for actual bubble horizontal padding (24px) + stroke (2px) + item_spacing
+                        // + right gutter (10px) so outgoing bubbles never push past the scroll area edge.
+                        let pad = if borderless_media { 4.0 } else { 26.0 };
                         let total_w = (self_content_w + pad).min(max_bubble_w);
-                        let spacer = (row_avail_w - total_w - select_gutter).max(0.0);
+                        let spacer = (row_avail_w
+                            - total_w
+                            - select_gutter
+                            - ui.spacing().item_spacing.x
+                            - 10.0)
+                            .max(0.0);
                         ui.add_space(spacer);
                     } else if meta.show_avatar {
                         let resolved_sender = if feed.thread_type == 1 {
@@ -2011,7 +2041,13 @@ pub fn render_chat_feed(
                             })
                             .shadow(theme::bubble_shadow(p))
                             .corner_radius(bubble_rounding(meta.pos, m.is_self))
-                            .inner_margin(egui::Margin::same(12))
+                            // Slightly taller top margin visually centers proportional text baseline inside bubbles.
+                            .inner_margin(egui::Margin {
+                                left: 12,
+                                right: 12,
+                                top: 11,
+                                bottom: 9,
+                            })
                     };
 
                     let bubble_resp = frame
@@ -2487,15 +2523,29 @@ pub fn render_chat_feed(
                                             } else if att_kind == "sticker" && !slot_img.starts_with("https://") {
                                                 // Legacy synced stickers lacking `eid`/CDN URL render a clean badge instead of a stuck skeleton.
                                                 egui::Frame::NONE
-                                                    .fill(p.surface)
+                                                    .fill(p.elevated)
                                                     .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
                                                     .corner_radius(10.0)
-                                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                                    .inner_margin(egui::Margin::symmetric(10, 6))
                                                     .show(ui, |ui| {
-                                                        ui.colored_label(
-                                                            p.subtext,
-                                                            egui::RichText::new("🎭 Sticker").small(),
-                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                                            let (ir, _) = ui.allocate_exact_size(
+                                                                egui::vec2(14.0, 14.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            icons::paint_icon(
+                                                                ui.painter(),
+                                                                ir.center(),
+                                                                13.5,
+                                                                Icon::Sticker,
+                                                                p.primary,
+                                                            );
+                                                            ui.colored_label(
+                                                                p.subtext,
+                                                                egui::RichText::new("Sticker").small(),
+                                                            );
+                                                        });
                                                     });
                                             } else {
                                                 if slot_img.starts_with("https://") {
@@ -2878,8 +2928,12 @@ pub fn render_chat_feed(
                         })
                         .unwrap_or((false, false, &[]));
                     ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(row_avail_w, 18.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            // Keep right gutter aligned with outgoing bubbles so `✓ Đã gửi` never clips at edge.
+                            ui.add_space(10.0);
                             if is_seen {
                                 let mut seen_avatars: Vec<(String, String)> = Vec::new();
                                 if feed.thread_type == 0 {
@@ -3027,8 +3081,8 @@ pub fn render_chat_feed(
                                         );
                                     });
                             }
-                        });
-                    });
+                        },
+                    );
                 }
 
                 // Double-click empty row margin outside the bubble to quick-reply without breaking
@@ -3172,7 +3226,7 @@ pub fn render_chat_feed(
                                                 if icons::icon_button(
                                                     ui,
                                                     p,
-                                                    Icon::Send,
+                                                    Icon::Forward,
                                                     13.0,
                                                     egui::vec2(24.0, 22.0),
                                                     p.subtext,
@@ -3575,6 +3629,9 @@ pub fn render_chat_feed(
                 *ui_state.consumed_scroll_to_bottom = true;
             }
         });
+    feed_scroll_out = Some(scroll_out);
+    });
+    let scroll_out = feed_scroll_out.expect("chat feed scroll rendered");
 
     // Restore anchored scroll offset immediately when older history was prepended.
     if let (Some(anc), Some(new_rel_top)) = (ui_state.scroll_state.anchor.clone(), anchored_new_rel_top)
@@ -3884,7 +3941,7 @@ fn compute_self_content_width(
         let g = ui.fonts_mut(|f| {
             f.layout(
                 m.text.clone(),
-                egui::FontId::proportional(15.8 * font_scale),
+                egui::FontId::proportional(15.0 * font_scale),
                 p.text,
                 inner_max,
             )
@@ -3912,6 +3969,8 @@ fn compute_self_content_width(
         cw = cw.max(236.0_f32.min(inner_max));
     } else if m.rich.call_log.is_some() {
         cw = cw.max(198.0_f32.min(inner_max));
+    } else if m.rich.zinstant.is_some() {
+        cw = cw.max(260.0_f32.min(inner_max));
     }
 
     let slots = collect_message_slots(m);
@@ -4332,16 +4391,18 @@ fn render_rich_file_card(
                     egui::FontId::proportional(9.5),
                     egui::Color32::WHITE,
                 );
+                let name_max_w = (ui.available_width() - 78.0).max(56.0);
                 let name_btn = ui
-                    .add(
-                        egui::Button::new(
+                    .add_sized(
+                        [name_max_w, 22.0],
+                        egui::Label::new(
                             egui::RichText::new(label).small().strong().color(p.text),
                         )
-                        .fill(egui::Color32::TRANSPARENT)
-                        .stroke(egui::Stroke::NONE),
+                        .truncate()
+                        .sense(egui::Sense::click()),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Lưu tệp về máy");
+                    .on_hover_text(format!("{label}\nNhấn để lưu tệp về máy"));
                 if name_btn.clicked() {
                     actions.push(ChatFeedAction::SaveFile {
                         url: url.to_string(),

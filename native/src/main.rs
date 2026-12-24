@@ -999,7 +999,7 @@ impl ZaloLiteApp {
     /// Renders a translucent full-viewport click-blocking backdrop behind open modals so
     /// pointer clicks cannot pass through to the chat feed, sidebar, or nav rail underneath.
     fn render_modal_backdrop(&self, ctx: &egui::Context) {
-        if !self.is_non_lightbox_modal_open() {
+        if !self.is_any_modal_open() {
             return;
         }
         let screen = ctx.input(|i| i.viewport_rect());
@@ -1822,21 +1822,39 @@ impl ZaloLiteApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.auth_bg))
             .show(ctx, |ui| {
+                // Match Auth screen curved wave accents and soft card shadow.
+                let bg_rect = ui.max_rect();
+                ui.painter().circle_filled(
+                    egui::pos2(bg_rect.left() + bg_rect.width() * 0.14, bg_rect.bottom() + 260.0),
+                    440.0,
+                    egui::Color32::from_rgba_unmultiplied(0x00, 0x68, 0xFF, if p.is_dark { 18 } else { 14 }),
+                );
+                ui.painter().circle_filled(
+                    egui::pos2(bg_rect.right() - bg_rect.width() * 0.12, bg_rect.top() - 180.0),
+                    360.0,
+                    egui::Color32::from_rgba_unmultiplied(0x00, 0x68, 0xFF, if p.is_dark { 12 } else { 9 }),
+                );
                 ui.vertical_centered(|ui| {
                     ui.add_space(((ui.available_height() - 260.0) * 0.42).max(40.0));
                     egui::Frame::NONE
                         .fill(p.surface)
-                        .stroke(egui::Stroke::new(1.0_f32, p.border))
-                        .corner_radius(14.0)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                        .corner_radius(10.0)
+                        .shadow(egui::Shadow {
+                            offset: [0, 8],
+                            blur: 24,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(if p.is_dark { 95 } else { 20 }),
+                        })
                         .inner_margin(egui::Margin::symmetric(28, 24))
                         .show(ui, |ui| {
                             ui.set_max_width(440.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     egui::RichText::new("Zalo Lite")
-                                        .size(26.0)
+                                        .size(28.0)
                                         .strong()
-                                        .color(p.primary),
+                                        .color(p.nav_blue),
                                 );
                                 ui.add_space(6.0);
                                 ui.label(
@@ -4031,11 +4049,7 @@ impl ZaloLiteApp {
         let canvas_bg = theme::wallpaper_canvas_color(&self.ui_prefs.chat_wallpaper, &p);
         self.sync_wallpaper_texture(ctx);
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(canvas_bg)
-                    .inner_margin(egui::Margin::symmetric(20, 12)),
-            )
+            .frame(egui::Frame::NONE.fill(canvas_bg))
             .show(ctx, |ui| {
                 if let Some(wp_tex) = &self.wallpaper_tex {
                     let wp_rect = ui.max_rect();
@@ -4433,12 +4447,12 @@ impl ZaloLiteApp {
                                     match api.forward_message(active_tt, &tid, &mid, 0, &[own_uid]) {
                                         Ok(_) => {
                                             let _ = tx.send(UiEvent::Toast(
-                                                "Đã lưu về Cloud của tôi.".into(),
+                                                "Đã lưu về My Documents.".into(),
                                             ));
                                         }
                                         Err(e) => {
                                             let _ = tx.send(UiEvent::Toast(format!(
-                                                "Lưu về Cloud lỗi: {e}"
+                                                "Lưu về My Documents lỗi: {e}"
                                             )));
                                         }
                                     }
@@ -7471,6 +7485,12 @@ impl ZaloLiteApp {
             .as_ref()
             .map(|a| a.name.clone())
             .unwrap_or_default();
+        let own_avatar = self
+            .state
+            .account
+            .as_ref()
+            .map(|a| a.avatar.clone())
+            .unwrap_or_default();
         let active_group_members: Option<Vec<GroupMember>> = self
             .active_thread
             .as_ref()
@@ -7493,6 +7513,7 @@ impl ZaloLiteApp {
                     &mut self.reaction_detail_tab,
                     &own_uid,
                     &own_name,
+                    &own_avatar,
                     active_group_members.as_deref(),
                     &self.conversations,
                     &self.avatar_cache,
@@ -7516,6 +7537,7 @@ impl ZaloLiteApp {
                 &seen_uids,
                 &own_uid,
                 &own_name,
+                &own_avatar,
                 active_group_members.as_deref(),
                 &self.conversations,
                 &self.avatar_cache,
@@ -8220,31 +8242,36 @@ impl SwApp for ZaloLiteApp {
                 let mut clicked_target: Option<(u64, win_tray::NotifTarget)> = None;
                 egui::Area::new(egui::Id::new("toast_overlay"))
                     .order(egui::Order::Tooltip)
-                    .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -18.0])
+                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -76.0])
                     .show(ctx, |ui| {
+                        // Compact dark translucent pill matching Zalo PC toast notifications.
+                        let toast_bg = egui::Color32::from_rgba_unmultiplied(24, 27, 32, 232);
                         let stroke_color = if active_target.is_some() {
                             p.primary
                         } else {
-                            p.border
+                            egui::Color32::from_white_alpha(28)
                         };
                         let frame_resp = egui::Frame::NONE
-                            .fill(p.surface)
+                            .fill(toast_bg)
                             .stroke(egui::Stroke::new(1.0_f32, stroke_color))
-                            .corner_radius(8.0)
+                            .corner_radius(18.0)
                             .shadow(egui::Shadow {
                                 offset: [0, 4],
                                 blur: 12,
                                 spread: 0,
-                                color: egui::Color32::from_black_alpha(if p.is_dark { 90 } else { 32 }),
+                                color: egui::Color32::from_black_alpha(70),
                             })
-                            .inner_margin(egui::Margin::symmetric(14, 9))
+                            .inner_margin(egui::Margin::symmetric(16, 8))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.colored_label(p.text, &self.toast_text);
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(235, 238, 242),
+                                        egui::RichText::new(&self.toast_text).size(13.0),
+                                    );
                                     if active_target.is_some() {
                                         ui.add_space(6.0);
                                         ui.colored_label(
-                                            p.primary,
+                                            theme::ZALO_DARK.primary,
                                             egui::RichText::new("Xem →").small().strong(),
                                         );
                                     }

@@ -247,6 +247,17 @@ pub(crate) fn render_pending_confirm(
     let mut confirmed = false;
     let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
+    // Draw a dedicated scrim under Tooltip-layer confirms so stacked dialogs dim visually.
+    let vp = ctx.content_rect();
+    egui::Area::new(egui::Id::new("pending_confirm_scrim"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(vp.min)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_exact_size(vp.size(), egui::Sense::click_and_drag());
+            ui.painter()
+                .rect_filled(vp, 0.0, egui::Color32::from_black_alpha(if p.is_dark { 100 } else { 64 }));
+        });
+
     egui::Window::new(&cfg.title)
         .open(&mut open)
         .order(egui::Order::Tooltip)
@@ -490,6 +501,7 @@ fn render_forward_modal(
     };
 
     let mut close_now = false;
+    let fwd_w = 500.0_f32.min((ctx.content_rect().width() - 32.0).max(320.0));
     egui::Window::new(fwd_title)
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -497,9 +509,9 @@ fn render_forward_modal(
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(theme::modal_window_frame(ctx, p))
-        .default_width(500.0)
+        .default_width(fwd_w)
         .show(ctx, |ui| {
-            ui.set_min_width(480.0);
+            ui.set_min_width((fwd_w - 20.0).max(300.0));
             egui::Frame::NONE
                 .fill(p.input_bg)
                 .corner_radius(16.0)
@@ -1920,6 +1932,7 @@ fn resolve_user_display_and_avatar(
     uid: &str,
     own_uid: &str,
     own_name: &str,
+    own_avatar_url: &str,
     group_members: Option<&[GroupMember]>,
     conversations: &[Conversation],
 ) -> (String, String) {
@@ -1929,7 +1942,7 @@ fn resolve_user_display_and_avatar(
         } else {
             format!("{} (Bạn)", own_name.trim())
         };
-        return (name, String::new());
+        return (name, own_avatar_url.to_string());
     }
     let mut name = String::new();
     let mut avatar = String::new();
@@ -1965,6 +1978,7 @@ pub(crate) fn render_reaction_detail_modal(
     selected_tab: &mut String,
     own_uid: &str,
     own_name: &str,
+    own_avatar_url: &str,
     group_members: Option<&[GroupMember]>,
     conversations: &[Conversation],
     avatar_cache: &HashMap<String, egui::TextureHandle>,
@@ -2052,6 +2066,7 @@ pub(crate) fn render_reaction_detail_modal(
                                 uid,
                                 own_uid,
                                 own_name,
+                                own_avatar_url,
                                 group_members,
                                 conversations,
                             );
@@ -2151,6 +2166,7 @@ pub(crate) fn render_seen_list_modal(
     seen_uids: &[String],
     own_uid: &str,
     own_name: &str,
+    own_avatar_url: &str,
     group_members: Option<&[GroupMember]>,
     conversations: &[Conversation],
     avatar_cache: &HashMap<String, egui::TextureHandle>,
@@ -2184,6 +2200,7 @@ pub(crate) fn render_seen_list_modal(
                             uid,
                             own_uid,
                             own_name,
+                            own_avatar_url,
                             group_members,
                             conversations,
                         );

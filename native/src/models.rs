@@ -98,7 +98,7 @@ impl Conversation {
     /// when a stranger or Official Account profile has not been resolved yet.
     pub fn display_name(&self, own_uid: &str) -> Cow<'_, str> {
         if self.is_personal_cloud(own_uid) {
-            return Cow::Borrowed("Cloud của tôi");
+            return Cow::Borrowed("My Documents");
         }
         if self.has_resolved_name() {
             return Cow::Borrowed(self.name.trim());

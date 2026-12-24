@@ -373,6 +373,91 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
+/// Renders a sidebar conversation preview line, replacing legacy media emojis and URL prefixes
+/// with crisp outline vector icons matching live Zalo PC 26.12.10.
+fn render_sidebar_preview(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    preview_txt: &str,
+    text_color: egui::Color32,
+) {
+    let (prefix, rest) = match preview_txt.split_once(": ") {
+        Some((who, body)) if who == "Bạn" || !who.contains("://") && who.chars().count() <= 24 => {
+            (Some(who), body)
+        }
+        _ => (None, preview_txt),
+    };
+    let (icon_opt, body_text): (Option<Icon>, &str) = if let Some(after) = rest
+        .strip_prefix("📷 ")
+        .or_else(|| rest.strip_prefix("📷"))
+    {
+        (Some(Icon::Image), if after.is_empty() { "Hình ảnh" } else { after })
+    } else if rest == "[Hình ảnh]" {
+        (Some(Icon::Image), "Hình ảnh")
+    } else if let Some(after) = rest.strip_prefix("[Hình ảnh] ") {
+        (Some(Icon::Image), after)
+    } else if let Some(after) = rest
+        .strip_prefix("🎬 ")
+        .or_else(|| rest.strip_prefix("🎬"))
+    {
+        (Some(Icon::Video), if after.is_empty() { "Video" } else { after })
+    } else if rest == "[Video]" {
+        (Some(Icon::Video), "Video")
+    } else if let Some(after) = rest
+        .strip_prefix("🎤 ")
+        .or_else(|| rest.strip_prefix("🎤"))
+    {
+        (
+            Some(Icon::Mic),
+            if after.is_empty() {
+                "Tin nhắn thoại"
+            } else {
+                after
+            },
+        )
+    } else if rest == "[Tin nhắn thoại]" {
+        (Some(Icon::Mic), "Tin nhắn thoại")
+    } else if let Some(after) = rest
+        .strip_prefix("📎 ")
+        .or_else(|| rest.strip_prefix("📎"))
+    {
+        (Some(Icon::Attach), if after.is_empty() { "Tệp đính kèm" } else { after })
+    } else if rest.starts_with("https://") || rest.starts_with("http://") {
+        (Some(Icon::Link), rest)
+    } else {
+        (None, rest)
+    };
+
+    if let Some(ic) = icon_opt {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.5;
+            if let Some(who) = prefix {
+                ui.colored_label(
+                    text_color,
+                    egui::RichText::new(format!("{who}:")).size(13.5),
+                );
+            }
+            let (ir, _) = ui.allocate_exact_size(egui::vec2(13.0, 14.0), egui::Sense::hover());
+            icons::paint_icon(ui.painter(), ir.center(), 12.0, ic, p.muted);
+            ui.add(
+                egui::Label::new(egui::RichText::new(body_text).size(13.5).color(text_color))
+                    .truncate()
+                    .show_tooltip_when_elided(false),
+            );
+        });
+    } else {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(preview_txt)
+                    .size(13.5)
+                    .color(text_color),
+            )
+            .truncate()
+            .show_tooltip_when_elided(false),
+        );
+    }
+}
+
 /// Computes seconds from the current local time until the next 08:00 AM for timed mute presets.
 pub fn seconds_until_next_8am_local() -> i64 {
     use chrono::{Local, NaiveTime, TimeDelta};
@@ -414,7 +499,7 @@ pub fn render_sidebar(
     let vp_w = ctx.content_rect().width();
     // Scale sidebar down smoothly on narrow windows (down to Zalo PC's 550pt minimum width).
     let sidebar_w = if vp_w < 720.0 {
-        (vp_w - theme::NAV_RAIL_W - 220.0).clamp(240.0, theme::SIDEBAR_W)
+        (vp_w - theme::NAV_RAIL_W - 248.0).clamp(232.0, theme::SIDEBAR_W)
     } else {
         theme::SIDEBAR_W
     };
@@ -762,7 +847,7 @@ pub fn render_sidebar(
                     state.global_search_date_range = 0;
                 }
                 let other_unread = state.other_unread;
-                ui.horizontal(|ui| {
+                let tab_bar_resp = ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let no_label_filters = state.selected_label_ids.is_empty()
@@ -930,11 +1015,16 @@ pub fn render_sidebar(
                         let active_label_count = state.selected_label_ids.len()
                             + usize::from(state.filter_strangers_only)
                             + usize::from(state.conv_unread_only);
-                        // Thin baseline-aligned chevron matching live Zalo PC 26.12.10 `Phân loại ⌄`.
-                        let lbl_text = if active_label_count == 1 && state.conv_unread_only {
-                            "Chưa đọc ⌄".to_string()
+                        // Vector chevron aligned on baseline matching live Zalo PC 26.12.10 `Phân loại ⌄`.
+                        let compact_filter = sidebar_w < 265.0;
+                        let lbl_text = if compact_filter && active_label_count == 0 {
+                            String::new()
+                        } else if compact_filter {
+                            format!("({active_label_count})")
+                        } else if active_label_count == 1 && state.conv_unread_only {
+                            "Chưa đọc".to_string()
                         } else if active_label_count == 1 && state.filter_strangers_only {
-                            "Người lạ ⌄".to_string()
+                            "Người lạ".to_string()
                         } else if state.selected_label_ids.len() == 1
                             && !state.filter_strangers_only
                             && !state.conv_unread_only
@@ -943,101 +1033,137 @@ pub fn render_sidebar(
                             sctx.labels
                                 .iter()
                                 .find(|l| l.id == only_id)
-                                .map(|l| format!("{} ⌄", truncate_chars(&l.text, 8)))
-                                .unwrap_or_else(|| "Phân loại ⌄".to_string())
+                                .map(|l| truncate_chars(&l.text, 8))
+                                .unwrap_or_else(|| "Phân loại".to_string())
                         } else if active_label_count > 1 {
-                            format!("Phân loại ({active_label_count}) ⌄")
+                            format!("Phân loại ({active_label_count})")
                         } else {
-                            "Phân loại ⌄".to_string()
+                            "Phân loại".to_string()
                         };
-                        ui.scope(|ui| {
-                            ui.visuals_mut().widgets.inactive.weak_bg_fill =
-                                egui::Color32::TRANSPARENT;
-                            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                            ui.menu_button(
-                                egui::RichText::new(lbl_text)
-                                    .size(13.5)
-                                    .color(if active_label_count > 0 {
-                                        p.primary
-                                    } else {
-                                        p.subtext
-                                    }),
-                                |ui| {
-                                    ui.set_min_width(205.0);
-                                    if active_label_count > 0
-                                        && theme::menu_row(ui, p, Some(Icon::Close), "Xóa tất cả bộ lọc", false, false).clicked()
-                                    {
-                                        state.conv_unread_only = false;
-                                        state.selected_label_id = None;
-                                        state.selected_label_ids.clear();
-                                        state.filter_strangers_only = false;
-                                        ui.close();
-                                    }
-                                    if theme::menu_check_row(
-                                        ui,
-                                        p,
-                                        state.conv_unread_only,
-                                        None,
-                                        "Chỉ hiện tin chưa đọc",
-                                    )
-                                    .clicked()
-                                    {
-                                        state.conv_unread_only = !state.conv_unread_only;
-                                        state.stranger_folder_open = false;
-                                    }
-                                    if theme::menu_check_row(
-                                        ui,
-                                        p,
-                                        state.filter_strangers_only,
-                                        None,
-                                        "Tin nhắn từ người lạ",
-                                    )
-                                    .clicked()
-                                    {
-                                        state.filter_strangers_only = !state.filter_strangers_only;
-                                        state.conv_filter = ConvFilter::Priority;
-                                        state.stranger_folder_open = false;
-                                    }
-                                    if !sctx.labels.is_empty() {
-                                        ui.separator();
-                                        for l in sctx.labels {
-                                            let checked = state.selected_label_ids.contains(&l.id);
-                                            let tag_col =
-                                                theme::parse_hex_color(&l.color, p.primary);
-                                            if theme::menu_check_row(
-                                                ui,
-                                                p,
-                                                checked,
-                                                Some(tag_col),
-                                                &l.text,
-                                            )
-                                            .clicked()
-                                            {
-                                                if !checked {
-                                                    state.selected_label_ids.insert(l.id);
-                                                } else {
-                                                    state.selected_label_ids.remove(&l.id);
-                                                }
-                                                state.selected_label_id = state
-                                                    .selected_label_ids
-                                                    .iter()
-                                                    .next()
-                                                    .copied();
-                                                state.conv_filter = ConvFilter::Priority;
-                                                state.stranger_folder_open = false;
+                        let lbl_col = if active_label_count > 0 {
+                            p.primary
+                        } else {
+                            p.subtext
+                        };
+                        let lbl_galley = ui.painter().layout_no_wrap(
+                            lbl_text.clone(),
+                            egui::FontId::proportional(13.5),
+                            lbl_col,
+                        );
+                        let filter_btn_size = if compact_filter && lbl_text.is_empty() {
+                            egui::vec2(30.0, 26.0)
+                        } else {
+                            egui::vec2(lbl_galley.size().x + 26.0, 26.0)
+                        };
+                        let (filter_r, filter_resp) =
+                            ui.allocate_exact_size(filter_btn_size, egui::Sense::click());
+                        let filter_resp = filter_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Phân loại hội thoại");
+                        let filter_pop_id = ui.id().with("sidebar_label_filter_menu");
+                        let filter_open = egui::Popup::is_id_open(ctx, filter_pop_id);
+                        if filter_resp.hovered() || filter_open {
+                            ui.painter().rect_filled(filter_r, 4.0, p.row_hover);
+                        }
+                        if compact_filter && lbl_text.is_empty() {
+                            icons::paint_icon(
+                                ui.painter(),
+                                egui::pos2(filter_r.center().x - 4.0, filter_r.center().y),
+                                12.0,
+                                Icon::Tag,
+                                lbl_col,
+                            );
+                        } else {
+                            ui.painter().galley(
+                                egui::pos2(
+                                    filter_r.left() + 6.0,
+                                    filter_r.center().y - lbl_galley.size().y * 0.5,
+                                ),
+                                lbl_galley,
+                                lbl_col,
+                            );
+                        }
+                        icons::paint_icon(
+                            ui.painter(),
+                            egui::pos2(filter_r.right() - 10.0, filter_r.center().y + 0.5),
+                            10.0,
+                            Icon::ChevronDown,
+                            lbl_col,
+                        );
+                        egui::Popup::menu(&filter_resp)
+                            .id(filter_pop_id)
+                            .show(|ui| {
+                                ui.set_min_width(205.0);
+                                if active_label_count > 0
+                                    && theme::menu_row(ui, p, Some(Icon::Close), "Xóa tất cả bộ lọc", false, false).clicked()
+                                {
+                                    state.conv_unread_only = false;
+                                    state.selected_label_id = None;
+                                    state.selected_label_ids.clear();
+                                    state.filter_strangers_only = false;
+                                    ui.close();
+                                }
+                                if theme::menu_check_row(
+                                    ui,
+                                    p,
+                                    state.conv_unread_only,
+                                    None,
+                                    "Chỉ hiện tin chưa đọc",
+                                )
+                                .clicked()
+                                {
+                                    state.conv_unread_only = !state.conv_unread_only;
+                                    state.stranger_folder_open = false;
+                                }
+                                if theme::menu_check_row(
+                                    ui,
+                                    p,
+                                    state.filter_strangers_only,
+                                    None,
+                                    "Tin nhắn từ người lạ",
+                                )
+                                .clicked()
+                                {
+                                    state.filter_strangers_only = !state.filter_strangers_only;
+                                    state.conv_filter = ConvFilter::Priority;
+                                    state.stranger_folder_open = false;
+                                }
+                                if !sctx.labels.is_empty() {
+                                    ui.separator();
+                                    for l in sctx.labels {
+                                        let checked = state.selected_label_ids.contains(&l.id);
+                                        let tag_col =
+                                            theme::parse_hex_color(&l.color, p.primary);
+                                        if theme::menu_check_row(
+                                            ui,
+                                            p,
+                                            checked,
+                                            Some(tag_col),
+                                            &l.text,
+                                        )
+                                        .clicked()
+                                        {
+                                            if !checked {
+                                                state.selected_label_ids.insert(l.id);
+                                            } else {
+                                                state.selected_label_ids.remove(&l.id);
                                             }
+                                            state.selected_label_id = state
+                                                .selected_label_ids
+                                                .iter()
+                                                .next()
+                                                .copied();
+                                            state.conv_filter = ConvFilter::Priority;
+                                            state.stranger_folder_open = false;
                                         }
                                     }
-                                    ui.separator();
-                                    if theme::menu_row(ui, p, Some(Icon::Tag), "Quản lý thẻ phân loại", false, false).clicked() {
-                                        actions.push(SidebarAction::OpenLabelModal);
-                                        ui.close();
-                                    }
-                                },
-                            )
-                            .response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        });
+                                }
+                                ui.separator();
+                                if theme::menu_row(ui, p, Some(Icon::Tag), "Quản lý thẻ phân loại", false, false).clicked() {
+                                    actions.push(SidebarAction::OpenLabelModal);
+                                    ui.close();
+                                }
+                            });
                         // Move quick unread filter into the `•••` menu when Priority/Other split is on,
                         // matching Zalo PC 26.12.10's clean `Tất cả/Ưu tiên | ... | Phân loại ▾ | •••` bar.
                         if sctx.priority_other_split {
@@ -1052,8 +1178,8 @@ pub fn render_sidebar(
                         }
                     });
                 });
-                // Full-width subtle hairline under the sidebar tab strip matching live Zalo PC 26.12.10.
-                let div_y = ui.cursor().top();
+                // Paint hairline flush with the bottom of the underline tab row (zero vertical gap).
+                let div_y = tab_bar_resp.response.rect.bottom();
                 ui.painter().hline(
                     (panel_rect.left())..=(panel_rect.right()),
                     div_y,
@@ -1193,11 +1319,11 @@ pub fn render_sidebar(
                                     .is_some_and(|pt| s_rect.intersect(ui.clip_rect()).contains(pt))
                                     && ui.is_enabled();
                                 if s_hovered {
-                                    let full_r = egui::Rect::from_min_max(
-                                        egui::pos2(panel_rect.left(), s_rect.top()),
-                                        egui::pos2(panel_rect.right() - 1.0, s_rect.bottom()),
+                                    let pill_r = egui::Rect::from_min_max(
+                                        egui::pos2(panel_rect.left() + 8.0, s_rect.top() + 1.0),
+                                        egui::pos2(panel_rect.right() - 8.0, s_rect.bottom() - 1.0),
                                     );
-                                    ui.painter().rect_filled(full_r, 0.0, p.row_hover);
+                                    ui.painter().rect_filled(pill_r, 8.0, p.row_hover);
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
                                 let s_inner = s_rect.shrink2(egui::vec2(8.0, 12.0));
@@ -1354,7 +1480,7 @@ pub fn render_sidebar(
                                             ui.close();
                                         }
                                     } else {
-                                        ui.menu_button("Tắt thông báo", |ui| {
+                                        theme::menu_submenu_row(ui, p, Some(Icon::Mute), "Tắt thông báo", |ui| {
                                             ui.set_min_width(180.0);
                                             if theme::menu_row(ui, p, None, "Trong 1 giờ", false, false).clicked() {
                                                 actions.push(SidebarAction::ToggleMuteDuration(
@@ -1437,7 +1563,7 @@ pub fn render_sidebar(
                                         });
                                         ui.close();
                                     }
-                                    ui.menu_button("Phân loại", |ui| {
+                                    theme::menu_submenu_row(ui, p, Some(Icon::Tag), "Phân loại", |ui| {
                                         ui.set_min_width(180.0);
                                         if sctx.labels.is_empty() {
                                             if theme::menu_row(ui, p, Some(Icon::Tag), "Quản lý thẻ phân loại", false, false).clicked() {
@@ -1528,17 +1654,18 @@ pub fn render_sidebar(
                                     } else {
                                         bg
                                     };
+                                    // Inset 8px rounded active/hover pill matching live Zalo PC 26.12.10.
                                     let full_row_rect = egui::Rect::from_min_max(
-                                        egui::pos2(panel_rect.left(), row_rect.top()),
-                                        egui::pos2(panel_rect.right() - 1.0, row_rect.bottom()),
+                                        egui::pos2(panel_rect.left() + 8.0, row_rect.top() + 1.0),
+                                        egui::pos2(panel_rect.right() - 8.0, row_rect.bottom() - 1.0),
                                     );
                                     if bg != egui::Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(full_row_rect, 0.0, bg);
+                                        ui.painter().rect_filled(full_row_rect, 8.0, bg);
                                     }
                                     if file_drop_hover {
                                         ui.painter().rect_stroke(
                                             full_row_rect.shrink(1.0),
-                                            0.0,
+                                            8.0,
                                             egui::Stroke::new(2.0_f32, p.primary),
                                             egui::StrokeKind::Inside,
                                         );
@@ -1667,17 +1794,10 @@ pub fn render_sidebar(
                                                                                 ui.painter(),
                                                                                 gr.center(),
                                                                                 12.0,
-                                                                                Icon::Contacts,
+                                                                                Icon::Group,
                                                                                 p.muted,
                                                                                 true,
                                                                                 row_bg_solid,
-                                                                            );
-                                                                        }
-                                                                        if c.is_official_account() {
-                                                                            theme::badge_pill(
-                                                                                ui,
-                                                                                "OA",
-                                                                                p.primary,
                                                                             );
                                                                         }
                                                                         let name_rt = egui::RichText::new(conv_disp)
@@ -1694,6 +1814,21 @@ pub fn render_sidebar(
                                                                             .truncate()
                                                                             .show_tooltip_when_elided(false),
                                                                         );
+                                                                        if c.is_official_account() {
+                                                                            let (vr, _) = ui.allocate_exact_size(
+                                                                                egui::vec2(14.0, 14.0),
+                                                                                egui::Sense::hover(),
+                                                                            );
+                                                                            icons::paint_icon_ex(
+                                                                                ui.painter(),
+                                                                                vr.center(),
+                                                                                12.5,
+                                                                                Icon::Verified,
+                                                                                p.nav_blue,
+                                                                                true,
+                                                                                egui::Color32::WHITE,
+                                                                            );
+                                                                        }
                                                                     },
                                                                 );
                                                             },
@@ -1828,25 +1963,19 @@ pub fn render_sidebar(
                                                                                         Icon::Tag,
                                                                                         tag_col,
                                                                                     );
-                                                                                    ui.add(
-                                                                                        egui::Label::new(
-                                                                                            egui::RichText::new(preview_txt)
-                                                                                                .size(13.5)
-                                                                                                .color(if c.unread_count > 0 { p.text } else { p.subtext }),
-                                                                                        )
-                                                                                        .truncate()
-                                                                                        .show_tooltip_when_elided(false),
+                                                                                    render_sidebar_preview(
+                                                                                        ui,
+                                                                                        p,
+                                                                                        preview_txt,
+                                                                                        if c.unread_count > 0 { p.text } else { p.subtext },
                                                                                     );
                                                                                 });
                                                                             } else {
-                                                                                ui.add(
-                                                                                    egui::Label::new(
-                                                                                        egui::RichText::new(preview_txt)
-                                                                                            .size(13.5)
-                                                                                            .color(if c.unread_count > 0 { p.text } else { p.subtext }),
-                                                                                    )
-                                                                                    .truncate()
-                                                                                    .show_tooltip_when_elided(false),
+                                                                                render_sidebar_preview(
+                                                                                    ui,
+                                                                                    p,
+                                                                                    preview_txt,
+                                                                                    if c.unread_count > 0 { p.text } else { p.subtext },
                                                                                 );
                                                                             }
                                                                         }
@@ -2185,7 +2314,9 @@ pub fn render_sidebar(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if theme::ghost_button(ui, p, "Hủy").clicked() {
+                                        if sctx.sync_in_flight
+                                            && theme::ghost_button(ui, p, "Hủy").clicked()
+                                        {
                                             actions.push(SidebarAction::CancelSync);
                                         }
                                     },

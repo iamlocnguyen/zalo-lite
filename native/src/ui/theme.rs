@@ -13,7 +13,6 @@ pub const SEARCH_INPUT_H: f32 = 32.0;
 pub const HEADER_H: f32 = 68.0;
 pub const CONV_ROW_H: f32 = 72.0;
 pub const COMPOSER_BAR_H: f32 = 40.0;
-pub const CONTACTS_HEADER_H: f32 = 64.0;
 pub const CONTACTS_ITEM_H: f32 = 56.0;
 pub const SETTINGS_MENU_W: f32 = 228.0;
 pub const SETTINGS_ITEM_H: f32 = 40.0;
@@ -391,16 +390,16 @@ pub const ZALO_DARK: ThemePalette = ThemePalette {
     nav_blue: egui::Color32::from_rgb(0x00, 0x68, 0xFF),
     nav_blue_active: egui::Color32::from_rgb(0x00, 0x45, 0xAD), // --button-primary-hover
     nav_rail_bg: egui::Color32::from_rgb(0x12, 0x14, 0x16),
-    // Opaque tile matching `#121416` blended with `hsla(0,0%,100%,0.05)` so icon cutouts stay crisp.
-    nav_rail_active: egui::Color32::from_rgb(0x1E, 0x20, 0x22),
-    nav_rail_hover: egui::Color32::from_rgb(0x28, 0x2A, 0x2C),
+    // Opaque tile matching live Zalo PC 26.12.10 active nav tile over `#121416`.
+    nav_rail_active: egui::Color32::from_rgb(0x24, 0x27, 0x2B),
+    nav_rail_hover: egui::Color32::from_rgb(0x2B, 0x2F, 0x34),
     auth_bg: egui::Color32::from_rgb(0x12, 0x14, 0x16),
     bg_canvas: egui::Color32::from_rgb(0x17, 0x19, 0x1D),  // live Zalo PC 26.12.10 canvas
     sidebar: egui::Color32::from_rgb(0x23, 0x26, 0x2B),    // live Zalo PC 26.12.10 surface
     surface: egui::Color32::from_rgb(0x23, 0x26, 0x2B),
     elevated: egui::Color32::from_rgb(0x1D, 0x20, 0x25),   // --layer-background-subtle
     input_bg: egui::Color32::from_rgb(0x17, 0x19, 0x1D),   // --input-field-bg-filled
-    row_active: egui::Color32::from_rgb(0x1F, 0x34, 0x4D), // --layer-background-selected
+    row_active: egui::Color32::from_rgb(0x24, 0x33, 0x4B), // live Zalo PC 26.12.10 --layer-background-selected
     row_hover: egui::Color32::from_rgb(0x2D, 0x31, 0x37),  // crisp subtle hover on #23262B
     border: egui::Color32::from_rgb(0x38, 0x40, 0x4A),
     border_soft: egui::Color32::from_rgb(0x18, 0x1B, 0x1E), // live Zalo PC 26.12.10 hairline divider
@@ -412,7 +411,7 @@ pub const ZALO_DARK: ThemePalette = ThemePalette {
     selection_bg: egui::Color32::from_rgb(0x00, 0x45, 0xAD),
     self_bubble: egui::Color32::from_rgb(0x24, 0x33, 0x4B), // live Zalo PC 26.12.10 --blue-message
     self_border: egui::Color32::from_rgb(0x2D, 0x40, 0x5A), // subtle inset sheen matching --shadow-bubble
-    peer_bubble: egui::Color32::from_rgb(0x28, 0x2D, 0x33), // --white-message
+    peer_bubble: egui::Color32::from_rgb(0x29, 0x2D, 0x32), // live Zalo PC 26.12.10 --white-message
     peer_border: egui::Color32::from_rgb(0x33, 0x39, 0x42),
     date_pill_bg: egui::Color32::from_rgb(0x2C, 0x32, 0x3A),
     date_pill_text: egui::Color32::from_rgb(0xDF, 0xE2, 0xE7),
@@ -622,14 +621,26 @@ pub fn draw_avatar_with_cutout(
     let painter = ui.painter();
 
     if is_cloud {
+        // Live Zalo PC 26.12.10 "My Documents" avatar: #0068FF circle with two-tone white folder.
         painter.circle_filled(rect.center(), size * 0.5, p.nav_blue);
-        crate::ui::icons::paint_icon(
-            painter,
-            rect.center(),
-            size * 0.52,
-            crate::ui::icons::Icon::Cloud,
-            egui::Color32::WHITE,
+        let c = rect.center();
+        let s = size / 48.0;
+        let back_tab = egui::Rect::from_min_max(
+            c + egui::vec2(-11.5 * s, -9.2 * s),
+            c + egui::vec2(-0.5 * s, -3.5 * s),
         );
+        let back_body = egui::Rect::from_min_max(
+            c + egui::vec2(-11.5 * s, -6.4 * s),
+            c + egui::vec2(11.5 * s, 9.0 * s),
+        );
+        let front_flap = egui::Rect::from_min_max(
+            c + egui::vec2(-11.5 * s, -3.2 * s),
+            c + egui::vec2(11.5 * s, 9.2 * s),
+        );
+        let tint_back = egui::Color32::from_rgb(0xA8, 0xCE, 0xFF);
+        painter.rect_filled(back_tab, 2.2 * s, tint_back);
+        painter.rect_filled(back_body, 2.6 * s, tint_back);
+        painter.rect_filled(front_flap, 2.8 * s, egui::Color32::WHITE);
         return resp;
     }
 
@@ -950,6 +961,51 @@ pub fn menu_row(
     resp
 }
 
+/// Styled Zalo PC popup submenu trigger matching [`menu_row`] dimensions, hover fill, and left icon.
+pub fn menu_submenu_row<R>(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: Option<crate::ui::icons::Icon>,
+    label: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) {
+    let w = ui.available_width().max(150.0);
+    let left_pad = if icon.is_some() { 34.0 } else { 12.0 };
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(left_pad, 7.0);
+        ui.spacing_mut().interact_size = egui::vec2(w, 32.0);
+        let vis = ui.visuals_mut();
+        vis.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        vis.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+        vis.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        vis.widgets.inactive.corner_radius = egui::CornerRadius::same(4);
+        vis.widgets.hovered.weak_bg_fill = p.row_hover;
+        vis.widgets.hovered.bg_fill = p.row_hover;
+        vis.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+        vis.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
+        vis.widgets.open.weak_bg_fill = p.row_hover;
+        vis.widgets.open.bg_fill = p.row_hover;
+        vis.widgets.open.bg_stroke = egui::Stroke::NONE;
+        vis.widgets.open.corner_radius = egui::CornerRadius::same(4);
+        let resp = ui
+            .menu_button(
+                egui::RichText::new(label).size(13.5).color(p.text),
+                add_contents,
+            )
+            .response
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if let Some(ic) = icon {
+            crate::ui::icons::paint_icon(
+                ui.painter(),
+                egui::pos2(resp.rect.left() + 16.0, resp.rect.center().y),
+                14.5,
+                ic,
+                p.subtext,
+            );
+        }
+    });
+}
+
 /// Flat Zalo PC popup checkable row with optional color dot (for `Phân loại` and filters).
 pub fn menu_check_row(
     ui: &mut egui::Ui,
@@ -1063,7 +1119,7 @@ pub fn underline_tab(
         p.subtext
     };
     ui.painter().text(
-        rect.center(),
+        egui::pos2(rect.center().x, rect.center().y - 1.0),
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::proportional(14.0),
@@ -1071,8 +1127,8 @@ pub fn underline_tab(
     );
     if selected {
         let bar = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 3.0, rect.bottom() - 2.0),
-            egui::vec2((rect.width() - 6.0).max(16.0), 2.0),
+            egui::pos2(rect.left() + 2.0, rect.bottom() - 2.0),
+            egui::vec2((rect.width() - 4.0).max(16.0), 2.0),
         );
         ui.painter().rect_filled(bar, 1.0, p.primary);
     }

@@ -232,7 +232,12 @@ pub fn render_screenshot_overlay(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 240))
+                .fill(egui::Color32::from_rgba_unmultiplied(
+                    dp.nav_rail_bg.r(),
+                    dp.nav_rail_bg.g(),
+                    dp.nav_rail_bg.b(),
+                    242,
+                ))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_size(screen.size() - egui::vec2(28.0, 28.0));
@@ -250,7 +255,7 @@ pub fn render_screenshot_overlay(
                             let bg = if active {
                                 dp.nav_blue
                             } else {
-                                egui::Color32::from_rgb(30, 41, 59)
+                                dp.surface
                             };
                             let galley = ui.painter().layout_no_wrap(
                                 label.to_string(),
@@ -263,7 +268,7 @@ pub fn render_screenshot_overlay(
                             let fill = if active {
                                 dp.nav_blue
                             } else if resp.hovered() {
-                                egui::Color32::from_rgb(45, 58, 80)
+                                dp.row_hover
                             } else {
                                 bg
                             };

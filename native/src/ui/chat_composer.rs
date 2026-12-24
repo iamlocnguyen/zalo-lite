@@ -35,6 +35,7 @@ impl ZaloLiteApp {
         // Official Zalo PC 2-tier bottom composer bar (or Multi-Select Action Bar)
         let mut comp_top_y = ctx.content_rect().bottom() - 80.0;
         let mut toolbar_rect = egui::Rect::NOTHING;
+        let mut more_btn_rect = egui::Rect::NOTHING;
         let mut comp_panel_rect = egui::Rect::NOTHING;
         let can_send_global = self.state.status == "online";
         let composer_id = egui::Id::new("chat_composer");
@@ -691,16 +692,17 @@ impl ZaloLiteApp {
                 }
 
                 ui.add_enabled_ui(can_send, |ui| {
-                    // Tier 1: Zalo PC 26.12.10 rich-media icon toolbar (40px height, 12px gap, 20px icons)
-                    toolbar_rect = ui.horizontal(|ui| {
-                        ui.set_min_height(theme::COMPOSER_BAR_H - 10.0);
-                        ui.spacing_mut().item_spacing.x = 12.0;
+                    // Tier 1: clean Zalo PC 26.12.10 row (`Sticker, Image, Attach, Card, Screenshot, QuickMsg, Urgent !, More •••`).
+                    // `GIF`, `Mic`, and `Link` live inside `ComposerPopup::More` so narrow windows never overflow.
+                    toolbar_rect = ui.horizontal_wrapped(|ui| {
+                        ui.set_min_height(theme::COMPOSER_BAR_H - 8.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 4.0);
                         if icons::icon_button(
                             ui,
                             &p,
                             Icon::Sticker,
-                            23.0,
-                            egui::vec2(32.0, 32.0),
+                            20.5,
+                            egui::vec2(30.0, 30.0),
                             p.subtext,
                             self.composer_popup.active == ComposerPopup::Sticker,
                             "Tìm & gửi Sticker",
@@ -743,38 +745,9 @@ impl ZaloLiteApp {
                         if icons::icon_button(
                             ui,
                             &p,
-                            Icon::Gif,
-                            23.0,
-                            egui::vec2(32.0, 32.0),
-                            p.subtext,
-                            self.composer_popup.active == ComposerPopup::Gif,
-                            "Tìm & gửi ảnh GIF động",
-                        )
-                        .clicked()
-                        {
-                            self.composer_popup.toggle(ComposerPopup::Gif);
-                            if self.composer_popup.active == ComposerPopup::Gif
-                                && self.composer_popup.gifs.is_empty()
-                                && !self.composer_popup.gif_loading
-                            {
-                                self.composer_popup.gif_loading = true;
-                                let q = if self.composer_popup.gif_query.trim().is_empty() {
-                                    "haha".to_string()
-                                } else {
-                                    self.composer_popup.gif_query.trim().to_string()
-                                };
-                                self.spawn_task(ctx, move |api, tx| {
-                                    let items = api.search_gifs(&q).unwrap_or_default();
-                                    let _ = tx.send(UiEvent::GifItems(items));
-                                });
-                            }
-                        }
-                        if icons::icon_button(
-                            ui,
-                            &p,
                             Icon::Image,
-                            23.0,
-                            egui::vec2(32.0, 32.0),
+                            20.5,
+                            egui::vec2(30.0, 30.0),
                             p.subtext,
                             false,
                             "Gửi Hình ảnh (tối đa 5 ảnh, ≤25MB)",
@@ -808,8 +781,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::Attach,
-                            23.0,
-                            egui::vec2(32.0, 32.0),
+                            20.5,
+                            egui::vec2(30.0, 30.0),
                             p.subtext,
                             false,
                             "Đính kèm Tệp & Video (tối đa 5 mục, ≤25MB)",
@@ -843,79 +816,12 @@ impl ZaloLiteApp {
                                 ctx_bg.request_repaint();
                             });
                         }
-                        let cap_resp = icons::icon_button(
-                            ui,
-                            &p,
-                            Icon::Screenshot,
-                            23.0,
-                            egui::vec2(32.0, 32.0),
-                            p.subtext,
-                            self.screenshot_overlay.open,
-                            "Chụp màn hình & Chú thích (Ctrl+Alt+S / Alt+A • Chuột phải để tùy chọn ẩn cửa sổ)",
-                        );
-                        if cap_resp.clicked() {
-                            self.trigger_screenshot_capture(ctx);
-                        }
-                        cap_resp.context_menu(|ui| {
-                            let mut hide_cap = self.screenshot_overlay.hide_zalo_before_capture;
-                            if ui
-                                .checkbox(&mut hide_cap, "Ẩn cửa sổ Zalo khi chụp")
-                                .changed()
-                            {
-                                self.screenshot_overlay.hide_zalo_before_capture = hide_cap;
-                                ui.close();
-                            }
-                            if ui.button("Chụp màn hình ngay").clicked() {
-                                ui.close();
-                                self.trigger_screenshot_capture(ctx);
-                            }
-                        });
-                        if icons::icon_button(
-                            ui,
-                            &p,
-                            Icon::Mic,
-                            23.0,
-                            egui::vec2(32.0, 32.0),
-                            if self.voice_recording {
-                                p.danger
-                            } else {
-                                p.subtext
-                            },
-                            self.voice_recording,
-                            "Ghi âm tin nhắn thoại",
-                        )
-                        .clicked()
-                        {
-                            if self.voice_recording {
-                                win_mem::cancel_voice_recording();
-                                self.voice_recording = false;
-                                self.voice_rec_started = None;
-                            } else {
-                                match win_mem::start_voice_recording() {
-                                    Ok(()) => {
-                                        self.voice_recording = true;
-                                        self.voice_rec_started = Some(Instant::now());
-                                        ctx.request_repaint_after(Duration::from_millis(200));
-                                    }
-                                    Err(e) => self.toast(e),
-                                }
-                            }
-                        }
-                        let (sep_r, _) = ui.allocate_exact_size(
-                            egui::vec2(7.0, 18.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().vline(
-                            sep_r.center().x,
-                            sep_r.top() + 2.0..=sep_r.bottom() - 2.0,
-                            egui::Stroke::new(1.0_f32, p.border_soft),
-                        );
                         if icons::icon_button(
                             ui,
                             &p,
                             Icon::Card,
-                            23.0,
-                            egui::vec2(32.0, 32.0),
+                            20.5,
+                            egui::vec2(30.0, 30.0),
                             p.subtext,
                             self.show_card_modal,
                             "Gửi danh thiếp bạn bè",
@@ -927,21 +833,68 @@ impl ZaloLiteApp {
                             self.card_label_filter = None;
                             self.card_selected_uids.clear();
                         }
+                        let cap_resp = icons::icon_button(
+                            ui,
+                            &p,
+                            Icon::Screenshot,
+                            20.5,
+                            egui::vec2(30.0, 30.0),
+                            p.subtext,
+                            self.screenshot_overlay.open,
+                            "Chụp màn hình & Chú thích (Ctrl+Alt+S / Alt+A • Chuột phải để tùy chọn ẩn cửa sổ)",
+                        );
+                        if cap_resp.clicked() {
+                            self.trigger_screenshot_capture(ctx);
+                        }
+                        cap_resp.context_menu(|ui| {
+                            ui.set_min_width(210.0);
+                            let mut hide_cap = self.screenshot_overlay.hide_zalo_before_capture;
+                            if theme::menu_check_row(
+                                ui,
+                                &p,
+                                hide_cap,
+                                None,
+                                "Ẩn cửa sổ Zalo khi chụp",
+                            )
+                            .clicked()
+                            {
+                                hide_cap = !hide_cap;
+                                self.screenshot_overlay.hide_zalo_before_capture = hide_cap;
+                                ui.close();
+                            }
+                            if theme::menu_row(
+                                ui,
+                                &p,
+                                Some(Icon::Screenshot),
+                                "Chụp màn hình ngay",
+                                false,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                ui.close();
+                                self.trigger_screenshot_capture(ctx);
+                            }
+                        });
                         if icons::icon_button(
                             ui,
                             &p,
-                            Icon::Link,
-                            23.0,
-                            egui::vec2(32.0, 32.0),
+                            Icon::QuickMsg,
+                            19.5,
+                            egui::vec2(30.0, 30.0),
                             p.subtext,
-                            self.show_link_modal,
-                            "Gửi liên kết có xem trước",
+                            false,
+                            "Tin nhắn nhanh (gõ / trong ô chat)",
                         )
                         .clicked()
                         {
-                            self.show_link_modal = true;
-                            self.link_url.clear();
-                            self.link_msg.clear();
+                            self.settings_modal.open = true;
+                            self.settings_modal.tab = SettingsTab::QuickMessages;
+                            self.spawn_task(ctx, |api, tx| {
+                                if let Ok(items) = api.get_quick_messages() {
+                                    let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
+                                }
+                            });
                         }
                         let urg_color = match self.composer_urgency {
                             1 => p.warn,
@@ -957,8 +910,8 @@ impl ZaloLiteApp {
                             ui,
                             &p,
                             Icon::Important,
-                            23.0,
-                            egui::vec2(32.0, 32.0),
+                            20.5,
+                            egui::vec2(30.0, 30.0),
                             urg_color,
                             self.composer_urgency != 0,
                             urg_tip,
@@ -967,39 +920,19 @@ impl ZaloLiteApp {
                         {
                             self.composer_urgency = (self.composer_urgency + 1) % 3;
                         }
-                        if icons::icon_button(
+                        let more_resp = icons::icon_button(
                             ui,
                             &p,
                             Icon::More,
-                            23.0,
-                            egui::vec2(32.0, 32.0),
+                            20.5,
+                            egui::vec2(30.0, 30.0),
                             p.subtext,
                             self.composer_popup.active == ComposerPopup::More,
-                            "Bình chọn, Nhắc hẹn, Ghi chú, Giao việc, Vị trí, Thư mục",
-                        )
-                        .clicked()
-                        {
+                            "GIF, Ghi âm, Liên kết, Bình chọn, Nhắc hẹn, Ghi chú, Giao việc, Vị trí, Thư mục",
+                        );
+                        more_btn_rect = more_resp.rect;
+                        if more_resp.clicked() {
                             self.composer_popup.toggle(ComposerPopup::More);
-                        }
-                        if icons::icon_button(
-                            ui,
-                            &p,
-                            Icon::QuickMsg,
-                            21.0,
-                            egui::vec2(32.0, 32.0),
-                            p.subtext,
-                            false,
-                            "Tin nhắn nhanh (gõ / trong ô chat)",
-                        )
-                        .clicked()
-                        {
-                            self.settings_modal.open = true;
-                            self.settings_modal.tab = SettingsTab::QuickMessages;
-                            self.spawn_task(ctx, |api, tx| {
-                                if let Ok(items) = api.get_quick_messages() {
-                                    let _ = tx.send(UiEvent::QuickMessagesLoaded(items));
-                                }
-                            });
                         }
                         if self.composer_urgency == 1 || self.composer_urgency == 2 {
                             ui.add_space(6.0);
@@ -1013,6 +946,13 @@ impl ZaloLiteApp {
                     })
                     .response
                     .rect;
+                    // Hairline separating Tier 1 toolbar and Tier 2 input row matching live Zalo PC 26.12.10.
+                    ui.painter().hline(
+                        comp_rect.x_range(),
+                        toolbar_rect.bottom() + 2.0,
+                        egui::Stroke::new(1.0_f32, p.border_soft),
+                    );
+                    ui.add_space(5.0);
                     if self.voice_recording {
                         ctx.request_repaint_after(Duration::from_millis(200));
                         let elapsed_ms = win_mem::voice_recording_elapsed_ms().max(
@@ -1489,6 +1429,7 @@ impl ZaloLiteApp {
             comp_top_y,
             toolbar_rect.left(),
             if comp_panel_rect == egui::Rect::NOTHING { toolbar_rect } else { comp_panel_rect },
+            more_btn_rect,
             &self.image_cache,
             &self.failed_image_urls,
             &mut self.visible_image_urls,
@@ -1623,6 +1564,42 @@ impl ZaloLiteApp {
                     self.loc_lat.clear();
                     self.loc_lon.clear();
                     self.show_location_modal = true;
+                }
+                ComposerPopupAction::OpenSendLink => {
+                    self.show_link_modal = true;
+                    self.link_url.clear();
+                    self.link_msg.clear();
+                }
+                ComposerPopupAction::OpenGifPicker => {
+                    self.composer_popup.active = ComposerPopup::Gif;
+                    if self.composer_popup.gifs.is_empty() && !self.composer_popup.gif_loading {
+                        self.composer_popup.gif_loading = true;
+                        let q = if self.composer_popup.gif_query.trim().is_empty() {
+                            "haha".to_string()
+                        } else {
+                            self.composer_popup.gif_query.trim().to_string()
+                        };
+                        self.spawn_task(ctx, move |api, tx| {
+                            let items = api.search_gifs(&q).unwrap_or_default();
+                            let _ = tx.send(UiEvent::GifItems(items));
+                        });
+                    }
+                }
+                ComposerPopupAction::ToggleVoiceRec => {
+                    if self.voice_recording {
+                        win_mem::cancel_voice_recording();
+                        self.voice_recording = false;
+                        self.voice_rec_started = None;
+                    } else {
+                        match win_mem::start_voice_recording() {
+                            Ok(()) => {
+                                self.voice_recording = true;
+                                self.voice_rec_started = Some(Instant::now());
+                                ctx.request_repaint_after(Duration::from_millis(200));
+                            }
+                            Err(e) => self.toast(e),
+                        }
+                    }
                 }
                 ComposerPopupAction::OpenSendFolder => {
                     if !self.file_picker_open {

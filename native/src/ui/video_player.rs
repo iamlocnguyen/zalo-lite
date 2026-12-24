@@ -444,6 +444,9 @@ pub fn render_video_player_modal(
 
     let dp = &theme::ZALO_DARK;
     let _ = p;
+    let vp = ctx.content_rect().size();
+    let vw = 740.0_f32.min((vp.x - 32.0).max(320.0));
+    let vh = 520.0_f32.min((vp.y - 32.0).max(260.0));
     egui::Window::new(title)
         .id(egui::Id::new("zalo_video_player_modal"))
         .open(&mut open)
@@ -452,7 +455,7 @@ pub fn render_video_player_modal(
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(theme::modal_window_frame(ctx, dp).fill(egui::Color32::from_rgb(20, 24, 31)))
-        .default_size([740.0, 520.0])
+        .default_size([vw, vh])
         .show(ctx, |ui| {
             let canvas_h = (ui.available_height() - 56.0).max(200.0);
             let canvas_w = ui.available_width().max(320.0);

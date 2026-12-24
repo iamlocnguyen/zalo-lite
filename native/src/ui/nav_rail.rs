@@ -19,6 +19,7 @@ pub enum NavRailAction {
     OpenMyCloud,
     OpenScreenshot,
     OpenProfile,
+    #[allow(dead_code)]
     OpenQuickMessages,
     OpenShortcuts,
     LockScreen,
@@ -219,19 +220,6 @@ pub fn render_nav_rail(
                 if rail_icon_button(
                     ui,
                     p,
-                    Icon::QuickMsg,
-                    "Tin nhắn nhanh (gõ / trong ô chat)",
-                    false,
-                    None,
-                )
-                .clicked()
-                {
-                    action = Some(NavRailAction::OpenQuickMessages);
-                }
-                ui.add_space(4.0);
-                if rail_icon_button(
-                    ui,
-                    p,
                     Icon::Screenshot,
                     "Chụp màn hình (Alt+A / Ctrl+Alt+S)",
                     false,
@@ -266,7 +254,7 @@ pub fn render_nav_rail(
                     ui,
                     p,
                     Icon::Cloud,
-                    "My Documents (Cloud của tôi)",
+                    "My Documents",
                     active == ActiveNav::Messages && !settings_open && is_cloud_active,
                     None,
                 )
@@ -383,7 +371,7 @@ pub fn render_nav_rail(
                             draw_menu_div(ui);
                             if draw_menu_row(
                                 ui,
-                                Some(Icon::Contacts),
+                                Some(Icon::User),
                                 "Hồ sơ của bạn",
                                 p.text,
                                 p.subtext,
@@ -434,7 +422,7 @@ pub fn render_nav_rail(
                                 for acc in saved_accounts.iter().filter(|a| !a.is_active) {
                                     if draw_menu_row(
                                         ui,
-                                        Some(Icon::Contacts),
+                                        Some(Icon::User),
                                         &acc.name,
                                         p.primary,
                                         p.primary,
@@ -496,7 +484,7 @@ pub fn render_nav_rail(
                             ui.set_width(228.0);
                             if draw_menu_row(
                                 ui,
-                                Some(Icon::Contacts),
+                                Some(Icon::User),
                                 "Thông tin tài khoản",
                                 p.text,
                                 p.subtext,

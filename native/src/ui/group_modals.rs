@@ -28,14 +28,8 @@ pub fn render_create_group_modal(
     let mut submit: Option<(String, Vec<String>)> = None;
     let mut open = state.open;
     let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    let scrim = egui::Color32::from_black_alpha(if p.is_dark { 120 } else { 72 });
-    egui::Area::new(egui::Id::new("create_group_backdrop"))
-        .order(egui::Order::Middle)
-        .fixed_pos(ctx.content_rect().min)
-        .show(ctx, |ui| {
-            let r = ui.allocate_exact_size(ctx.content_rect().size(), egui::Sense::click()).0;
-            ui.painter().rect_filled(r, 0.0, scrim);
-        });
+    // Backdrop curtain is rendered once centrally by `ZaloLiteApp::render_modal_backdrop`.
+    let win_w = 592.0_f32.min((ctx.content_rect().width() - 32.0).max(320.0));
     egui::Window::new("Tạo nhóm")
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -43,9 +37,9 @@ pub fn render_create_group_modal(
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(theme::modal_window_frame(ctx, p))
-        .default_width(592.0)
+        .default_width(win_w)
         .show(ctx, |ui| {
-            ui.set_width(560.0);
+            ui.set_width((win_w - 32.0).max(288.0));
             let mut enter_submit = false;
             ui.horizontal(|ui| {
                 // Group badge placeholder matching Zalo PC's camera/group circle next to group name input.

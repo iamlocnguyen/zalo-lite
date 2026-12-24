@@ -223,6 +223,9 @@ pub fn render_lightbox(
 
     // Always render the photo viewer in unified dark chrome matching real Zalo PC.
     let dp = &theme::ZALO_DARK;
+    let vp = ctx.content_rect().size();
+    let lb_w = 780.0_f32.min((vp.x - 32.0).max(320.0));
+    let lb_h = 590.0_f32.min((vp.y - 32.0).max(280.0));
     egui::Window::new("Xem ảnh")
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -230,7 +233,7 @@ pub fn render_lightbox(
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(theme::modal_window_frame(ctx, dp).fill(egui::Color32::from_rgb(20, 24, 31)))
-        .default_size([780.0, 590.0])
+        .default_size([lb_w, lb_h])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if let Some((cur, total)) = nav_pos {
@@ -485,9 +488,15 @@ pub fn render_lightbox(
                                             egui::Color32::from_rgb(38, 46, 58),
                                         );
                                         if let Some(tex) = tex_opt {
+                                            let thumb_r = tr.shrink(2.0);
+                                            let uv = theme::cover_crop_uv(
+                                                tex.size_vec2(),
+                                                thumb_r.size(),
+                                            );
                                             ui.put(
-                                                tr.shrink(2.0),
-                                                egui::Image::new((tex.id(), tr.shrink(2.0).size()))
+                                                thumb_r,
+                                                egui::Image::new((tex.id(), thumb_r.size()))
+                                                    .uv(uv)
                                                     .corner_radius(4.0),
                                             );
                                         }

@@ -91,7 +91,7 @@ pub fn render_auth_screen(
                             // Keep 20px breathing room on each side inside the 420px compact login window.
                             ui.set_width((ui.available_width() - 40.0).clamp(300.0, 352.0));
                             ui.vertical_centered(|ui| {
-                                ui.horizontal(|ui| {
+                                let auth_tabs_resp = ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     let half_w = ui.available_width() * 0.5;
                                     ui.allocate_ui(egui::vec2(half_w, 30.0), |ui| {
@@ -123,7 +123,7 @@ pub fn render_auth_screen(
                                         });
                                     });
                                 });
-                                let sep_y = ui.cursor().top();
+                                let sep_y = auth_tabs_resp.response.rect.bottom();
                                 let sep_r = ui.max_rect();
                                 ui.painter().hline(
                                     (sep_r.left() - 24.0)..=(sep_r.right() + 24.0),
@@ -431,7 +431,7 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
         ),
         (
             "My Documents & Đồng bộ tiện lợi",
-            "Lưu trữ tài liệu cá nhân trên My Documents (Cloud của tôi), dễ dàng truy cập mọi lúc trên máy tính.",
+            "Lưu trữ tài liệu cá nhân trên My Documents, dễ dàng truy cập mọi lúc trên máy tính.",
             Icon::Cloud,
         ),
     ];

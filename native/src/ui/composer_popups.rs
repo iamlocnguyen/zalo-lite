@@ -213,6 +213,9 @@ pub enum ComposerPopupAction {
     OpenCreateTodo,
     OpenSendLocation,
     OpenSendFolder,
+    OpenGifPicker,
+    ToggleVoiceRec,
+    OpenSendLink,
 }
 
 /// Classic Zalo text emoticon tokens mapped to expressive Unicode emojis for display parity.
@@ -616,6 +619,7 @@ pub fn render_composer_popover(
     composer_top_y: f32,
     toolbar_left_x: f32,
     toolbar_rect: egui::Rect,
+    more_btn_rect: egui::Rect,
     image_cache: &HashMap<String, egui::TextureHandle>,
     failed_image_urls: &HashMap<String, (Instant, u32)>,
     visible_image_urls: &mut HashSet<String>,
@@ -641,11 +645,17 @@ pub fn render_composer_popover(
     };
     let est_h = match state.active {
         ComposerPopup::Sticker | ComposerPopup::Gif => 348.0_f32,
-        ComposerPopup::More => if is_group { 244.0_f32 } else { 168.0_f32 },
+        ComposerPopup::More => if is_group { 340.0_f32 } else { 268.0_f32 },
         _ => 336.0_f32,
     };
     let anchor_x = match state.active {
-        ComposerPopup::More => (toolbar_left_x + 340.0).min(screen.right() - pop_w - 8.0),
+        ComposerPopup::More => {
+            if more_btn_rect != egui::Rect::NOTHING {
+                more_btn_rect.left().min(screen.right() - pop_w - 8.0)
+            } else {
+                (toolbar_left_x + 240.0).min(screen.right() - pop_w - 8.0)
+            }
+        }
         ComposerPopup::Emoji => (toolbar_rect.right() - pop_w - 14.0).max(toolbar_left_x),
         _ => toolbar_left_x,
     };
@@ -681,8 +691,21 @@ pub fn render_composer_popover(
                         pop_w - 20.0
                     });
                     if state.active == ComposerPopup::More {
+                        if theme::menu_row(ui, p, Some(Icon::Gif), "Gửi ảnh GIF", false, false).clicked() {
+                            actions.push(ComposerPopupAction::OpenGifPicker);
+                            close_now = true;
+                        }
+                        if theme::menu_row(ui, p, Some(Icon::Mic), "Ghi âm tin nhắn thoại", false, false).clicked() {
+                            actions.push(ComposerPopupAction::ToggleVoiceRec);
+                            close_now = true;
+                        }
+                        if theme::menu_row(ui, p, Some(Icon::Link), "Gửi liên kết", false, false).clicked() {
+                            actions.push(ComposerPopupAction::OpenSendLink);
+                            close_now = true;
+                        }
+                        ui.separator();
                         if is_group
-                            && theme::menu_row(ui, p, Some(Icon::Important), "Tạo bình chọn", false, false).clicked()
+                            && theme::menu_row(ui, p, Some(Icon::Poll), "Tạo bình chọn", false, false).clicked()
                         {
                             actions.push(ComposerPopupAction::OpenCreatePoll);
                             close_now = true;
@@ -692,7 +715,7 @@ pub fn render_composer_popover(
                             close_now = true;
                         }
                         if is_group
-                            && theme::menu_row(ui, p, Some(Icon::Edit), "Tạo ghi chú", false, false).clicked()
+                            && theme::menu_row(ui, p, Some(Icon::Note), "Tạo ghi chú", false, false).clicked()
                         {
                             actions.push(ComposerPopupAction::OpenCreateNote);
                             close_now = true;
@@ -1836,8 +1859,13 @@ pub fn render_staging_tray(
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         if let Some(tex) = texture {
+                                            let uv = theme::cover_crop_uv(
+                                                tex.size_vec2(),
+                                                egui::vec2(44.0, 44.0),
+                                            );
                                             ui.add(
                                                 egui::Image::new(tex)
+                                                    .uv(uv)
                                                     .fit_to_exact_size(egui::vec2(44.0, 44.0))
                                                     .corner_radius(4.0),
                                             )
