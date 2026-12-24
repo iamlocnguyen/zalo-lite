@@ -93,22 +93,37 @@ pub fn render_todo_workspace(
         .frame(
             egui::Frame::NONE
                 .fill(p.sidebar)
-                .inner_margin(egui::Margin::symmetric(12, 12)),
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 0,
+                    bottom: 12,
+                }),
         )
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Việc cần làm")
-                        .strong()
-                        .size(16.5)
-                        .color(p.text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::primary_button(ui, p, "+ Giao việc").clicked() {
-                        state.open_create_modal(String::new(), 0, String::new(), String::new());
-                    }
-                });
-            });
+            let hdr_resp = ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), theme::HEADER_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        egui::RichText::new("Việc cần làm")
+                            .strong()
+                            .size(16.5)
+                            .color(p.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::primary_button(ui, p, "+ Giao việc").clicked() {
+                            state.open_create_modal(String::new(), 0, String::new(), String::new());
+                        }
+                    });
+                },
+            );
+            let hdr_rect = hdr_resp.response.rect;
+            ui.painter().hline(
+                (hdr_rect.left() - 12.0)..=(hdr_rect.right() + 12.0),
+                hdr_rect.bottom(),
+                egui::Stroke::new(1.0_f32, p.border_soft),
+            );
             ui.add_space(10.0);
 
             let open_cnt = state.items.iter().filter(|t| t.status == 0).count();

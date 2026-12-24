@@ -7,7 +7,6 @@ use std::path::Path;
 
 /// Exact Zalo PC 26.12.10 geometry constants (in logical points),
 /// verified live against `Zalo PC 26.12.10` at 125% DPI (`app.asar` CSS + screenshots).
-pub const TITLEBAR_H: f32 = 32.0;
 pub const NAV_RAIL_W: f32 = 70.0;
 pub const SIDEBAR_W: f32 = 344.0;
 pub const SEARCH_INPUT_H: f32 = 32.0;
@@ -371,7 +370,7 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     jump_highlight_bg: egui::Color32::from_rgb(0xE5, 0xF8, 0xFF),
     status_pill_bg: egui::Color32::from_rgb(0x5F, 0x6E, 0x85),
     subtle_bg: egui::Color32::from_rgb(0xEB, 0xEC, 0xF0), // --layer-background-subtle
-    titlebar_bg: egui::Color32::from_rgb(0xE5, 0xE7, 0xEB),
+    titlebar_bg: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF), // crisp white native Windows 11 light caption
 };
 
 /// Official Zalo PC 26.12.10 Dark Mode palette (`:root .dark` CSS tokens).

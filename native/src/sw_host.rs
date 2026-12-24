@@ -59,50 +59,25 @@ pub fn take_platform_paste_signal(ctx: &egui::Context) -> bool {
     })
 }
 
-/// Returns `true` when Windows native DWM frame subclassing is active (rounded corners,
-/// native drop shadow, Aero Snap, and `WM_NCHITTEST` edge resizing).
-pub fn is_native_frame_active() -> bool {
-    #[cfg(windows)]
-    {
-        win_frame::is_active()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+/// Converts an `egui::Color32` to a Win32 `COLORREF` (`0x00BBGGRR`) for DWM caption/text tinting.
+#[inline]
+pub fn rgb_to_colorref(c: egui::Color32) -> u32 {
+    u32::from(c.r()) | (u32::from(c.g()) << 8) | (u32::from(c.b()) << 16)
 }
 
-/// Returns `true` when the cursor is hovering over the native `HTMAXBUTTON` region
-/// so `egui` can paint the matching hover highlight while Windows 11 shows Snap Layouts.
-pub fn is_native_max_btn_hovered() -> bool {
-    #[cfg(windows)]
-    {
-        win_frame::is_max_btn_hovered()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// Updates the native Win32 DWM immersive dark mode and optional border color on theme switch.
-pub fn set_native_window_theme(ctx: &egui::Context, is_dark: bool, border_rgb: Option<u32>) {
-    ctx.data_mut(|d| {
-        d.insert_temp(egui::Id::new("sw_host_dwm_theme"), (is_dark, border_rgb));
-    });
-}
-
-/// Publishes the live custom titlebar height and control-button geometry (in logical points)
-/// to the Win32 `WM_NCHITTEST` handler so native drag, resize, and Win11 Snap Layouts match 1:1.
-pub fn set_native_titlebar_metrics(
-    titlebar_h_pt: f32,
-    controls_w_pt: f32,
-    max_btn_right_offsets_pt: Option<(f32, f32)>,
+/// Updates the native Win32 DWM immersive dark mode and Windows 11 caption/text colors on theme switch.
+pub fn set_native_window_theme(
+    ctx: &egui::Context,
+    is_dark: bool,
+    caption_colorref: Option<u32>,
+    text_colorref: Option<u32>,
 ) {
-    #[cfg(windows)]
-    win_frame::set_titlebar_metrics(titlebar_h_pt, controls_w_pt, max_btn_right_offsets_pt);
-    #[cfg(not(windows))]
-    let _ = (titlebar_h_pt, controls_w_pt, max_btn_right_offsets_pt);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new("sw_host_dwm_theme"),
+            (is_dark, caption_colorref, text_colorref),
+        );
+    });
 }
 
 /// Requests switching the native window between compact login (`420x644`) and main (`1000x720`) sizing.
@@ -365,7 +340,7 @@ struct SoftwareHost<A: SwApp> {
     pending_image_paste: bool,
     init_error: Option<String>,
     perf: PerfStats,
-    last_dwm_theme: Option<(bool, Option<u32>)>,
+    last_dwm_theme: Option<(bool, Option<u32>, Option<u32>)>,
     last_compact_login: Option<bool>,
 }
 
@@ -604,14 +579,13 @@ impl<A: SwApp> SoftwareHost<A> {
         }
 
         let is_hidden = self.app.is_hidden_to_tray();
-        if let Some(theme_req) = self
-            .egui_ctx
-            .data(|d| d.get_temp::<(bool, Option<u32>)>(egui::Id::new("sw_host_dwm_theme")))
-        {
+        if let Some(theme_req) = self.egui_ctx.data(|d| {
+            d.get_temp::<(bool, Option<u32>, Option<u32>)>(egui::Id::new("sw_host_dwm_theme"))
+        }) {
             if self.last_dwm_theme != Some(theme_req) {
                 self.last_dwm_theme = Some(theme_req);
                 #[cfg(windows)]
-                win_frame::apply_theme(&win, theme_req.0, theme_req.1);
+                win_frame::apply_theme(&win, theme_req.0, theme_req.1, theme_req.2);
             }
         }
         if let Some(compact_login) = self
@@ -828,7 +802,12 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
         };
 
         #[cfg(windows)]
-        win_frame::install(&win);
+        if let Some(theme_req) = self.egui_ctx.data(|d| {
+            d.get_temp::<(bool, Option<u32>, Option<u32>)>(egui::Id::new("sw_host_dwm_theme"))
+        }) {
+            self.last_dwm_theme = Some(theme_req);
+            win_frame::apply_theme(&win, theme_req.0, theme_req.1, theme_req.2);
+        }
 
         // Center the initial window inside the monitor's usable work area so the bottom
         // composer never starts clipped beneath the OS taskbar on 1080p / 125% DPI displays.
@@ -1277,157 +1256,20 @@ fn compute_shapes_fingerprint(
     Some((dh.h1.finish(), dh.h2, shapes.len()))
 }
 
-/// Native Win32 DWM frame subclass matching real Zalo PC 26.12.10 on Windows 10/11:
-/// keeps `WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU`,
-/// hides only the classic caption via `WM_NCCALCSIZE`, enables `DWMWCP_ROUND` + shadow,
-/// syncs `DWMWA_USE_IMMERSIVE_DARK_MODE`, and handles native `WM_NCHITTEST` (drag,
-/// invisible resize frame, and Windows 11 Snap Layouts on `HTMAXBUTTON`).
+/// Native Win32 DWM theme synchronization for the standard OS window titlebar:
+/// keeps Windows' native caption, buttons, Snap Layouts, and system menu intact while
+/// syncing `DWMWA_USE_IMMERSIVE_DARK_MODE` (Windows 10/11) and `DWMWA_CAPTION_COLOR` /
+/// `DWMWA_TEXT_COLOR` (Windows 11) with Zalo Lite's Light/Dark palette.
 #[cfg(windows)]
 mod win_frame {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
 
-    const GWL_STYLE: i32 = -16;
-    const GWLP_WNDPROC: i32 = -4;
-
-    const WS_POPUP: isize = 0x8000_0000u32 as isize;
-    const WS_CAPTION: isize = 0x00C0_0000;
-    const WS_SYSMENU: isize = 0x0008_0000;
-    const WS_THICKFRAME: isize = 0x0004_0000;
-    const WS_MINIMIZEBOX: isize = 0x0002_0000;
-    const WS_MAXIMIZEBOX: isize = 0x0001_0000;
-    const WS_CLIPCHILDREN: isize = 0x0200_0000;
-    const WS_CLIPSIBLINGS: isize = 0x0400_0000;
-
-    const SWP_NOSIZE: u32 = 0x0001;
-    const SWP_NOMOVE: u32 = 0x0002;
-    const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
-
-    const SW_MAXIMIZE: i32 = 3;
-    const SW_RESTORE: i32 = 9;
-
-    const WM_NCCALCSIZE: u32 = 0x0083;
-    const WM_NCHITTEST: u32 = 0x0084;
-    const WM_NCMOUSEMOVE: u32 = 0x00A0;
-    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
-    const WM_NCLBUTTONUP: u32 = 0x00A2;
-    const WM_NCMOUSELEAVE: u32 = 0x02A2;
-
-    const HTCLIENT: isize = 1;
-    const HTCAPTION: isize = 2;
-    const HTMAXBUTTON: isize = 9;
-    const HTLEFT: isize = 10;
-    const HTRIGHT: isize = 11;
-    const HTTOP: isize = 12;
-    const HTTOPLEFT: isize = 13;
-    const HTTOPRIGHT: isize = 14;
-    const HTBOTTOM: isize = 15;
-    const HTBOTTOMLEFT: isize = 16;
-    const HTBOTTOMRIGHT: isize = 17;
-
-    const SM_CXSIZEFRAME: i32 = 32;
-    const SM_CYSIZEFRAME: i32 = 33;
-    const SM_CXPADDEDBORDER: i32 = 92;
-
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWA_BORDER_COLOR: u32 = 34;
-    const DWMWCP_ROUND: u32 = 2;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
     const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
-
-    const MONITOR_DEFAULTTONEAREST: u32 = 2;
-    const TME_LEAVE: u32 = 0x0000_0002;
-    const TME_NONCLIENT: u32 = 0x0000_0010;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    struct Margins {
-        cx_left_width: i32,
-        cx_right_width: i32,
-        cy_top_height: i32,
-        cy_bottom_height: i32,
-    }
-
-    #[repr(C)]
-    struct MonitorInfo {
-        cb_size: u32,
-        rc_monitor: Rect,
-        rc_work: Rect,
-        dw_flags: u32,
-    }
-
-    #[repr(C)]
-    struct NccalcsizeParams {
-        rgrc: [Rect; 3],
-        lppos: *mut c_void,
-    }
-
-    #[repr(C)]
-    struct TrackMouseEventData {
-        cb_size: u32,
-        dw_flags: u32,
-        hwnd_track: *mut c_void,
-        dw_hover_time: u32,
-    }
-
-    type WndProc = Option<unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize>;
-
-    #[link(name = "user32")]
-    extern "system" {
-        #[cfg(target_pointer_width = "64")]
-        fn GetWindowLongPtrW(hwnd: *mut c_void, n_index: i32) -> isize;
-        #[cfg(target_pointer_width = "64")]
-        fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
-        #[cfg(target_pointer_width = "32")]
-        #[link_name = "GetWindowLongW"]
-        fn GetWindowLongPtrW(hwnd: *mut c_void, n_index: i32) -> isize;
-        #[cfg(target_pointer_width = "32")]
-        #[link_name = "SetWindowLongW"]
-        fn SetWindowLongPtrW(hwnd: *mut c_void, n_index: i32, dw_new_long: isize) -> isize;
-        fn CallWindowProcW(
-            lp_prev_wnd_func: isize,
-            hwnd: *mut c_void,
-            msg: u32,
-            wp: usize,
-            lp: isize,
-        ) -> isize;
-        fn SetWindowPos(
-            hwnd: *mut c_void,
-            hwnd_insert_after: *mut c_void,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
-            u_flags: u32,
-        ) -> i32;
-        fn IsZoomed(hwnd: *mut c_void) -> i32;
-        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
-        fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
-        fn ScreenToClient(hwnd: *mut c_void, lp_point: *mut Point) -> i32;
-        fn GetSystemMetrics(n_index: i32) -> i32;
-        fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
-        fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
-        fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
-        fn TrackMouseEvent(lp_event_track: *mut TrackMouseEventData) -> i32;
-        fn InvalidateRect(hwnd: *mut c_void, lp_rect: *const Rect, b_erase: i32) -> i32;
-    }
 
     #[link(name = "dwmapi")]
     extern "system" {
@@ -1437,18 +1279,7 @@ mod win_frame {
             pv_attribute: *const c_void,
             cb_attribute: u32,
         ) -> i32;
-        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, p_mar_inset: *const Margins) -> i32;
     }
-
-    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
-    static FRAME_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static MAX_BTN_HOVERED: AtomicBool = AtomicBool::new(false);
-    static MAX_BTN_PRESSED: AtomicBool = AtomicBool::new(false);
-    static TITLEBAR_H_PT_BITS: AtomicU32 = AtomicU32::new(32.0_f32.to_bits());
-    static CONTROLS_W_PT_BITS: AtomicU32 = AtomicU32::new((52.0_f32 * 4.0).to_bits());
-    // Stored as `(from_right_left_edge_pt, from_right_right_edge_pt)`; 0..0 disables HTMAXBUTTON.
-    static MAX_LEFT_FROM_RIGHT_BITS: AtomicU32 = AtomicU32::new((52.0_f32 * 2.0).to_bits());
-    static MAX_RIGHT_FROM_RIGHT_BITS: AtomicU32 = AtomicU32::new(52.0_f32.to_bits());
 
     fn hwnd_from_window(win: &Window) -> Option<*mut c_void> {
         let handle = win.window_handle().ok()?;
@@ -1458,83 +1289,13 @@ mod win_frame {
         }
     }
 
-    pub fn is_active() -> bool {
-        FRAME_ACTIVE.load(Ordering::Relaxed)
-    }
-
-    pub fn is_max_btn_hovered() -> bool {
-        MAX_BTN_HOVERED.load(Ordering::Relaxed)
-    }
-
-    pub fn set_titlebar_metrics(
-        titlebar_h_pt: f32,
-        controls_w_pt: f32,
-        max_btn_right_offsets_pt: Option<(f32, f32)>,
+    /// Synchronizes Windows 10/11 DWM immersive dark mode and Windows 11 native titlebar colors.
+    pub fn apply_theme(
+        win: &Window,
+        is_dark: bool,
+        caption_colorref: Option<u32>,
+        text_colorref: Option<u32>,
     ) {
-        TITLEBAR_H_PT_BITS.store(titlebar_h_pt.max(24.0).to_bits(), Ordering::Relaxed);
-        CONTROLS_W_PT_BITS.store(controls_w_pt.max(0.0).to_bits(), Ordering::Relaxed);
-        let (l, r) = max_btn_right_offsets_pt.unwrap_or((0.0, 0.0));
-        MAX_LEFT_FROM_RIGHT_BITS.store(l.max(0.0).to_bits(), Ordering::Relaxed);
-        MAX_RIGHT_FROM_RIGHT_BITS.store(r.max(0.0).to_bits(), Ordering::Relaxed);
-    }
-
-    /// Installs native Windows 11/10 frameless-caption styling, DWM rounded corners, and subclass.
-    pub fn install(win: &Window) {
-        let Some(hwnd) = hwnd_from_window(win) else {
-            return;
-        };
-        if FRAME_ACTIVE.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        unsafe {
-            let cur = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let next = (cur & !WS_POPUP)
-                | WS_CAPTION
-                | WS_SYSMENU
-                | WS_THICKFRAME
-                | WS_MINIMIZEBOX
-                | WS_MAXIMIZEBOX
-                | WS_CLIPCHILDREN
-                | WS_CLIPSIBLINGS;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, next);
-
-            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, frame_wndproc as *const () as isize);
-            if prev != 0 {
-                ORIG_WNDPROC.store(prev, Ordering::SeqCst);
-            } else {
-                FRAME_ACTIVE.store(false, Ordering::SeqCst);
-                return;
-            }
-
-            let round: u32 = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&round as *const u32).cast::<c_void>(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            // A 1px glass margin preserves DWM drop shadows on Windows 10/11 borderless windows.
-            let margins = Margins {
-                cx_left_width: 1,
-                cx_right_width: 1,
-                cy_top_height: 1,
-                cy_bottom_height: 1,
-            };
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-            let _ = SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-            );
-        }
-    }
-
-    /// Synchronizes Windows 11 DWM immersive dark mode and outer border color with `ThemeMode`.
-    pub fn apply_theme(win: &Window, is_dark: bool, border_rgb: Option<u32>) {
         let Some(hwnd) = hwnd_from_window(win) else {
             return;
         };
@@ -1546,174 +1307,20 @@ mod win_frame {
                 (&dark as *const i32).cast::<c_void>(),
                 std::mem::size_of::<i32>() as u32,
             );
-            let border = border_rgb.unwrap_or(DWMWA_COLOR_DEFAULT);
+            let cap = caption_colorref.unwrap_or(DWMWA_COLOR_DEFAULT);
             let _ = DwmSetWindowAttribute(
                 hwnd,
-                DWMWA_BORDER_COLOR,
-                (&border as *const u32).cast::<c_void>(),
+                DWMWA_CAPTION_COLOR,
+                (&cap as *const u32).cast::<c_void>(),
                 std::mem::size_of::<u32>() as u32,
             );
-        }
-    }
-
-    unsafe fn hit_test_nc(hwnd: *mut c_void, lp: isize) -> isize {
-        let sx = (lp & 0xFFFF) as i16 as i32;
-        let sy = ((lp >> 16) & 0xFFFF) as i16 as i32;
-        let mut pt = Point { x: sx, y: sy };
-        if ScreenToClient(hwnd, &mut pt) == 0 {
-            return HTCLIENT;
-        }
-        let mut rc = Rect {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        if GetClientRect(hwnd, &mut rc) == 0 {
-            return HTCLIENT;
-        }
-        let w = rc.right - rc.left;
-        let h = rc.bottom - rc.top;
-        if pt.x < 0 || pt.y < 0 || pt.x >= w || pt.y >= h {
-            return HTCLIENT;
-        }
-
-        let zoomed = IsZoomed(hwnd) != 0;
-        let dpi = GetDpiForWindow(hwnd).max(96);
-        let scale = (dpi as f32) / 96.0;
-        let pad = GetSystemMetrics(SM_CXPADDEDBORDER);
-        let rx = (GetSystemMetrics(SM_CXSIZEFRAME) + pad).clamp(6, 12);
-        let ry = (GetSystemMetrics(SM_CYSIZEFRAME) + pad).clamp(6, 12);
-
-        if !zoomed {
-            let left = pt.x < rx;
-            let right = pt.x >= w - rx;
-            let top = pt.y < ry;
-            let bottom = pt.y >= h - ry;
-            match (left, right, top, bottom) {
-                (true, false, true, false) => return HTTOPLEFT,
-                (false, true, true, false) => return HTTOPRIGHT,
-                (true, false, false, true) => return HTBOTTOMLEFT,
-                (false, true, false, true) => return HTBOTTOMRIGHT,
-                (true, false, false, false) => return HTLEFT,
-                (false, true, false, false) => return HTRIGHT,
-                (false, false, true, false) => return HTTOP,
-                (false, false, false, true) => return HTBOTTOM,
-                _ => {}
-            }
-        }
-
-        let title_h_pt = f32::from_bits(TITLEBAR_H_PT_BITS.load(Ordering::Relaxed));
-        let controls_w_pt = f32::from_bits(CONTROLS_W_PT_BITS.load(Ordering::Relaxed));
-        let title_h_px = (title_h_pt * scale).round() as i32;
-        if pt.y < title_h_px {
-            let max_l_pt = f32::from_bits(MAX_LEFT_FROM_RIGHT_BITS.load(Ordering::Relaxed));
-            let max_r_pt = f32::from_bits(MAX_RIGHT_FROM_RIGHT_BITS.load(Ordering::Relaxed));
-            if max_l_pt > max_r_pt {
-                let max_l_px = w - (max_l_pt * scale).round() as i32;
-                let max_r_px = w - (max_r_pt * scale).round() as i32;
-                if pt.x >= max_l_px && pt.x < max_r_px {
-                    return HTMAXBUTTON;
-                }
-            }
-            let controls_w_px = (controls_w_pt * scale).round() as i32;
-            if pt.x < (w - controls_w_px).max(0) {
-                return HTCAPTION;
-            }
-            return HTCLIENT;
-        }
-        HTCLIENT
-    }
-
-    unsafe extern "system" fn frame_wndproc(
-        hwnd: *mut c_void,
-        msg: u32,
-        wp: usize,
-        lp: isize,
-    ) -> isize {
-        let orig = ORIG_WNDPROC.load(Ordering::SeqCst);
-        match msg {
-            WM_NCCALCSIZE if wp != 0 => {
-                // Clamp maximized client rect strictly to the monitor work area so the
-                // custom titlebar and composer never bleed behind the Windows taskbar.
-                if IsZoomed(hwnd) != 0 {
-                    let params = &mut *(lp as *mut NccalcsizeParams);
-                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    if !mon.is_null() {
-                        let mut mi = MonitorInfo {
-                            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-                            rc_monitor: Rect {
-                                left: 0,
-                                top: 0,
-                                right: 0,
-                                bottom: 0,
-                            },
-                            rc_work: Rect {
-                                left: 0,
-                                top: 0,
-                                right: 0,
-                                bottom: 0,
-                            },
-                            dw_flags: 0,
-                        };
-                        if GetMonitorInfoW(mon, &mut mi) != 0 {
-                            params.rgrc[0] = mi.rc_work;
-                        }
-                    }
-                }
-                return 0;
-            }
-            WM_NCHITTEST => {
-                let ht = hit_test_nc(hwnd, lp);
-                if ht != HTMAXBUTTON && MAX_BTN_HOVERED.swap(false, Ordering::Relaxed) {
-                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
-                return ht;
-            }
-            WM_NCMOUSEMOVE => {
-                let hovered = wp as isize == HTMAXBUTTON;
-                let changed = MAX_BTN_HOVERED.swap(hovered, Ordering::Relaxed) != hovered;
-                if hovered {
-                    let mut tme = TrackMouseEventData {
-                        cb_size: std::mem::size_of::<TrackMouseEventData>() as u32,
-                        dw_flags: TME_LEAVE | TME_NONCLIENT,
-                        hwnd_track: hwnd,
-                        dw_hover_time: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut tme);
-                }
-                if changed {
-                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
-            }
-            WM_NCMOUSELEAVE => {
-                MAX_BTN_PRESSED.store(false, Ordering::Relaxed);
-                if MAX_BTN_HOVERED.swap(false, Ordering::Relaxed) {
-                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
-            }
-            WM_NCLBUTTONDOWN if wp as isize == HTMAXBUTTON => {
-                MAX_BTN_PRESSED.store(true, Ordering::Relaxed);
-                return 0;
-            }
-            WM_NCLBUTTONUP if wp as isize == HTMAXBUTTON => {
-                if MAX_BTN_PRESSED.swap(false, Ordering::Relaxed) {
-                    let cmd = if IsZoomed(hwnd) != 0 {
-                        SW_RESTORE
-                    } else {
-                        SW_MAXIMIZE
-                    };
-                    let _ = ShowWindow(hwnd, cmd);
-                }
-                return 0;
-            }
-            _ => {}
-        }
-        let _: WndProc = None;
-        if orig != 0 {
-            CallWindowProcW(orig, hwnd, msg, wp, lp)
-        } else {
-            0
+            let txt = text_colorref.unwrap_or(DWMWA_COLOR_DEFAULT);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR,
+                (&txt as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
         }
     }
 }

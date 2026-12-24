@@ -49,9 +49,6 @@ pub enum Icon {
     Mic,
     DrawerToggle,
     Stranger,
-    WinMinimize,
-    WinMaximize,
-    WinRestore,
     Play,
     Pause,
     MapPin,
@@ -84,42 +81,6 @@ pub fn paint_icon(
         color,
         false,
         egui::Color32::TRANSPARENT,
-    );
-}
-
-/// Paints a Zalo PC rounded-square blue brand badge centered at `center`.
-pub fn paint_zalo_badge(painter: &egui::Painter, center: egui::Pos2, size: f32) {
-    let rect = egui::Rect::from_center_size(center, egui::vec2(size, size));
-    let bg = egui::Color32::from_rgb(0x00, 0x68, 0xFF);
-    painter.rect_filled(rect, size * 0.28, bg);
-    // White speech-bubble silhouette inside the blue badge
-    let b_rect = egui::Rect::from_center_size(
-        center + egui::vec2(0.0, -size * 0.03),
-        egui::vec2(size * 0.66, size * 0.52),
-    );
-    painter.rect_filled(b_rect, size * 0.18, egui::Color32::WHITE);
-    let tail = vec![
-        egui::pos2(b_rect.left() + size * 0.11, b_rect.bottom() - size * 0.04),
-        egui::pos2(b_rect.left() + size * 0.02, b_rect.bottom() + size * 0.10),
-        egui::pos2(b_rect.left() + size * 0.25, b_rect.bottom() - size * 0.02),
-    ];
-    painter.add(egui::Shape::convex_polygon(
-        tail,
-        egui::Color32::WHITE,
-        egui::Stroke::NONE,
-    ));
-    let badge_text = if size <= 18.0 { "Z" } else { "Zalo" };
-    let badge_font_sz = if size <= 18.0 {
-        (size * 0.44).max(7.0)
-    } else {
-        (size * 0.26).max(6.5)
-    };
-    painter.text(
-        b_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        badge_text,
-        egui::FontId::proportional(badge_font_sz),
-        bg,
     );
 }
 
@@ -547,21 +508,6 @@ pub fn paint_icon_ex(
                 egui::FontId::proportional(7.5 * s),
                 color,
             );
-        }
-        Icon::WinMinimize => {
-            painter.line_segment([p(-5.0, 0.0), p(5.0, 0.0)], stroke);
-        }
-        Icon::WinMaximize => {
-            let r = egui::Rect::from_center_size(center, egui::vec2(9.6 * s, 9.6 * s));
-            painter.rect_stroke(r, 1.0 * s, stroke, egui::StrokeKind::Middle);
-        }
-        Icon::WinRestore => {
-            let front = egui::Rect::from_min_max(p(-4.8, -2.0), p(2.4, 5.2));
-            painter.rect_stroke(front, 0.8 * s, stroke, egui::StrokeKind::Middle);
-            painter.line_segment([p(-2.2, -2.0), p(-2.2, -4.6)], stroke);
-            painter.line_segment([p(-2.2, -4.6), p(5.0, -4.6)], stroke);
-            painter.line_segment([p(5.0, -4.6), p(5.0, 2.6)], stroke);
-            painter.line_segment([p(5.0, 2.6), p(2.4, 2.6)], stroke);
         }
         Icon::Play => {
             painter.add(egui::Shape::convex_polygon(

@@ -621,6 +621,29 @@ fn find_existing_main_window() -> Option<(*mut c_void, u32)> {
     }
 }
 
+/// Returns `true` when `title` belongs to the Zalo Lite main window (supporting both
+/// Zalo PC-style `"Zalo"` / `"Zalo - <Name>"` / `"(3) Zalo - <Name>"` and legacy `"Zalo Lite"`),
+/// while excluding the hidden `"Zalo Lite Tray"` message window.
+fn is_main_window_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() || t == TRAY_WINDOW_TITLE {
+        return false;
+    }
+    let rest = if let Some(after_open) = t.strip_prefix('(') {
+        if let Some((_, after_close)) = after_open.split_once(')') {
+            after_close.trim_start()
+        } else {
+            t
+        }
+    } else {
+        t
+    };
+    rest == "Zalo"
+        || rest.starts_with("Zalo - ")
+        || rest == MAIN_WINDOW_TITLE
+        || rest.ends_with(MAIN_WINDOW_TITLE)
+}
+
 unsafe extern "system" fn enum_any_zalo_main_window_proc(
     hwnd: *mut c_void,
     lparam: isize,
@@ -634,13 +657,13 @@ unsafe extern "system" fn enum_any_zalo_main_window_proc(
     if pid == 0 || pid == ctx.self_pid {
         return 1;
     }
-    let mut title_buf = [0u16; 64];
+    let mut title_buf = [0u16; 128];
     let len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
     if len <= 0 {
         return 1;
     }
     let title = String::from_utf16_lossy(&title_buf[..len as usize]);
-    if title.ends_with(MAIN_WINDOW_TITLE) && is_matching_exe_pid(pid, &ctx.exe_name_lower) {
+    if is_main_window_title(&title) && is_matching_exe_pid(pid, &ctx.exe_name_lower) {
         ctx.found_hwnd = hwnd;
         ctx.found_pid = pid;
         return 0;
@@ -1271,13 +1294,13 @@ unsafe extern "system" fn enum_main_window_proc(hwnd: *mut c_void, lparam: isize
         return 1;
     }
 
-    let mut title_buf = [0u16; 64];
+    let mut title_buf = [0u16; 128];
     let len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
     if len > 0 {
         let title = String::from_utf16_lossy(&title_buf[..len as usize]);
-        // Match both "Zalo Lite" and unread-badge titles like "(3) Zalo Lite"
-        // while excluding the hidden "Zalo Lite Tray" window.
-        if title.ends_with(MAIN_WINDOW_TITLE) {
+        // Match Zalo PC-style titles ("Zalo", "Zalo - <Name>", "(3) Zalo - <Name>") and
+        // legacy "Zalo Lite" titles while excluding the hidden "Zalo Lite Tray" window.
+        if is_main_window_title(&title) {
             ctx.found_hwnd = hwnd;
             return 0; // stop enumeration
         }

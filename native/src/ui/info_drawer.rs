@@ -400,7 +400,7 @@ pub fn render_info_drawer(
     };
 
     if use_overlay {
-        let top_y = vp_rect.top() + theme::TITLEBAR_H;
+        let top_y = vp_rect.top();
         let overlay_w = theme::DRAWER_W.min((vp_rect.width() - theme::NAV_RAIL_W - 40.0).max(260.0));
         let overlay_h = (vp_rect.bottom() - top_y).max(200.0);
         let overlay_rect = egui::Rect::from_min_size(

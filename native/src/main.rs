@@ -63,8 +63,7 @@ use crate::ui::app_modals::{
     PendingConfirmAction, PinUnlockResult, ReactionDetailAction,
 };
 use crate::ui::auth_screen::{
-    render_auth_screen as render_auth_screen_ui, render_custom_titlebar as render_custom_titlebar_ui,
-    render_welcome_screen, AuthScreenAction, TitlebarAction,
+    render_auth_screen as render_auth_screen_ui, render_welcome_screen, AuthScreenAction,
 };
 use crate::ui::chat_feed::{
     self, ChatFeedAction, ChatFeedContext, ChatFeedUiState, ChatScrollState,
@@ -231,8 +230,8 @@ fn main() -> Result<(), String> {
 
     let icon_rgba = zalo_icon::generate_zalo_rgba(64);
     let viewport = egui::ViewportBuilder::default()
-        .with_title("Zalo Lite")
-        .with_decorations(false)
+        .with_title("Zalo")
+        .with_decorations(true)
         .with_icon(Arc::new(egui::IconData {
             rgba: icon_rgba,
             width: 64,
@@ -247,7 +246,12 @@ fn main() -> Result<(), String> {
         let theme_mode = ui_prefs.theme;
         let palette = theme::palette_for(theme_mode);
         theme::apply_theme(ctx, &palette);
-        sw_host::set_native_window_theme(ctx, palette.is_dark, None);
+        sw_host::set_native_window_theme(
+            ctx,
+            palette.is_dark,
+            Some(sw_host::rgb_to_colorref(palette.titlebar_bg)),
+            Some(sw_host::rgb_to_colorref(palette.text)),
+        );
 
         let (tx, rx) = mpsc::channel();
         let notify_state = Arc::new(Mutex::new(SharedNotifyState {
@@ -460,6 +464,7 @@ struct ZaloLiteApp {
     tray_rx: Option<Receiver<win_tray::TrayCommand>>,
     notify_state: Arc<Mutex<SharedNotifyState>>,
     last_title_unread: i32,
+    last_window_title: String,
     hidden_to_tray: bool,
     force_quit: bool,
     window_focused: bool,
@@ -759,6 +764,7 @@ impl ZaloLiteApp {
             tray_rx,
             notify_state,
             last_title_unread: -1,
+            last_window_title: String::new(),
             hidden_to_tray: false,
             force_quit: false,
             window_focused: true,
@@ -1551,14 +1557,8 @@ impl ZaloLiteApp {
         });
         if total_unread != self.last_title_unread {
             self.last_title_unread = total_unread;
-            // Keep suffix `"Zalo Lite"` so `win_tray.rs` `EnumWindows` fallback always matches.
-            let title = if total_unread > 0 {
-                format!("({total_unread}) Zalo Lite")
-            } else {
-                "Zalo Lite".to_string()
-            };
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
+        self.sync_native_window_title(ctx, total_unread);
     }
 
     /// Records the explicit "Thoát hẳn" exit marker for next-launch catch-up sync, removes the
@@ -3566,107 +3566,44 @@ impl ZaloLiteApp {
         }
     }
 
-    /// Renders the 32pt Zalo PC custom titlebar and dispatches window control actions.
-    fn render_custom_titlebar(&mut self, ctx: &egui::Context) {
-        let p = self.palette;
-        let is_logged_in = self.state.account.is_some()
-            && matches!(self.startup_gate, StartupGate::Cleared);
-        sw_host::set_native_window_theme(ctx, p.is_dark, None);
-        if matches!(self.startup_gate, StartupGate::Cleared) {
-            sw_host::request_window_size_mode(ctx, !is_logged_in);
-        }
-        let account_name = self.state.account.as_ref().map(|a| a.name.as_str());
-        if let Some(act) = render_custom_titlebar_ui(ctx, &p, is_logged_in, account_name) {
-            let is_maximized = ctx.input(|i| i.viewport().maximized == Some(true));
-            match act {
-                TitlebarAction::LockScreen => {
-                    if self.ui_prefs.app_lock_pin_hash.trim().is_empty() {
-                        self.settings_modal.open = true;
-                        self.settings_modal.tab = SettingsTab::Security;
-                        self.toast("Hãy đặt mã khóa 4–6 số trước khi khóa màn hình.");
-                    } else {
-                        self.app_locked = true;
-                        self.app_lock_input.clear();
-                        self.app_lock_error = None;
-                    }
-                }
-                TitlebarAction::Minimize => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-                TitlebarAction::ToggleMaximize => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-                }
-                TitlebarAction::CloseWindow => {
-                    if matches!(self.startup_gate, StartupGate::BlockedUnsupported { .. })
-                        || self.tray.is_none()
-                        || self.force_quit
-                    {
-                        self.exit_app_cleanly(ctx);
-                    } else {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                        self.hidden_to_tray = true;
-                        self.sync_notify_state(ctx);
-                    }
-                }
-            }
+    /// Updates the native OS window title to match real Zalo PC (`"Zalo"`, `"Zalo - <Name>"`,
+    /// or `"(<N>) Zalo - <Name>"`), sending `ViewportCommand::Title` only when the string changes.
+    fn sync_native_window_title(&mut self, ctx: &egui::Context, total_unread: i32) {
+        let base = self
+            .state
+            .account
+            .as_ref()
+            .map(|a| a.name.trim())
+            .filter(|n| !n.is_empty())
+            .map(|n| format!("Zalo - {n}"))
+            .unwrap_or_else(|| "Zalo".to_string());
+        let title = if total_unread > 0 {
+            format!("({total_unread}) {base}")
+        } else {
+            base
+        };
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
     }
 
-    /// Provides edge/corner window resizing on non-Windows platforms where native `WM_NCHITTEST`
-    /// is not available. On Windows, [`sw_host`] handles resizing natively through Win32/DWM.
-    fn handle_frameless_resize(&self, ctx: &egui::Context) {
-        #[cfg(windows)]
-        {
-            let _ = ctx;
-            return;
+    /// Synchronizes the native OS titlebar theme, dynamic window title, and compact-login sizing.
+    fn sync_native_window_chrome(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        let is_logged_in =
+            self.state.account.is_some() && matches!(self.startup_gate, StartupGate::Cleared);
+        sw_host::set_native_window_theme(
+            ctx,
+            p.is_dark,
+            Some(sw_host::rgb_to_colorref(p.titlebar_bg)),
+            Some(sw_host::rgb_to_colorref(p.text)),
+        );
+        if matches!(self.startup_gate, StartupGate::Cleared) {
+            sw_host::request_window_size_mode(ctx, !is_logged_in);
         }
-        #[cfg(not(windows))]
-        {
-        let is_maximized = ctx.input(|i| i.viewport().maximized == Some(true));
-        if is_maximized {
-            return;
-        }
-        let rect = ctx.input(|i| i.viewport_rect());
-        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
-            return;
-        };
-        let border = 5.0_f32;
-        let left = pos.x <= rect.left() + border;
-        let right = pos.x >= rect.right() - border;
-        let top = pos.y <= rect.top() + border;
-        let bottom = pos.y >= rect.bottom() - border;
-        let dir = match (left, right, top, bottom) {
-            (true, false, true, false) => Some(egui::ResizeDirection::NorthWest),
-            (false, true, true, false) => Some(egui::ResizeDirection::NorthEast),
-            (true, false, false, true) => Some(egui::ResizeDirection::SouthWest),
-            (false, true, false, true) => Some(egui::ResizeDirection::SouthEast),
-            (true, false, false, false) => Some(egui::ResizeDirection::West),
-            (false, true, false, false) => Some(egui::ResizeDirection::East),
-            (false, false, true, false) => Some(egui::ResizeDirection::North),
-            (false, false, false, true) => Some(egui::ResizeDirection::South),
-            _ => None,
-        };
-        if let Some(d) = dir {
-            let icon = match d {
-                egui::ResizeDirection::North | egui::ResizeDirection::South => {
-                    egui::CursorIcon::ResizeVertical
-                }
-                egui::ResizeDirection::East | egui::ResizeDirection::West => {
-                    egui::CursorIcon::ResizeHorizontal
-                }
-                egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
-                    egui::CursorIcon::ResizeNwSe
-                }
-                egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
-                    egui::CursorIcon::ResizeNeSw
-                }
-            };
-            ctx.set_cursor_icon(icon);
-            if ctx.input(|i| i.pointer.primary_pressed()) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
-            }
-        }
-        }
+        let unread = self.last_title_unread.max(0);
+        self.sync_native_window_title(ctx, unread);
     }
 
     /// Renders the 344px virtualized conversation sidebar and dispatches emitted [`SidebarAction`]s.
@@ -5960,6 +5897,18 @@ impl ZaloLiteApp {
                     self.settings_modal.open = false;
                     self.show_shortcuts_modal = true;
                 }
+                NavRailAction::LockScreen => {
+                    if self.ui_prefs.app_lock_pin_hash.trim().is_empty() {
+                        self.profile_modal_open = false;
+                        self.settings_modal.open = true;
+                        self.settings_modal.tab = SettingsTab::Security;
+                        self.toast("Hãy đặt mã khóa 4–6 số trước khi khóa màn hình.");
+                    } else {
+                        self.app_locked = true;
+                        self.app_lock_input.clear();
+                        self.app_lock_error = None;
+                    }
+                }
                 NavRailAction::Logout => {
                     self.pending_confirm = Some(PendingConfirm {
                         title: "Đăng xuất tài khoản Zalo?".to_string(),
@@ -6479,7 +6428,12 @@ impl ZaloLiteApp {
                     self.theme_mode = mode;
                     self.palette = theme::palette_for(mode);
                     theme::apply_theme(ctx, &self.palette);
-                    sw_host::set_native_window_theme(ctx, self.palette.is_dark, None);
+                    sw_host::set_native_window_theme(
+                        ctx,
+                        self.palette.is_dark,
+                        Some(sw_host::rgb_to_colorref(self.palette.titlebar_bg)),
+                        Some(sw_host::rgb_to_colorref(self.palette.text)),
+                    );
                     if let Err(e) = theme::save_theme_mode(&zalo::dpapi::data_dir(), mode) {
                         self.toast(e);
                     } else {
@@ -7696,8 +7650,11 @@ impl SwApp for ZaloLiteApp {
             return;
         }
 
-        // Intercept window Close (X) -> silently hide to System Tray unless force-quit or no tray.
-        let force_exit = self.force_quit || win_tray::is_force_quit_requested();
+        // Intercept window Close (X) -> silently hide to System Tray unless force-quit,
+        // update-blocked, or no tray is active.
+        let force_exit = self.force_quit
+            || win_tray::is_force_quit_requested()
+            || matches!(self.startup_gate, StartupGate::BlockedUnsupported { .. });
         if ctx.input(|i| i.viewport().close_requested()) {
             if force_exit || self.tray.is_none() {
                 append_error_log(
@@ -7798,8 +7755,7 @@ impl SwApp for ZaloLiteApp {
         }
 
         if self.app_locked && self.state.account.is_some() {
-            self.handle_frameless_resize(ctx);
-            self.render_custom_titlebar(ctx);
+            self.sync_native_window_chrome(ctx);
             let acc_name = self
                 .state
                 .account
@@ -7902,8 +7858,7 @@ impl SwApp for ZaloLiteApp {
             self.trigger_screenshot_capture(ctx);
         }
 
-        self.handle_frameless_resize(ctx);
-        self.render_custom_titlebar(ctx);
+        self.sync_native_window_chrome(ctx);
 
         // Enforce mandatory startup & unsupported-version gates before rendering Auth/Chat UI.
         match self.startup_gate.clone() {

@@ -1,18 +1,9 @@
-//! Zalo PC-faithful frameless titlebar, QR/account login screen, and empty-thread welcome carousel.
+//! Zalo PC-faithful QR/account login screen and empty-thread welcome carousel.
 use egui;
 
 use crate::models::SavedAccountSummary;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
-
-/// User actions emitted by [`render_custom_titlebar`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TitlebarAction {
-    LockScreen,
-    Minimize,
-    ToggleMaximize,
-    CloseWindow,
-}
 
 /// User actions emitted by [`render_auth_screen`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,181 +13,6 @@ pub enum AuthScreenAction {
     CancelQr,
     Reconnect,
     SwitchAccount(String),
-}
-
-/// Renders the 32pt Zalo PC custom titlebar with integrated 70pt nav-rail cap,
-/// native drag/double-click/Win11 Snap Layouts integration, and 4 right-aligned controls
-/// (`Lock`, `Minimize`, `Maximize/Restore`, `Close`) spaced 52pt apart.
-pub fn render_custom_titlebar(
-    ctx: &egui::Context,
-    p: &ThemePalette,
-    is_logged_in: bool,
-    account_name: Option<&str>,
-) -> Option<TitlebarAction> {
-    let mut action = None;
-    let is_maximized = ctx.input(|i| i.viewport().maximized == Some(true));
-    let native_frame = crate::sw_host::is_native_frame_active();
-    let max_nc_hovered = native_frame && crate::sw_host::is_native_max_btn_hovered();
-    let account_title = account_name
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(|n| format!("Zalo - {n}"))
-        .unwrap_or_else(|| "Zalo".to_string());
-
-    let btn_w = 46.0_f32;
-    let num_btns = if is_logged_in { 4 } else { 3 };
-    let controls_w = btn_w * num_btns as f32;
-    // Publish live titlebar metrics to the Win32 `WM_NCHITTEST` subclass:
-    // Maximize/Restore is always the 2nd button from the right (`[2*btn_w .. btn_w]`).
-    crate::sw_host::set_native_titlebar_metrics(
-        theme::TITLEBAR_H,
-        controls_w,
-        Some((btn_w * 2.0, btn_w)),
-    );
-
-    egui::TopBottomPanel::top("zalo_custom_titlebar")
-        .exact_height(theme::TITLEBAR_H)
-        .show_separator_line(false)
-        .frame(egui::Frame::NONE.fill(p.titlebar_bg))
-        .show(ctx, |ui| {
-            let bar_rect = ui.max_rect();
-            if is_logged_in {
-                let rail_cap = egui::Rect::from_min_max(
-                    bar_rect.min,
-                    egui::pos2(bar_rect.left() + theme::NAV_RAIL_W, bar_rect.bottom()),
-                );
-                ui.painter().rect_filled(rail_cap, 0.0, p.nav_rail_bg);
-            }
-            let right_start = if is_logged_in {
-                bar_rect.left() + theme::NAV_RAIL_W
-            } else {
-                bar_rect.left()
-            };
-
-            if !native_frame {
-                let drag_rect = egui::Rect::from_min_max(
-                    egui::pos2(right_start, bar_rect.top()),
-                    egui::pos2(
-                        (bar_rect.right() - controls_w).max(right_start),
-                        bar_rect.bottom(),
-                    ),
-                );
-                let drag_resp = ui.interact(
-                    drag_rect,
-                    egui::Id::new("zalo_titlebar_drag"),
-                    egui::Sense::click_and_drag(),
-                );
-                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                } else if drag_resp.double_clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-                }
-            }
-
-            // Title text matching Zalo PC 26.12.10 (`16pt` left pad, mini brand badge, `13pt` font).
-            let title_x = right_start + 14.0;
-            let badge_c = egui::pos2(title_x + 8.0, bar_rect.center().y);
-            icons::paint_zalo_badge(ui.painter(), badge_c, 16.0);
-            ui.painter().text(
-                egui::pos2(title_x + 22.0, bar_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                if is_logged_in { &account_title } else { "Zalo" },
-                egui::FontId::proportional(13.0),
-                p.text,
-            );
-
-            // Right-aligned controls: [Lock], Minimize, Maximize/Restore, Close-to-Tray.
-            let btns_origin_x = bar_rect.right() - controls_w;
-            let specs: &[(usize, Icon, bool, bool, &str)] = if is_logged_in {
-                &[
-                    (0, Icon::Lock, false, false, "Khóa màn hình Zalo (Ctrl+L)"),
-                    (1, Icon::WinMinimize, false, false, "Thu nhỏ"),
-                    (
-                        2,
-                        if is_maximized {
-                            Icon::WinRestore
-                        } else {
-                            Icon::WinMaximize
-                        },
-                        false,
-                        true,
-                        if is_maximized { "Khôi phục" } else { "Phóng to" },
-                    ),
-                    (3, Icon::Close, true, false, "Đóng"),
-                ]
-            } else {
-                &[
-                    (1, Icon::WinMinimize, false, false, "Thu nhỏ"),
-                    (
-                        2,
-                        if is_maximized {
-                            Icon::WinRestore
-                        } else {
-                            Icon::WinMaximize
-                        },
-                        false,
-                        true,
-                        if is_maximized { "Khôi phục" } else { "Phóng to" },
-                    ),
-                    (3, Icon::Close, true, false, "Đóng"),
-                ]
-            };
-            for (slot, &(code, icon, is_close, is_max, tip)) in specs.iter().enumerate() {
-                let r = egui::Rect::from_min_size(
-                    egui::pos2(btns_origin_x + slot as f32 * btn_w, bar_rect.top()),
-                    egui::vec2(btn_w, theme::TITLEBAR_H),
-                );
-                let resp = ui
-                    .interact(
-                        r,
-                        egui::Id::new(("zalo_title_btn", code)),
-                        egui::Sense::click(),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(tip);
-                let is_hovered = resp.hovered() || (is_max && max_nc_hovered);
-                if is_hovered {
-                    let fill = if is_close {
-                        egui::Color32::from_rgb(0xC4, 0x2B, 0x1C)
-                    } else {
-                        p.row_hover
-                    };
-                    ui.painter().rect_filled(r, 0.0, fill);
-                }
-                let fg = if is_close && is_hovered {
-                    egui::Color32::WHITE
-                } else {
-                    p.subtext
-                };
-                icons::paint_icon(ui.painter(), r.center(), 12.0, icon, fg);
-                // When native HTMAXBUTTON is active, Win32 WM_NCLBUTTONUP toggles maximize
-                // directly so Windows 11 Snap Layouts keep working without double-toggling.
-                if resp.clicked() && !(is_max && native_frame) {
-                    action = Some(match code {
-                        0 => TitlebarAction::LockScreen,
-                        1 => TitlebarAction::Minimize,
-                        2 => TitlebarAction::ToggleMaximize,
-                        _ => TitlebarAction::CloseWindow,
-                    });
-                }
-            }
-        });
-
-    if !is_maximized && !native_frame {
-        let screen = ctx.input(|i| i.viewport_rect());
-        ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("zalo_window_outer_border"),
-        ))
-        .rect_stroke(
-            screen,
-            0.0,
-            egui::Stroke::new(1.0_f32, p.border),
-            egui::StrokeKind::Inside,
-        );
-    }
-
-    action
 }
 
 /// Renders the Zalo PC login screen (QR code scanner, phone notice, and saved-account switcher).
@@ -242,7 +58,7 @@ pub fn render_auth_screen(
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(((ui.available_height() - 540.0) * 0.30).max(20.0));
+                    ui.add_space(((ui.available_height() - 510.0) * 0.25).max(18.0));
                     // Official Zalo PC brand wordmark + subtitle above the login card
                     ui.label(
                         egui::RichText::new("Zalo")
@@ -272,7 +88,8 @@ pub fn render_auth_screen(
                         })
                         .inner_margin(egui::Margin::symmetric(24, 18))
                         .show(ui, |ui| {
-                            ui.set_width(372.0);
+                            // Keep 20px breathing room on each side inside the 420px compact login window.
+                            ui.set_width((ui.available_width() - 40.0).clamp(300.0, 352.0));
                             ui.vertical_centered(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -510,7 +327,7 @@ pub fn render_auth_screen(
                     ui.add_space(18.0);
                     ui.colored_label(
                         p.muted,
-                        egui::RichText::new("Tiếng Việt  •  Zalo Lite Desktop").size(12.0),
+                        egui::RichText::new("Tiếng Việt").size(12.0),
                     );
                     ui.add_space(20.0);
                 });
