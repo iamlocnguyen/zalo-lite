@@ -503,7 +503,10 @@ pub fn decode_animated_webp(bytes: &[u8], max_dim: u32) -> Result<Option<Decoded
         };
         let frame = frame_res.map_err(|e| format!("Lỗi khung hình WebP: {e}"))?;
         let (num, den) = frame.delay().numer_denom_ms();
-        let delay_ms = num.checked_div(den).map(|d| d.clamp(25, 2000)).unwrap_or(90);
+        let delay_ms = num
+            .checked_div(den)
+            .map(|d| if d == 0 { 100 } else { d.clamp(30, 2000) })
+            .unwrap_or(100);
         let buf = frame.into_buffer();
         let (w, h) = (buf.width(), buf.height());
         if w == 0 || h == 0 || w > MAX_GIF_DIM || h > MAX_GIF_DIM {

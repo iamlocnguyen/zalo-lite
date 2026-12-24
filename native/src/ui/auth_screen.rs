@@ -192,15 +192,17 @@ pub fn render_auth_screen(
                                     );
 
                                     if let Some(tex) = qr_texture {
-                                        // Zalo PC rounded QR container with blue corner brackets and caption banner
-                                        let qr_card_resp = egui::Frame::NONE
+                                        // Zalo PC rounded QR container with blue corner brackets tightly framing the QR square
+                                        let mut qr_img_rect = egui::Rect::NOTHING;
+                                        egui::Frame::NONE
                                             .fill(egui::Color32::WHITE)
                                             .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
                                             .corner_radius(16.0)
                                             .inner_margin(egui::Margin::symmetric(14, 12))
                                             .show(ui, |ui| {
                                                 ui.vertical_centered(|ui| {
-                                                    ui.image((tex.id(), egui::vec2(196.0, 196.0)));
+                                                    let img_resp = ui.image((tex.id(), egui::vec2(196.0, 196.0)));
+                                                    qr_img_rect = img_resp.rect;
                                                     ui.add_space(6.0);
                                                     ui.colored_label(
                                                         p.nav_blue_active,
@@ -210,25 +212,26 @@ pub fn render_auth_screen(
                                                         .size(11.5),
                                                     );
                                                 });
-                                            })
-                                            .response;
-                                        let qr_box = qr_card_resp.rect.shrink(6.0);
-                                        let arm = 16.0_f32;
-                                        let brk_stroke = egui::Stroke::new(2.5_f32, p.nav_blue);
-                                        for (cx, cy, dx, dy) in [
-                                            (qr_box.left(), qr_box.top(), 1.0_f32, 1.0_f32),
-                                            (qr_box.right(), qr_box.top(), -1.0_f32, 1.0_f32),
-                                            (qr_box.left(), qr_box.bottom(), 1.0_f32, -1.0_f32),
-                                            (qr_box.right(), qr_box.bottom(), -1.0_f32, -1.0_f32),
-                                        ] {
-                                            ui.painter().line_segment(
-                                                [egui::pos2(cx, cy), egui::pos2(cx + dx * arm, cy)],
-                                                brk_stroke,
-                                            );
-                                            ui.painter().line_segment(
-                                                [egui::pos2(cx, cy), egui::pos2(cx, cy + dy * arm)],
-                                                brk_stroke,
-                                            );
+                                            });
+                                        if qr_img_rect != egui::Rect::NOTHING {
+                                            let qr_box = qr_img_rect.expand(4.0);
+                                            let arm = 16.0_f32;
+                                            let brk_stroke = egui::Stroke::new(2.5_f32, p.nav_blue);
+                                            for (cx, cy, dx, dy) in [
+                                                (qr_box.left(), qr_box.top(), 1.0_f32, 1.0_f32),
+                                                (qr_box.right(), qr_box.top(), -1.0_f32, 1.0_f32),
+                                                (qr_box.left(), qr_box.bottom(), 1.0_f32, -1.0_f32),
+                                                (qr_box.right(), qr_box.bottom(), -1.0_f32, -1.0_f32),
+                                            ] {
+                                                ui.painter().line_segment(
+                                                    [egui::pos2(cx, cy), egui::pos2(cx + dx * arm, cy)],
+                                                    brk_stroke,
+                                                );
+                                                ui.painter().line_segment(
+                                                    [egui::pos2(cx, cy), egui::pos2(cx, cy + dy * arm)],
+                                                    brk_stroke,
+                                                );
+                                            }
                                         }
                                         ui.add_space(12.0);
                                         if status == "qr_scanned" {
@@ -283,6 +286,8 @@ pub fn render_auth_screen(
                                     }
                                     if qr_active {
                                         ui.horizontal(|ui| {
+                                            let row_w = ui.available_width();
+                                            ui.add_space(((row_w - 196.0) * 0.5).max(0.0));
                                             if theme::secondary_button(ui, p, "Làm mới QR").clicked() {
                                                 action = Some(AuthScreenAction::RefreshQr);
                                             }
@@ -298,6 +303,13 @@ pub fn render_auth_screen(
                                         }
                                     }
                                 }
+                                if auth_tab == 1 && matches!(status, "error" | "kicked") {
+                                    ui.add_space(8.0);
+                                    ui.colored_label(p.danger, egui::RichText::new(status_message).small());
+                                    if theme::secondary_button(ui, p, "Thử kết nối lại").clicked() {
+                                        action = Some(AuthScreenAction::Reconnect);
+                                    }
+                                }
                                 if !saved_accounts.is_empty() {
                                     ui.add_space(12.0);
                                     ui.separator();
@@ -306,20 +318,71 @@ pub fn render_auth_screen(
                                         p.subtext,
                                         egui::RichText::new("Tài khoản đã lưu trên máy:").small(),
                                     );
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
                                     for acc in saved_accounts {
-                                        if theme::secondary_button(
-                                            ui,
-                                            p,
-                                            &format!("Đăng nhập nhanh: {}", acc.name),
-                                        )
-                                        .clicked()
-                                        {
+                                        let row_w = ui.available_width();
+                                        let (rr, rresp) = ui.allocate_exact_size(
+                                            egui::vec2(row_w, 42.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let rresp = rresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        ui.painter().rect_filled(
+                                            rr,
+                                            8.0,
+                                            if rresp.hovered() { p.row_hover } else { p.elevated },
+                                        );
+                                        ui.painter().rect_stroke(
+                                            rr,
+                                            8.0,
+                                            egui::Stroke::new(1.0_f32, p.border_soft),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let av_c = egui::pos2(rr.left() + 24.0, rr.center().y);
+                                        let mut hash = 0usize;
+                                        for b in acc.name.bytes() {
+                                            hash = hash.wrapping_mul(31).wrapping_add(b as usize);
+                                        }
+                                        let av_bg = theme::AVATAR_PALETTE[hash % theme::AVATAR_PALETTE.len()];
+                                        ui.painter().circle_filled(av_c, 13.0, av_bg);
+                                        let ini = acc
+                                            .name
+                                            .trim()
+                                            .chars()
+                                            .next()
+                                            .map(|c| c.to_uppercase().to_string())
+                                            .unwrap_or_else(|| "Z".to_string());
+                                        ui.painter().text(
+                                            av_c,
+                                            egui::Align2::CENTER_CENTER,
+                                            ini,
+                                            egui::FontId::proportional(11.5),
+                                            egui::Color32::WHITE,
+                                        );
+                                        let mut job = egui::text::LayoutJob::simple_singleline(
+                                            acc.name.clone(),
+                                            egui::FontId::proportional(13.5),
+                                            p.text,
+                                        );
+                                        job.wrap = egui::text::TextWrapping::truncate_at_width((rr.width() - 78.0).max(60.0));
+                                        let galley = ui.painter().layout_job(job);
+                                        ui.painter().galley(
+                                            egui::pos2(rr.left() + 46.0, rr.center().y - galley.size().y * 0.5),
+                                            galley,
+                                            p.text,
+                                        );
+                                        icons::paint_icon(
+                                            ui.painter(),
+                                            egui::pos2(rr.right() - 16.0, rr.center().y),
+                                            12.0,
+                                            Icon::ChevronRight,
+                                            p.subtext,
+                                        );
+                                        if rresp.clicked() {
                                             action = Some(AuthScreenAction::SwitchAccount(
                                                 acc.user_id.clone(),
                                             ));
                                         }
-                                        ui.add_space(3.0);
+                                        ui.add_space(4.0);
                                     }
                                 }
                             });
@@ -343,7 +406,7 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
     const WELCOME_SLIDES: &[(&str, &str, Icon)] = &[
         (
             "Chụp & chia sẻ màn hình tức thì",
-            "Nhấn Alt+A hoặc nút Chụp màn hình để khoanh vùng, chú thích và gửi thẳng vào cuộc trò chuyện.",
+            "Nhấn Alt+A hoặc Ctrl+Alt+S để khoanh vùng, chú thích và gửi thẳng vào cuộc trò chuyện.",
             Icon::Screenshot,
         ),
         (
@@ -367,11 +430,16 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
             Icon::Search,
         ),
         (
-            "Cloud của tôi & Đồng bộ tiện lợi",
-            "Lưu trữ tài liệu cá nhân trên Cloud của tôi, dễ dàng truy cập mọi lúc trên máy tính.",
+            "My Documents & Đồng bộ tiện lợi",
+            "Lưu trữ tài liệu cá nhân trên My Documents (Cloud của tôi), dễ dàng truy cập mọi lúc trên máy tính.",
             Icon::Cloud,
         ),
     ];
+    if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) && !i.modifiers.any()) {
+        *welcome_slide = (*welcome_slide + WELCOME_SLIDES.len() - 1) % WELCOME_SLIDES.len();
+    } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) && !i.modifiers.any()) {
+        *welcome_slide = (*welcome_slide + 1) % WELCOME_SLIDES.len();
+    }
     let slide_idx = *welcome_slide % WELCOME_SLIDES.len();
     let (s_title, s_desc, s_icon) = WELCOME_SLIDES[slide_idx];
     egui::CentralPanel::default()
@@ -437,8 +505,9 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
             }
             }
 
+            egui::ScrollArea::vertical().show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(((pane_rect.height() - 460.0) * 0.34).max(36.0));
+                ui.add_space(((pane_rect.height() - 460.0) * 0.34).max(24.0));
                 ui.label(
                     egui::RichText::new("Chào mừng đến với Zalo PC!")
                         .size(if compact { 18.0 } else { 22.0 })
@@ -463,7 +532,7 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                         });
                     },
                 );
-                ui.add_space(46.0);
+                ui.add_space(if compact { 24.0 } else { 42.0 });
 
                 // Flat open illustration directly on the canvas (no boxed card frame).
                 let ill_scale = (pane_rect.width() / 360.0).clamp(0.58, 1.0);
@@ -558,9 +627,16 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                 }
                 let cta_r = egui::Rect::from_center_size(
                     egui::pos2(pill_r.center().x + 6.0 * ill_scale, pill_r.bottom() - 2.0 * ill_scale),
-                    egui::vec2(70.0 * ill_scale, 24.0 * ill_scale),
+                    egui::vec2(56.0 * ill_scale, 20.0 * ill_scale),
                 );
-                ui.painter().rect_filled(cta_r, 6.0 * ill_scale, p.nav_blue);
+                ui.painter().rect_filled(cta_r, 10.0 * ill_scale, p.nav_blue);
+                icons::paint_icon(
+                    ui.painter(),
+                    cta_r.center(),
+                    11.0 * ill_scale,
+                    Icon::Check,
+                    egui::Color32::WHITE,
+                );
                 ui.painter().circle_filled(
                     egui::pos2(frame_r.center().x, frame_r.center().y + 4.0 * ill_scale),
                     24.0 * ill_scale,
@@ -614,7 +690,7 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                     },
                 );
 
-                ui.add_space(40.0);
+                ui.add_space(32.0);
                 let dots_w = WELCOME_SLIDES.len() as f32 * 14.0
                     + (WELCOME_SLIDES.len().saturating_sub(1) as f32) * 6.0;
                 ui.horizontal(|ui| {
@@ -638,6 +714,8 @@ pub fn render_welcome_screen(ctx: &egui::Context, p: &ThemePalette, welcome_slid
                         }
                     }
                 });
+                ui.add_space(20.0);
+            });
             });
         });
 }

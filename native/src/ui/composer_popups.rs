@@ -1492,12 +1492,15 @@ pub fn detect_inline_trigger(
     let before = &text[..cbyte];
 
     // 1. `/` Quick message at the start of the composer (first line only).
-    if before.starts_with('/') && !before[1..].contains('\n') {
-        let end_byte = text.find('\n').unwrap_or(text.len());
+    if before.starts_with('/') && !before[1..].contains('\n') && !before[1..].contains(' ') {
+        let rest_end = text[cbyte..]
+            .find(|c: char| c.is_whitespace())
+            .map(|rel| cbyte + rel)
+            .unwrap_or(text.len());
         if dismissed_start != Some(0) {
             return Some(InlineTrigger::QuickMsg {
                 start_byte: 0,
-                end_byte,
+                end_byte: rest_end,
                 query: before[1..].to_string(),
             });
         }

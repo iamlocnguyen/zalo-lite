@@ -98,6 +98,15 @@ pub struct UiPreferences {
     /// Whether Windows background notifications use the custom Zalo PC floating card popup.
     #[serde(default = "default_true")]
     pub use_zalo_popup_notif: bool,
+    /// When `true`, `Enter` sends and `Shift+Enter` inserts a newline; when `false`, `Ctrl+Enter` sends.
+    #[serde(default = "default_true")]
+    pub enter_sends_message: bool,
+    /// Master toggle for desktop popup notifications.
+    #[serde(default = "default_true")]
+    pub enable_desktop_notif: bool,
+    /// When `true`, desktop notification popups hide message body previews for privacy.
+    #[serde(default)]
+    pub hide_notif_preview: bool,
 }
 
 fn default_voice_speed() -> u8 {
@@ -136,6 +145,9 @@ impl Default for UiPreferences {
             app_lock_pin_hash: String::new(),
             app_lock_idle_mins: 0,
             use_zalo_popup_notif: true,
+            enter_sends_message: true,
+            enable_desktop_notif: true,
+            hide_notif_preview: false,
         }
     }
 }
@@ -357,7 +369,7 @@ pub const ZALO_LIGHT: ThemePalette = ThemePalette {
     reaction_bg: egui::Color32::from_rgb(0xFF, 0xFF, 0xFF),
     reaction_border: egui::Color32::from_rgb(0xD4, 0xD7, 0xDE),
     online: egui::Color32::from_rgb(0x37, 0xB3, 0x61),
-    warn: egui::Color32::from_rgb(0xAD, 0x85, 0x00),
+    warn: egui::Color32::from_rgb(0x8C, 0x6A, 0x00),
     warn_bg: egui::Color32::from_rgb(0xFF, 0xFB, 0xF0),
     warn_border: egui::Color32::from_rgb(0xFF, 0xE5, 0x8F),
     badge: egui::Color32::from_rgb(0xC3, 0x18, 0x18),
@@ -412,8 +424,8 @@ pub const ZALO_DARK: ThemePalette = ThemePalette {
     warn: egui::Color32::from_rgb(0xFF, 0xCD, 0x29),
     warn_bg: egui::Color32::from_rgb(0x52, 0x3F, 0x00),
     warn_border: egui::Color32::from_rgb(0x8A, 0x6A, 0x00),
-    badge: egui::Color32::from_rgb(0xE9, 0x49, 0x49),
-    danger: egui::Color32::from_rgb(0xE9, 0x49, 0x49),
+    badge: egui::Color32::from_rgb(0xD3, 0x2F, 0x2F),
+    danger: egui::Color32::from_rgb(0xF2, 0x63, 0x63),
     danger_bg: egui::Color32::from_rgb(0x36, 0x07, 0x07),
     danger_border: egui::Color32::from_rgb(0x7B, 0x0F, 0x0F),
     modal_backdrop: egui::Color32::from_black_alpha(140),
@@ -559,8 +571,27 @@ pub fn apply_theme(ctx: &egui::Context, p: &ThemePalette) {
     ctx.set_style(style);
 }
 
+/// Computes centered aspect-preserving UV coordinates (`object-fit: cover`) for a texture
+/// rendered into a box of size `target_size`.
+pub fn cover_crop_uv(tex_size: egui::Vec2, target_size: egui::Vec2) -> egui::Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    let src_ratio = tex_size.x / tex_size.y;
+    let dst_ratio = target_size.x / target_size.y;
+    if src_ratio > dst_ratio {
+        let vis_w = (dst_ratio / src_ratio).clamp(0.0, 1.0);
+        let pad = (1.0 - vis_w) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+    } else {
+        let vis_h = (src_ratio / dst_ratio).clamp(0.0, 1.0);
+        let pad = (1.0 - vis_h) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
+    }
+}
+
 /// Draws a circular avatar supporting a real cached `TextureHandle`, Zalo's personal
-/// `"Cloud của tôi"` blue cloud badge, or a deterministic initial circle fallback.
+/// `"My Documents"` blue cloud badge, or a deterministic initial circle fallback.
 pub fn draw_avatar_ex(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -570,6 +601,22 @@ pub fn draw_avatar_ex(
     is_cloud: bool,
     tex: Option<&egui::TextureHandle>,
     online: Option<bool>,
+) -> egui::Response {
+    draw_avatar_with_cutout(ui, p, name, size, is_group, is_cloud, tex, online, p.sidebar)
+}
+
+/// Like [`draw_avatar_ex`] with an explicit ring cutout color matching the surrounding row fill.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_avatar_with_cutout(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    name: &str,
+    size: f32,
+    is_group: bool,
+    is_cloud: bool,
+    tex: Option<&egui::TextureHandle>,
+    online: Option<bool>,
+    cutout_bg: egui::Color32,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let painter = ui.painter();
@@ -587,9 +634,12 @@ pub fn draw_avatar_ex(
     }
 
     if let Some(t) = tex {
+        let uv = cover_crop_uv(t.size_vec2(), rect.size());
         ui.put(
             rect,
-            egui::Image::new((t.id(), rect.size())).corner_radius(size * 0.5),
+            egui::Image::new((t.id(), rect.size()))
+                .uv(uv)
+                .corner_radius(size * 0.5),
         );
         ui.painter().circle_stroke(
             rect.center(),
@@ -641,7 +691,7 @@ pub fn draw_avatar_ex(
     if let Some(is_on) = online {
         let dot_r = (size * 0.14).clamp(3.5, 6.0);
         let dot_pos = egui::pos2(rect.right() - dot_r, rect.bottom() - dot_r);
-        ui.painter().circle_filled(dot_pos, dot_r + 1.5, p.sidebar);
+        ui.painter().circle_filled(dot_pos, dot_r + 1.5, cutout_bg);
         ui.painter()
             .circle_filled(dot_pos, dot_r, if is_on { p.online } else { p.muted });
     }
@@ -715,10 +765,13 @@ pub fn draw_group_avatar(
             for (i, t) in member_texs.iter().take(slot_count).enumerate() {
                 let c = rect.center() + offsets[i];
                 let m_rect = egui::Rect::from_center_size(c, egui::vec2(mini_sz, mini_sz));
+                let uv = cover_crop_uv(t.size_vec2(), m_rect.size());
                 ui.painter().circle_filled(c, mini_sz * 0.5 + 1.0, p.sidebar);
                 ui.put(
                     m_rect,
-                    egui::Image::new((t.id(), m_rect.size())).corner_radius(mini_sz * 0.5),
+                    egui::Image::new((t.id(), m_rect.size()))
+                        .uv(uv)
+                        .corner_radius(mini_sz * 0.5),
                 );
             }
         } else {
@@ -843,7 +896,7 @@ pub fn danger_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Flat Zalo PC popup menu row (`34px`, subtle hover fill, optional left icon & right chevron).
+/// Flat Zalo PC popup menu row (`32px`, subtle hover fill, optional left icon & right chevron).
 pub fn menu_row(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -871,11 +924,18 @@ pub fn menu_row(
     } else {
         rect.left() + 12.0
     };
-    ui.painter().text(
-        egui::pos2(text_x, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
+    let right_reserve = if has_chevron { 26.0 } else { 10.0 };
+    let max_text_w = (rect.right() - text_x - right_reserve).max(40.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_string(),
         egui::FontId::proportional(13.5),
+        fg,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        egui::pos2(text_x, rect.center().y - galley.size().y * 0.5),
+        galley,
         fg,
     );
     if has_chevron {
@@ -935,11 +995,17 @@ pub fn menu_check_row(
         );
         x += 19.0;
     }
-    ui.painter().text(
-        egui::pos2(x, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
+    let max_text_w = (rect.right() - x - 8.0).max(40.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_string(),
         egui::FontId::proportional(13.5),
+        p.text,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        egui::pos2(x, rect.center().y - galley.size().y * 0.5),
+        galley,
         p.text,
     );
     resp
@@ -983,9 +1049,12 @@ pub fn underline_tab(
         egui::FontId::proportional(14.0),
         if selected { p.primary } else { p.subtext },
     );
-    let desired = egui::vec2(galley.size().x + 8.0, 28.0);
+    let desired = egui::vec2(galley.size().x + 12.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !selected && resp.hovered() {
+        ui.painter().rect_filled(rect.shrink2(egui::vec2(0.0, 2.0)), 4.0, p.row_hover);
+    }
     let fg = if selected {
         p.primary
     } else if resp.hovered() {
@@ -1002,8 +1071,8 @@ pub fn underline_tab(
     );
     if selected {
         let bar = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 2.0, rect.bottom() - 2.0),
-            egui::vec2((rect.width() - 4.0).max(16.0), 2.0),
+            egui::pos2(rect.left() + 3.0, rect.bottom() - 2.0),
+            egui::vec2((rect.width() - 6.0).max(16.0), 2.0),
         );
         ui.painter().rect_filled(bar, 1.0, p.primary);
     }
@@ -1115,7 +1184,7 @@ pub fn toggle_switch(
     on: &mut bool,
     label: &str,
 ) -> egui::Response {
-    let desired_w = ui.available_width().max(180.0);
+    let desired_w = ui.available_width().max(80.0);
     let (row_rect, mut resp) = ui.allocate_exact_size(
         egui::vec2(desired_w, 30.0),
         egui::Sense::click(),

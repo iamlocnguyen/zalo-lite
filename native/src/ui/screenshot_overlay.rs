@@ -165,20 +165,67 @@ impl ScreenshotOverlayState {
 /// Renders the Screenshot Crop & Annotation Studio overlay and returns any copy/send action.
 pub fn render_screenshot_overlay(
     ctx: &egui::Context,
-    p: &ThemePalette,
+    _p: &ThemePalette,
     state: &mut ScreenshotOverlayState,
 ) -> Option<ScreenshotAction> {
     if !state.open {
         return None;
     }
+    let dp = &theme::ZALO_DARK;
 
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         state.close_and_release();
         return None;
     }
 
+    let mut shortcut_undo = false;
+    let mut shortcut_copy = false;
+    let mut shortcut_send = false;
+    ctx.input_mut(|i| {
+        let cmd = i.modifiers.ctrl || (cfg!(target_os = "macos") && i.modifiers.command);
+        let cmd_mod = if cfg!(target_os = "macos") && i.modifiers.command {
+            egui::Modifiers::COMMAND
+        } else {
+            egui::Modifiers::CTRL
+        };
+        if cmd && i.consume_key(cmd_mod, egui::Key::Z) {
+            shortcut_undo = true;
+        }
+        if cmd && i.consume_key(cmd_mod, egui::Key::C) {
+            shortcut_copy = true;
+        }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+            shortcut_send = true;
+        }
+    });
+    if shortcut_undo {
+        state.annotations.pop();
+    }
+
     let mut action: Option<ScreenshotAction> = None;
     let screen = ctx.content_rect();
+
+    if shortcut_send {
+        if let Ok((rgba, cw, ch)) = state.export_cropped_annotated_rgba() {
+            if let Some(ib) = ImageBuffer::<Rgba<u8>, _>::from_raw(cw, ch, rgba) {
+                let mut cursor = Cursor::new(Vec::new());
+                if ib.write_to(&mut cursor, ImageFormat::Png).is_ok() {
+                    action = Some(ScreenshotAction::SendPng {
+                        png_bytes: cursor.into_inner(),
+                    });
+                }
+            }
+        }
+        state.close_and_release();
+        return action;
+    }
+    if shortcut_copy {
+        if let Ok((rgba, width, height)) = state.export_cropped_annotated_rgba() {
+            action = Some(ScreenshotAction::CopyToClipboard { rgba, width, height });
+        }
+        state.close_and_release();
+        return action;
+    }
 
     egui::Area::new(egui::Id::new("zalo_screenshot_studio"))
         .order(egui::Order::Foreground)
@@ -191,7 +238,7 @@ pub fn render_screenshot_overlay(
                     ui.set_min_size(screen.size() - egui::vec2(28.0, 28.0));
 
                     // Top studio toolbar
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new("Chụp & Chỉnh sửa ảnh màn hình")
                                 .strong()
@@ -201,7 +248,7 @@ pub fn render_screenshot_overlay(
                         ui.add_space(12.0);
                         let tool_btn = |ui: &mut egui::Ui, label: &str, active: bool, glyph: u8| -> bool {
                             let bg = if active {
-                                p.nav_blue
+                                dp.nav_blue
                             } else {
                                 egui::Color32::from_rgb(30, 41, 59)
                             };
@@ -214,7 +261,7 @@ pub fn render_screenshot_overlay(
                             let (r, resp) = ui.allocate_exact_size(size, egui::Sense::click());
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let fill = if active {
-                                p.nav_blue
+                                dp.nav_blue
                             } else if resp.hovered() {
                                 egui::Color32::from_rgb(45, 58, 80)
                             } else {
@@ -292,25 +339,30 @@ pub fn render_screenshot_overlay(
                         if !state.annotations.is_empty()
                             && icons::icon_button(
                                 ui,
-                                p,
+                                dp,
                                 Icon::Undo,
                                 15.0,
                                 egui::vec2(28.0, 28.0),
                                 egui::Color32::WHITE,
                                 false,
-                                "Hoàn tác nét vẽ",
+                                "Hoàn tác nét vẽ (Ctrl+Z)",
                             )
                             .clicked()
                         {
                             state.annotations.pop();
                         }
 
+                        ui.checkbox(
+                            &mut state.hide_zalo_before_capture,
+                            egui::RichText::new("Ẩn Zalo khi chụp").small().color(dp.subtext),
+                        );
+
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::danger_button(ui, p, "Hủy (Esc)").clicked() {
+                            if theme::danger_button(ui, dp, "Hủy (Esc)").clicked() {
                                 state.close_and_release();
                                 return;
                             }
-                            if theme::primary_button(ui, p, "Gửi vào chat").clicked() {
+                            if theme::primary_button(ui, dp, "Gửi vào chat (Enter)").clicked() {
                                 if let Ok((rgba, cw, ch)) = state.export_cropped_annotated_rgba() {
                                     if let Some(ib) = ImageBuffer::<Rgba<u8>, _>::from_raw(cw, ch, rgba) {
                                         let mut cursor = Cursor::new(Vec::new());
@@ -324,7 +376,7 @@ pub fn render_screenshot_overlay(
                                 state.close_and_release();
                                 return;
                             }
-                            if theme::secondary_button(ui, p, "Sao chép").clicked() {
+                            if theme::secondary_button(ui, dp, "Sao chép (Ctrl+C)").clicked() {
                                 if let Ok((rgba, width, height)) = state.export_cropped_annotated_rgba() {
                                     action = Some(ScreenshotAction::CopyToClipboard { rgba, width, height });
                                 }
@@ -379,8 +431,9 @@ pub fn render_screenshot_overlay(
                     if resp.drag_started() {
                         if let Some(pt) = resp.interact_pointer_pos() {
                             let np = to_norm(pt);
+                            state.dragging_crop_start = Some(np);
                             match state.tool {
-                                AnnotateTool::Crop => state.dragging_crop_start = Some(np),
+                                AnnotateTool::Crop => {}
                                 AnnotateTool::Rect => {
                                     state.active_ann = Some(ScreenshotAnnotation::Rect {
                                         norm_rect: egui::Rect::from_two_pos(np, np),
@@ -418,8 +471,8 @@ pub fn render_screenshot_overlay(
                                 match ann {
                                     ScreenshotAnnotation::Rect { norm_rect, .. }
                                     | ScreenshotAnnotation::Blur { norm_rect } => {
-                                        if let Some(orig) = ctx.input(|i| i.pointer.press_origin()) {
-                                            *norm_rect = egui::Rect::from_two_pos(to_norm(orig), np);
+                                        if let Some(start) = state.dragging_crop_start {
+                                            *norm_rect = egui::Rect::from_two_pos(start, np);
                                         }
                                     }
                                     ScreenshotAnnotation::Arrow { end, .. } => *end = np,
@@ -432,18 +485,43 @@ pub fn render_screenshot_overlay(
                             }
                         }
                     } else if resp.drag_stopped() {
-                        if state.dragging_crop_start.take().is_some()
+                        if state.tool == AnnotateTool::Crop
+                            && state.dragging_crop_start.is_some()
                             && (state.crop_norm.width() < 0.01 || state.crop_norm.height() < 0.01)
                         {
                             state.crop_norm = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                         }
+                        state.dragging_crop_start = None;
                         if let Some(ann) = state.active_ann.take() {
-                            state.annotations.push(ann);
+                            let keep = match &ann {
+                                ScreenshotAnnotation::Rect { norm_rect, .. }
+                                | ScreenshotAnnotation::Blur { norm_rect } => {
+                                    norm_rect.width() >= 0.005 && norm_rect.height() >= 0.005
+                                }
+                                ScreenshotAnnotation::Arrow { start, end, .. } => {
+                                    start.distance(*end) >= 0.005
+                                }
+                                ScreenshotAnnotation::Pen { points, .. } => points.len() >= 2,
+                            };
+                            if keep {
+                                state.annotations.push(ann);
+                            }
                         }
                     }
 
-                    // Draw annotations on preview
-                    let painter = ui.painter();
+                    // Dimmed mask outside crop region first, then draw annotations clipped to crop.
+                    let crop_screen = egui::Rect::from_min_max(
+                        from_norm(state.crop_norm.min),
+                        from_norm(state.crop_norm.max),
+                    );
+                    let mask_painter = ui.painter();
+                    let mask = egui::Color32::from_black_alpha(120);
+                    mask_painter.rect_filled(egui::Rect::from_min_max(img_rect.min, egui::pos2(img_rect.max.x, crop_screen.min.y)), 0.0, mask);
+                    mask_painter.rect_filled(egui::Rect::from_min_max(egui::pos2(img_rect.min.x, crop_screen.max.y), img_rect.max), 0.0, mask);
+                    mask_painter.rect_filled(egui::Rect::from_min_max(egui::pos2(img_rect.min.x, crop_screen.min.y), egui::pos2(crop_screen.min.x, crop_screen.max.y)), 0.0, mask);
+                    mask_painter.rect_filled(egui::Rect::from_min_max(egui::pos2(crop_screen.max.x, crop_screen.min.y), egui::pos2(img_rect.max.x, crop_screen.max.y)), 0.0, mask);
+
+                    let painter = ui.painter_at(crop_screen);
                     for ann in state.annotations.iter().chain(state.active_ann.iter()) {
                         match ann {
                             ScreenshotAnnotation::Rect { norm_rect, color } => {
@@ -473,7 +551,7 @@ pub fn render_screenshot_overlay(
                                     from_norm(norm_rect.min),
                                     from_norm(norm_rect.max),
                                 );
-                                // Adaptive cell size + single Mesh draw call keeps preview fast and covers any box size.
+                                // Adaptive cell size sampling averaged block colors from raw capture.
                                 let cell = 12.0_f32
                                     .max(r.width() / 24.0)
                                     .max(r.height() / 24.0);
@@ -482,15 +560,17 @@ pub fn render_screenshot_overlay(
                                 let mut mesh = egui::Mesh::default();
                                 mesh.vertices.reserve(cols * rows * 4);
                                 mesh.indices.reserve(cols * rows * 6);
-                                let light = egui::Color32::from_rgba_unmultiplied(120, 130, 145, 195);
-                                let dark = egui::Color32::from_rgba_unmultiplied(60, 70, 85, 195);
                                 for gy in 0..rows {
                                     let y0 = r.top() + gy as f32 * cell;
                                     let y1 = (y0 + cell).min(r.bottom());
                                     for gx in 0..cols {
                                         let x0 = r.left() + gx as f32 * cell;
                                         let x1 = (x0 + cell).min(r.right());
-                                        let shade = if (gx + gy) % 2 == 0 { light } else { dark };
+                                        let cx = (((x0 + x1) * 0.5 - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
+                                        let cy = (((y0 + y1) * 0.5 - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
+                                        let sx = (cx * state.raw_w.saturating_sub(1) as f32) as u32;
+                                        let sy = (cy * state.raw_h.saturating_sub(1) as f32) as u32;
+                                        let shade = sample_block_avg_color(&state.raw_rgba, state.raw_w, state.raw_h, sx, sy, 10);
                                         let base = mesh.vertices.len() as u32;
                                         mesh.vertices.push(egui::epaint::Vertex {
                                             pos: egui::pos2(x0, y0),
@@ -528,34 +608,24 @@ pub fn render_screenshot_overlay(
                         }
                     }
 
-                    // Dimmed mask outside crop region + crisp Zalo blue crop border + dimension pill
-                    let crop_screen = egui::Rect::from_min_max(
-                        from_norm(state.crop_norm.min),
-                        from_norm(state.crop_norm.max),
-                    );
-                    let mask = egui::Color32::from_black_alpha(120);
-                    painter.rect_filled(egui::Rect::from_min_max(img_rect.min, egui::pos2(img_rect.max.x, crop_screen.min.y)), 0.0, mask);
-                    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(img_rect.min.x, crop_screen.max.y), img_rect.max), 0.0, mask);
-                    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(img_rect.min.x, crop_screen.min.y), egui::pos2(crop_screen.min.x, crop_screen.max.y)), 0.0, mask);
-                    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(crop_screen.max.x, crop_screen.min.y), egui::pos2(img_rect.max.x, crop_screen.max.y)), 0.0, mask);
-                    painter.rect_stroke(crop_screen, 0.0, egui::Stroke::new(2.0_f32, p.nav_blue), egui::StrokeKind::Middle);
+                    mask_painter.rect_stroke(crop_screen, 0.0, egui::Stroke::new(2.0_f32, dp.nav_blue), egui::StrokeKind::Middle);
 
                     let px_w = ((state.crop_norm.width() * state.raw_w as f32).round() as u32).max(1);
                     let px_h = ((state.crop_norm.height() * state.raw_h as f32).round() as u32).max(1);
                     let badge_pos = egui::pos2(crop_screen.min.x + 6.0, (crop_screen.min.y - 22.0).max(img_rect.min.y + 4.0));
                     let dim_txt = format!("{px_w} × {px_h}");
-                    let dim_galley = painter.layout_no_wrap(
+                    let dim_galley = mask_painter.layout_no_wrap(
                         dim_txt.clone(),
                         egui::FontId::proportional(11.0),
                         egui::Color32::WHITE,
                     );
                     let badge_w = (dim_galley.size().x + 12.0).max(56.0);
-                    painter.rect_filled(
+                    mask_painter.rect_filled(
                         egui::Rect::from_min_size(badge_pos, egui::vec2(badge_w, 18.0)),
                         4.0,
                         egui::Color32::from_black_alpha(190),
                     );
-                    painter.text(
+                    mask_painter.text(
                         badge_pos + egui::vec2(6.0, 9.0),
                         egui::Align2::LEFT_CENTER,
                         dim_txt,
@@ -566,6 +636,38 @@ pub fn render_screenshot_overlay(
         });
 
     action
+}
+
+fn sample_block_avg_color(buf: &[u8], w: u32, h: u32, cx: u32, cy: u32, half: u32) -> egui::Color32 {
+    if w == 0 || h == 0 || buf.is_empty() {
+        return egui::Color32::from_rgb(90, 100, 115);
+    }
+    let x0 = cx.saturating_sub(half);
+    let y0 = cy.saturating_sub(half);
+    let x1 = (cx + half).min(w - 1);
+    let y1 = (cy + half).min(h - 1);
+    let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+    let step = ((x1 - x0).max(y1 - y0) / 5).max(1);
+    let mut y = y0;
+    while y <= y1 {
+        let mut x = x0;
+        while x <= x1 {
+            let off = ((y * w + x) * 4) as usize;
+            if off + 2 < buf.len() {
+                sr += buf[off] as u64;
+                sg += buf[off + 1] as u64;
+                sb += buf[off + 2] as u64;
+                cnt += 1;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if cnt == 0 {
+        egui::Color32::from_rgb(90, 100, 115)
+    } else {
+        egui::Color32::from_rgb((sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8)
+    }
 }
 
 fn rasterize_annotation(buf: &mut [u8], w: u32, h: u32, ann: &ScreenshotAnnotation) {
@@ -622,13 +724,24 @@ fn rasterize_annotation(buf: &mut [u8], w: u32, h: u32, ann: &ScreenshotAnnotati
             while by < y1 {
                 let mut bx = x0;
                 while bx < x1 {
-                    let sx = (bx + block / 2).min(w.saturating_sub(1));
-                    let sy = (by + block / 2).min(h.saturating_sub(1));
-                    let sample_off = ((sy * w + sx) * 4) as usize;
-                    if sample_off + 3 < buf.len() {
-                        let c = [buf[sample_off], buf[sample_off + 1], buf[sample_off + 2], 255];
-                        for py in by..(by + block).min(y1) {
-                            for px in bx..(bx + block).min(x1) {
+                    let bx_end = (bx + block).min(x1);
+                    let by_end = (by + block).min(y1);
+                    let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+                    for py in by..by_end {
+                        for px in bx..bx_end {
+                            let off = ((py * w + px) * 4) as usize;
+                            if off + 2 < buf.len() {
+                                sr += buf[off] as u64;
+                                sg += buf[off + 1] as u64;
+                                sb += buf[off + 2] as u64;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    if cnt > 0 {
+                        let c = [(sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8, 255];
+                        for py in by..by_end {
+                            for px in bx..bx_end {
                                 let off = ((py * w + px) * 4) as usize;
                                 if off + 3 < buf.len() {
                                     buf[off..off + 4].copy_from_slice(&c);

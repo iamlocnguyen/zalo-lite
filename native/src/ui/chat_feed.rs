@@ -2778,9 +2778,14 @@ pub fn render_chat_feed(
                         for ri in 0..n_react {
                             let r = &m.reactions[if m.is_self { n_react - 1 - ri } else { ri }];
                             let (icon, name) = reaction_label(&r.icon);
+                            let is_mine = !feed.own_uid.is_empty()
+                                && r.user_ids.iter().any(|u| u == feed.own_uid);
                             let pill_resp = egui::Frame::NONE
-                                .fill(p.reaction_bg)
-                                .stroke(egui::Stroke::new(1.0_f32, p.reaction_border))
+                                .fill(if is_mine { p.primary_soft } else { p.reaction_bg })
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if is_mine { p.primary } else { p.reaction_border },
+                                ))
                                 .shadow(theme::bubble_shadow(p))
                                 .corner_radius(10.0)
                                 .inner_margin(egui::Margin::symmetric(7, 2))
@@ -2799,7 +2804,7 @@ pub fn render_chat_feed(
                                             p.text,
                                         );
                                         ui.colored_label(
-                                            p.subtext,
+                                            if is_mine { p.primary } else { p.subtext },
                                             egui::RichText::new(r.count.to_string()).size(11.5),
                                         );
                                     });
@@ -3125,9 +3130,12 @@ pub fn render_chat_feed(
                         if picker_open {
                             hover_zone = hover_zone.union(react_picker_rect.expand(6.0));
                         }
-                        let hovered = menu_open
-                            || picker_open
-                            || pointer_pos.is_some_and(|pt| hover_zone.contains(pt));
+                        let pointer_in_zone =
+                            pointer_pos.is_some_and(|pt| hover_zone.contains(pt));
+                        if picker_open && !pointer_in_zone && !menu_open {
+                            active_react_picker = None;
+                        }
+                        let hovered = menu_open || pointer_in_zone;
 
                         if hovered && (!is_optimistic || menu_open) {
                             let pill_resp = egui::Area::new(egui::Id::new(("msg_pill", &m.msg_id)))
@@ -3381,12 +3389,30 @@ pub fn render_chat_feed(
                                                     ));
                                                     close_menu_requested = true;
                                                 }
-                                                if menu_row_button(ui, p, Some(Icon::Close), "Xóa tin lỗi", p.danger) {
+                                                if menu_row_button(ui, p, Some(Icon::Trash), "Xóa tin lỗi", p.danger) {
                                                     actions.push(ChatFeedAction::DismissFailed(
                                                         m.msg_id.clone(),
                                                     ));
                                                     close_menu_requested = true;
                                                 }
+                                                return;
+                                            }
+                                            let copy_val = if !m.text.is_empty() {
+                                                m.text.clone()
+                                            } else {
+                                                m.url.clone()
+                                            };
+                                            if is_optimistic {
+                                                if !copy_val.is_empty()
+                                                    && menu_row_button(ui, p, Some(Icon::Copy), "Sao chép", p.text)
+                                                {
+                                                    actions.push(ChatFeedAction::CopyText(copy_val));
+                                                    close_menu_requested = true;
+                                                }
+                                                ui.colored_label(
+                                                    p.muted,
+                                                    egui::RichText::new("Đang gửi tin nhắn...").small(),
+                                                );
                                                 return;
                                             }
                                             if menu_row_button(ui, p, Some(Icon::Reply), "Phản hồi", p.text) {
@@ -3397,7 +3423,7 @@ pub fn render_chat_feed(
                                                 });
                                                 close_menu_requested = true;
                                             }
-                                            if menu_row_button(ui, p, Some(Icon::Send), "Chuyển tiếp", p.text) {
+                                            if menu_row_button(ui, p, Some(Icon::Forward), "Chuyển tiếp", p.text) {
                                                 actions.push(ChatFeedAction::Forward(
                                                     m.msg_id.clone(),
                                                 ));
@@ -3409,20 +3435,15 @@ pub fn render_chat_feed(
                                                 ));
                                                 close_menu_requested = true;
                                             }
-                                            let copy_val = if !m.text.is_empty() {
-                                                m.text.clone()
-                                            } else {
-                                                m.url.clone()
-                                            };
                                             if !copy_val.is_empty()
-                                                && menu_row_button(ui, p, Some(Icon::File), "Sao chép", p.text)
+                                                && menu_row_button(ui, p, Some(Icon::Copy), "Sao chép", p.text)
                                             {
                                                 actions.push(ChatFeedAction::CopyText(copy_val));
                                                 close_menu_requested = true;
                                             }
                                             if !m.msg_id.is_empty()
                                                 && !feed.is_personal_cloud
-                                                && menu_row_button(ui, p, Some(Icon::Cloud), "Lưu về Cloud của tôi", p.text)
+                                                && menu_row_button(ui, p, Some(Icon::Cloud), "Gửi vào My Documents", p.text)
                                             {
                                                 actions.push(ChatFeedAction::SaveToCloud(
                                                     m.msg_id.clone(),
@@ -3479,7 +3500,7 @@ pub fn render_chat_feed(
                                                 }
                                             }
                                             ui.separator();
-                                            if menu_row_button(ui, p, Some(Icon::Close), "Xóa ở phía tôi", p.text) {
+                                            if menu_row_button(ui, p, Some(Icon::Trash), "Xóa ở phía tôi", p.text) {
                                                 actions.push(ChatFeedAction::DeleteLocal(
                                                     m.msg_id.clone(),
                                                 ));
@@ -3489,7 +3510,7 @@ pub fn render_chat_feed(
                                                 && menu_row_button(
                                                     ui,
                                                     p,
-                                                    Some(Icon::AlertCircle),
+                                                    Some(Icon::Undo),
                                                     "Thu hồi tin nhắn",
                                                     p.danger,
                                                 )
@@ -3677,7 +3698,12 @@ pub fn render_chat_feed(
     }
 
     if feed.is_peer_typing && !feed.is_modal_open {
-        render_typing_indicator_pill(ctx, p, feed_clip, feed.thread_name);
+        let typing_who = if feed.thread_type == 1 {
+            "Thành viên"
+        } else {
+            feed.thread_name
+        };
+        render_typing_indicator_pill(ctx, p, feed_clip, typing_who);
     }
 
     if close_menu_requested {

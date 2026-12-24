@@ -404,7 +404,7 @@ impl ZaloLiteApp {
                             }
 
                             if is_muted {
-                                if theme::menu_row(ui, &p, Some(Icon::VolumeOn), "Bật thông báo", false, false).clicked() {
+                                if theme::menu_row(ui, &p, Some(Icon::Bell), "Bật thông báo", false, false).clicked() {
                                     let tid = active_tid.clone();
                                     self.spawn_task(ctx, move |api, tx| {
                                         match api.toggle_mute_duration(active_tt, &tid, 0) {
@@ -484,9 +484,22 @@ impl ZaloLiteApp {
                                 ui.close();
                             }
 
+                            ui.separator();
+                            if theme::menu_row(ui, &p, Some(Icon::Clock), "Tạo nhắc hẹn", false, false).clicked() {
+                                self.show_reminder_modal = true;
+                                self.reminder_title.clear();
+                                self.reminder_preset = 0;
+                                self.reminder_repeat = 0;
+                                ui.close();
+                            }
                             if active_tt == 1 {
-                                ui.separator();
-                                if theme::menu_row(ui, &p, Some(Icon::Important), "Tạo bình chọn nhóm", false, false).clicked() {
+                                if theme::menu_row(ui, &p, Some(Icon::Note), "Tạo ghi chú nhóm", false, false).clicked() {
+                                    self.show_note_modal = true;
+                                    self.note_modal_title.clear();
+                                    self.note_modal_pin = false;
+                                    ui.close();
+                                }
+                                if theme::menu_row(ui, &p, Some(Icon::Poll), "Tạo bình chọn nhóm", false, false).clicked() {
                                     self.show_poll_modal = true;
                                     self.poll_question.clear();
                                     self.poll_options = vec![String::new(), String::new()];
@@ -495,6 +508,11 @@ impl ZaloLiteApp {
                                     self.poll_pin = false;
                                     ui.close();
                                 }
+                            }
+                            if theme::menu_row(ui, &p, Some(Icon::Info), "Thông tin hội thoại", false, false).clicked() {
+                                self.drawer.open = true;
+                                self.drawer.tab = DrawerTab::Info;
+                                ui.close();
                             }
                         });
                         }
@@ -552,8 +570,6 @@ impl ZaloLiteApp {
                             }
                         }
 
-                        let is_search_drawer_open =
-                            self.drawer.open && self.drawer.tab == DrawerTab::Search;
                         if icons::icon_button(
                             ui,
                             &p,
@@ -561,26 +577,21 @@ impl ZaloLiteApp {
                             16.5,
                             egui::vec2(32.0, 32.0),
                             p.subtext,
-                            is_search_drawer_open,
+                            self.inline_search_open,
                             "Tìm kiếm tin nhắn trong trò chuyện (Ctrl+F)",
                         )
                         .clicked()
                         {
-                            if is_search_drawer_open {
-                                self.drawer.open = false;
+                            if self.inline_search_open {
+                                self.inline_search_open = false;
+                                self.drawer.search_query.clear();
+                                self.drawer.search_results.clear();
+                                self.inline_search_idx = 0;
                             } else {
-                                self.drawer.open = true;
-                                self.drawer.tab = DrawerTab::Search;
-                                if active_tt == 1 && !self.group_members.contains_key(&active_tid) {
-                                    let gid = active_tid.clone();
-                                    self.spawn_task(ctx, move |api, tx| {
-                                        if let Ok(members) = api.get_group_members(&gid) {
-                                            let _ = tx.send(UiEvent::GroupMembers {
-                                                group_id: gid,
-                                                members,
-                                            });
-                                        }
-                                    });
+                                self.inline_search_open = true;
+                                self.inline_search_focus_next = true;
+                                if !self.drawer.search_query.trim().is_empty() {
+                                    self.run_active_thread_search(ctx);
                                 }
                             }
                         }
@@ -605,6 +616,18 @@ impl ZaloLiteApp {
                             if active_tt == 1 {
                                 self.drawer.open = true;
                                 self.drawer.tab = DrawerTab::Info;
+                                self.drawer.rename_input = active_name.clone();
+                                if !self.group_members.contains_key(&active_tid) {
+                                    let gid = active_tid.clone();
+                                    self.spawn_task(ctx, move |api, tx| {
+                                        if let Ok(members) = api.get_group_members(&gid) {
+                                            let _ = tx.send(UiEvent::GroupMembers {
+                                                group_id: gid,
+                                                members,
+                                            });
+                                        }
+                                    });
+                                }
                             } else {
                                 self.create_group.open = true;
                                 if !active_tid.is_empty() {
@@ -719,7 +742,9 @@ impl ZaloLiteApp {
 
         // Floating Zalo PC in-chat search bar (`Ctrl+F`) with `k/N` hit counter & ‹/› stepping
         if self.inline_search_open {
-            if !self.is_any_modal_open() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !self.is_any_modal_open()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
                 self.inline_search_open = false;
                 self.drawer.search_query.clear();
                 self.drawer.search_results.clear();
@@ -742,7 +767,7 @@ impl ZaloLiteApp {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let input_w = (ui.available_width() - 220.0).clamp(120.0, 380.0);
+                        let input_w = (ui.available_width() - 265.0).clamp(110.0, 380.0);
                         let mut te_opt = None;
                         egui::Frame::NONE
                             .fill(p.input_bg)

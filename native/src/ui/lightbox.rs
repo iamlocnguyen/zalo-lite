@@ -168,25 +168,28 @@ pub fn render_lightbox(
         .map(|(cur, total)| (cur > 1, cur < total))
         .unwrap_or((false, false));
     if !ctx.wants_keyboard_input() {
-        let mut do_rotate = false;
+        let mut rotate_dir = 0i8;
         let mut zoom_op = 0i8;
         let mut do_prev = false;
         let mut do_next = false;
         ctx.input_mut(|i| {
-            let cmd = i.modifiers.ctrl || i.modifiers.command;
-            let cmd_mod = if i.modifiers.command {
+            let cmd = i.modifiers.ctrl || (cfg!(target_os = "macos") && i.modifiers.command);
+            let cmd_mod = if cfg!(target_os = "macos") && i.modifiers.command {
                 egui::Modifiers::COMMAND
             } else {
                 egui::Modifiers::CTRL
             };
-            if i.consume_key(egui::Modifiers::NONE, egui::Key::R) {
-                do_rotate = true;
+            if i.consume_key(egui::Modifiers::SHIFT, egui::Key::R) {
+                rotate_dir = -1;
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::R) {
+                rotate_dir = 1;
             }
             if cmd && i.consume_key(cmd_mod, egui::Key::Num0) {
                 zoom_op = 1;
             }
             if cmd
                 && (i.consume_key(cmd_mod, egui::Key::Equals)
+                    || i.consume_key(cmd_mod | egui::Modifiers::SHIFT, egui::Key::Equals)
                     || i.consume_key(cmd_mod, egui::Key::Plus))
             {
                 zoom_op = 2;
@@ -201,8 +204,8 @@ pub fn render_lightbox(
                 do_next = true;
             }
         });
-        if do_rotate {
-            state.rotate(ctx, true);
+        if rotate_dir != 0 {
+            state.rotate(ctx, rotate_dir > 0);
         }
         match zoom_op {
             1 => state.zoom = 1.0,
@@ -388,7 +391,9 @@ pub fn render_lightbox(
                             .min(1.0);
                         let sz = raw * fit * state.zoom;
                         let scroll_y = ctx.input(|i| {
-                            if i.modifiers.ctrl || (sz.x <= avail.x && sz.y <= avail.y) {
+                            let mod_zoom = i.modifiers.ctrl
+                                || (cfg!(target_os = "macos") && i.modifiers.command);
+                            if mod_zoom || (sz.x <= avail.x && sz.y <= avail.y) {
                                 i.smooth_scroll_delta.y
                             } else {
                                 0.0
@@ -490,7 +495,7 @@ pub fn render_lightbox(
                                             ui.painter().rect_stroke(
                                                 tr,
                                                 5.0,
-                                                egui::Stroke::new(2.0_f32, p.primary),
+                                                egui::Stroke::new(2.0_f32, dp.primary),
                                                 egui::StrokeKind::Inside,
                                             );
                                         } else if tresp.hovered() {

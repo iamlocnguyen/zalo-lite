@@ -96,16 +96,16 @@ pub fn generate_zalo_rgba_badged(size: u32, has_unread: bool) -> Vec<u8> {
             );
             let mut alpha = bg_alpha;
 
-            // 4. Optional top-right unread dot (red #E53935 with white outline ring)
+            // 4. Optional top-right unread dot (Zalo badge red with white outline ring)
             if has_unread {
-                let dist = ((x - 0.77).powi(2) + (y - 0.23).powi(2)).sqrt() * s;
-                let outer_r = s * 0.21;
-                let inner_r = s * 0.155;
+                let dist = ((x - 0.76).powi(2) + (y - 0.24).powi(2)).sqrt() * s;
+                let outer_r = s * 0.20;
+                let inner_r = s * 0.145;
                 if dist <= outer_r + 0.6 {
                     let ring_a = (outer_r + 0.6 - dist).clamp(0.0, 1.0);
                     alpha = alpha.max(ring_a);
                     if dist <= inner_r {
-                        (r, g, b) = (0xE5, 0x39, 0x35);
+                        (r, g, b) = (0xE0, 0x24, 0x24);
                     } else {
                         (r, g, b) = (255, 255, 255);
                     }
@@ -145,9 +145,10 @@ pub fn create_zalo_hicon_ex(size: u32, has_unread: bool) -> *mut c_void {
 pub fn create_hicon_from_rgba(size: u32, rgba: &[u8]) -> *mut c_void {
     let mut bgra = Vec::with_capacity(rgba.len());
     for chunk in rgba.chunks_exact(4) {
-        bgra.push(chunk[2]); // B
-        bgra.push(chunk[1]); // G
-        bgra.push(chunk[0]); // R
+        let a = chunk[3] as u32;
+        bgra.push(((chunk[2] as u32 * a + 127) / 255) as u8); // premultiplied B
+        bgra.push(((chunk[1] as u32 * a + 127) / 255) as u8); // premultiplied G
+        bgra.push(((chunk[0] as u32 * a + 127) / 255) as u8); // premultiplied R
         bgra.push(chunk[3]); // A
     }
     let mask_bytes = vec![0u8; ((size + 7) / 8 * size) as usize];
@@ -192,11 +193,11 @@ pub fn create_unread_badge_hicon(unread: i32) -> *mut c_void {
             if dist <= 7.8 {
                 let a = (7.8 - dist).clamp(0.0, 1.0);
                 let idx = ((py * size + px) * 4) as usize;
-                // White thin border ring + Zalo red fill (#DC2626)
+                // White thin border ring + Zalo badge red fill (#E02424)
                 let (r, g, b) = if dist >= 6.4 {
                     (255u8, 255u8, 255u8)
                 } else {
-                    (0xDCu8, 0x26u8, 0x26u8)
+                    (0xE0u8, 0x24u8, 0x24u8)
                 };
                 rgba[idx] = r;
                 rgba[idx + 1] = g;
@@ -229,7 +230,7 @@ pub fn create_unread_badge_hicon(unread: i32) -> *mut c_void {
     let chars: Vec<char> = label.chars().collect();
     let total_w = chars.len() as i32 * 4 - 1;
     let start_x = 8 - total_w / 2;
-    let start_y = 6;
+    let start_y = 5;
     for (ci, ch) in chars.iter().enumerate() {
         if let Some((_, rows)) = GLYPHS.iter().find(|(g, _)| g == ch) {
             let gx = start_x + ci as i32 * 4;
