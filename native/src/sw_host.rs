@@ -1268,6 +1268,7 @@ mod win_frame {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
 
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_CAPTION_COLOR: u32 = 35;
     const DWMWA_TEXT_COLOR: u32 = 36;
@@ -1303,12 +1304,20 @@ mod win_frame {
         };
         unsafe {
             let dark: i32 = i32::from(is_dark);
-            let _ = DwmSetWindowAttribute(
+            let hr = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&dark as *const i32).cast::<c_void>(),
                 std::mem::size_of::<i32>() as u32,
             );
+            if hr < 0 {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                    (&dark as *const i32).cast::<c_void>(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
             let cap = caption_colorref.unwrap_or(DWMWA_COLOR_DEFAULT);
             let _ = DwmSetWindowAttribute(
                 hwnd,

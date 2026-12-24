@@ -412,13 +412,18 @@ pub fn render_video_player_modal(
         None
     };
 
+    let is_http_url = state.url.starts_with("https://") || state.url.starts_with("http://");
     let mut perform_toggle_play = toggle_play_now;
     if let Some(delta) = seek_delta_ms {
-        let max_d = state.duration_ms.max(1);
         let target = if delta < 0 {
             state.position_ms.saturating_sub((-delta) as u64)
         } else {
-            state.position_ms.saturating_add(delta as u64).min(max_d)
+            let next = state.position_ms.saturating_add(delta as u64);
+            if state.duration_ms > 0 {
+                next.min(state.duration_ms)
+            } else {
+                next
+            }
         };
         state.position_ms = target;
         state.seek_slider_ms = target as f64;
@@ -474,7 +479,7 @@ pub fn render_video_player_modal(
                         ui.vertical_centered(|ui| {
                             ui.colored_label(dp.danger, err);
                             ui.add_space(8.0);
-                            if state.url.starts_with("https://")
+                            if is_http_url
                                 && theme::secondary_button(ui, dp, "Mở bằng trình duyệt").clicked()
                             {
                                 actions.push(VideoPlayerAction::OpenExternal(state.url.clone()));
@@ -495,6 +500,10 @@ pub fn render_video_player_modal(
                 ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
+                            if cfg!(windows) {
+                                ui.spinner();
+                                ui.add_space(6.0);
+                            }
                             ui.colored_label(
                                 dp.subtext,
                                 if cfg!(windows) {
@@ -503,7 +512,7 @@ pub fn render_video_player_modal(
                                     "Trình phát video nội bộ hiện chỉ hỗ trợ trên Windows."
                                 },
                             );
-                            if !cfg!(windows) && state.url.starts_with("https://") {
+                            if !cfg!(windows) && is_http_url {
                                 ui.add_space(8.0);
                                 if theme::secondary_button(ui, dp, "Mở bằng trình duyệt").clicked() {
                                     actions.push(VideoPlayerAction::OpenExternal(state.url.clone()));
@@ -561,25 +570,27 @@ pub fn render_video_player_modal(
                     }
                 }
 
-                if icons::icon_button(
-                    ui,
-                    dp,
-                    if state.muted {
-                        Icon::VolumeOff
-                    } else {
-                        Icon::VolumeOn
-                    },
-                    16.0,
-                    egui::vec2(32.0, 32.0),
-                    dp.subtext,
-                    state.muted,
-                    if state.muted { "Bật tiếng" } else { "Tắt tiếng" },
-                )
-                .clicked()
-                {
-                    state.muted = !state.muted;
-                    crate::win_mem::set_video_audio_muted(state.muted);
-                }
+                ui.add_enabled_ui(state.local_path.is_some(), |ui| {
+                    if icons::icon_button(
+                        ui,
+                        dp,
+                        if state.muted {
+                            Icon::VolumeOff
+                        } else {
+                            Icon::VolumeOn
+                        },
+                        16.0,
+                        egui::vec2(32.0, 32.0),
+                        dp.subtext,
+                        state.muted,
+                        if state.muted { "Bật tiếng" } else { "Tắt tiếng" },
+                    )
+                    .clicked()
+                    {
+                        state.muted = !state.muted;
+                        crate::win_mem::set_video_audio_muted(state.muted);
+                    }
+                });
 
                 let max_ms = state.duration_ms.max(1) as f64;
                 ui.label(
@@ -592,7 +603,7 @@ pub fn render_video_player_modal(
                     .color(dp.subtext),
                 );
 
-                let save_reserve = if state.url.starts_with("https://") {
+                let save_reserve = if is_http_url {
                     108.0
                 } else {
                     12.0
@@ -639,7 +650,7 @@ pub fn render_video_player_modal(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.url.starts_with("https://")
+                    if is_http_url
                         && theme::secondary_button(ui, dp, "Lưu video").clicked()
                     {
                         let fname = if state.file_name.trim().is_empty() {

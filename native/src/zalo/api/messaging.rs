@@ -719,6 +719,13 @@ pub fn find_user_by_phone(agent: &ureq::Agent, session: &ZaloSession, raw_phone:
     let data = call_zalo_api(agent, session, "GET", &url, &[], Some(&payload))?;
     let uid = value_to_string(data.get("uid")).filter(|s| !s.is_empty())
         .ok_or_else(|| "Không tìm thấy tài khoản Zalo với số điện thoại này".to_string())?;
+    let avatar = data
+        .get("avatar")
+        .or_else(|| data.get("avt"))
+        .or_else(|| data.get("fullAvt"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     Ok(FoundUser {
         user_id: uid.clone(),
         display_name: data
@@ -728,6 +735,7 @@ pub fn find_user_by_phone(agent: &ureq::Agent, session: &ZaloSession, raw_phone:
             .unwrap_or(&uid)
             .to_string(),
         phone,
+        avatar,
     })
 }
 

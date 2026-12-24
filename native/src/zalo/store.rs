@@ -186,6 +186,7 @@ impl ChatStore {
                 user_id TEXT NOT NULL,
                 display_name TEXT NOT NULL DEFAULT '',
                 avatar_url TEXT NOT NULL DEFAULT '',
+                role INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (account_id, group_id, user_id)
             );
@@ -399,6 +400,27 @@ impl ChatStore {
                     [],
                 )
                 .map_err(|e| format!("Migrate conversations.hidden failed: {e}"))?;
+        }
+        let mut gm_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("PRAGMA table_info(group_members)")
+                .map_err(|e| format!("Inspect group_members columns failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("Read group_members columns failed: {e}"))?;
+            for col in rows.flatten() {
+                gm_cols.insert(col);
+            }
+        }
+        if !gm_cols.contains("role") {
+            self.conn
+                .execute(
+                    "ALTER TABLE group_members ADD COLUMN role INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("Migrate group_members.role failed: {e}"))?;
         }
         let cleanup_ver: Option<String> = self
             .conn
@@ -3135,11 +3157,12 @@ impl ChatStore {
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO group_members (account_id, group_id, user_id, display_name, avatar_url, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    "INSERT INTO group_members (account_id, group_id, user_id, display_name, avatar_url, role, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                      ON CONFLICT(account_id, group_id, user_id) DO UPDATE SET
                         display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE group_members.display_name END,
                         avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE group_members.avatar_url END,
+                        role = excluded.role,
                         updated_at = excluded.updated_at",
                 )
                 .map_err(|e| format!("Prepare upsert_group_members failed: {e}"))?;
@@ -3147,7 +3170,7 @@ impl ChatStore {
                 if m.user_id.trim().is_empty() {
                     continue;
                 }
-                stmt.execute(params![account_id, group_id, m.user_id, m.display_name, m.avatar_url, now])
+                stmt.execute(params![account_id, group_id, m.user_id, m.display_name, m.avatar_url, m.role, now])
                     .map_err(|e| format!("Execute upsert_group_members failed: {e}"))?;
             }
         }
@@ -3159,8 +3182,8 @@ impl ChatStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT user_id, display_name, avatar_url FROM group_members
-                 WHERE account_id = ?1 AND group_id = ?2 ORDER BY display_name ASC",
+                "SELECT user_id, display_name, avatar_url, role FROM group_members
+                 WHERE account_id = ?1 AND group_id = ?2 ORDER BY role DESC, display_name ASC",
             )
             .map_err(|e| format!("Prepare get_group_members failed: {e}"))?;
         let rows = stmt
@@ -3169,6 +3192,7 @@ impl ChatStore {
                     user_id: row.get(0)?,
                     display_name: row.get(1)?,
                     avatar_url: row.get(2).unwrap_or_default(),
+                    role: row.get(3).unwrap_or(0),
                 })
             })
             .map_err(|e| format!("Query get_group_members failed: {e}"))?;

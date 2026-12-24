@@ -217,6 +217,10 @@ pub fn fetch_account_settings(agent: &ureq::Agent, session: &ZaloSession) -> Res
         accept_call: get_i(&["accept_stranger_call", "accept_call"], 2),
         add_friend_via_phone: get_i(&["add_friend_via_phone"], 1),
         add_friend_via_qr: get_i(&["add_friend_via_qr"], 1),
+        add_friend_via_group: get_i(&["add_friend_via_group"], 1),
+        add_friend_via_contact: get_i(&["add_friend_via_contact"], 1),
+        display_on_recommend_friend: get_i(&["display_on_recommend_friend"], 1),
+        view_birthday: get_i(&["view_birthday"], 2),
         archived_chat: get_i(&["archivedChatStatus", "archived_chat"], 1),
         quick_message: get_i(&["quickMessageStatus", "quick_message"], 1),
     })

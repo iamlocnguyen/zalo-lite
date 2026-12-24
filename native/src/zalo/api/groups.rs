@@ -101,7 +101,22 @@ pub fn fetch_group_members(
 
     let mut member_ids: Vec<String> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
+    let mut creator_id = String::new();
+    let mut admin_ids = std::collections::HashSet::new();
     if let Some(g) = info_data.pointer(&format!("/gridInfoMap/{group_id}")) {
+        if let Some(cid) = value_to_string(g.get("creatorId")) {
+            creator_id = cid.trim().to_string();
+        }
+        if let Some(arr) = g.get("adminIds").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(aid) = value_to_string(Some(item)) {
+                    let clean = aid.trim().to_string();
+                    if !clean.is_empty() && clean != "0" {
+                        admin_ids.insert(clean);
+                    }
+                }
+            }
+        }
         // Zalo increasingly leaves `memberIds` empty on closed/new groups while always returning
         // `memVerList` (`["uid_version", ...]`) or `currentMems` (`[{"id": ...}]`).
         for field in ["memVerList", "memberIds"] {
@@ -131,18 +146,29 @@ pub fn fetch_group_members(
     }
 
     let seeds = super::friends::fetch_profiles_by_ids(agent, session, &member_ids)?;
-    let members = seeds
+    let mut members: Vec<GroupMember> = seeds
         .into_iter()
-        .map(|s| GroupMember {
-            display_name: if s.name.is_empty() {
-                s.thread_id.clone()
+        .map(|s| {
+            let role = if !creator_id.is_empty() && s.thread_id == creator_id {
+                2
+            } else if admin_ids.contains(&s.thread_id) {
+                1
             } else {
-                s.name
-            },
-            avatar_url: s.avatar_url,
-            user_id: s.thread_id,
+                0
+            };
+            GroupMember {
+                display_name: if s.name.is_empty() {
+                    s.thread_id.clone()
+                } else {
+                    s.name
+                },
+                avatar_url: s.avatar_url,
+                user_id: s.thread_id,
+                role,
+            }
         })
         .collect();
+    members.sort_by(|a, b| b.role.cmp(&a.role).then_with(|| a.display_name.cmp(&b.display_name)));
     Ok(members)
 }
 
@@ -442,11 +468,19 @@ pub fn get_group_invitations(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let avatar = ginfo
+                .get("avt")
+                .or_else(|| ginfo.get("fullAvt"))
+                .or_else(|| ginfo.get("avatar"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             out.push(GroupInviteItem {
                 group_id: gid,
                 group_name: name,
                 inviter_name,
                 total_member,
+                avatar,
             });
         }
     }

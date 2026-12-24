@@ -82,14 +82,24 @@ pub fn render_nav_rail(
                     .unwrap_or_else(|| "Z".to_string());
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.hovered() || avatar_menu_open {
+                    ui.painter().circle_stroke(
+                        rect.center(),
+                        theme::AVATAR_M * 0.5 + 2.0,
+                        egui::Stroke::new(1.5_f32, egui::Color32::from_white_alpha(180)),
+                    );
+                }
                 if let Some(tex) = own_avatar {
                     let img_rect = egui::Rect::from_center_size(
                         rect.center(),
                         egui::vec2(theme::AVATAR_M, theme::AVATAR_M),
                     );
+                    let uv = theme::cover_crop_uv(tex.size_vec2(), img_rect.size());
                     ui.put(
                         img_rect,
                         egui::Image::new((tex.id(), img_rect.size()))
+                            .uv(uv)
                             .corner_radius(theme::AVATAR_M * 0.5),
                     );
                 } else {
@@ -119,7 +129,8 @@ pub fn render_nav_rail(
                 };
                 avatar_rect_hit = rect;
                 let screen_h_av = ctx.content_rect().height();
-                let est_av_h = 296.0 + saved_accounts.len().saturating_sub(1) as f32 * 36.0;
+                let extra_hdr = if saved_accounts.len() > 1 { 30.0 } else { 0.0 };
+                let est_av_h = 296.0 + extra_hdr + saved_accounts.len().saturating_sub(1) as f32 * 36.0;
                 avatar_menu_anchor = egui::pos2(
                     theme::NAV_RAIL_W + 8.0,
                     rect.top()
@@ -186,13 +197,13 @@ pub fn render_nav_rail(
                     ui,
                     p,
                     Icon::Settings,
-                    "Cài đặt, Giao diện & Đăng xuất",
+                    "Cài đặt (Ctrl+,)",
                     settings_open || gear_menu_open,
                     None,
                 );
                 gear_rect_hit = gear_resp.rect;
                 let screen_h = ctx.content_rect().height();
-                let est_gear_h = 290.0;
+                let est_gear_h = 280.0;
                 gear_menu_anchor = egui::pos2(
                     theme::NAV_RAIL_W + 8.0,
                     (gear_resp.rect.bottom() - est_gear_h)
@@ -222,7 +233,7 @@ pub fn render_nav_rail(
                     ui,
                     p,
                     Icon::Screenshot,
-                    "Chụp màn hình (Alt+A)",
+                    "Chụp màn hình (Alt+A / Ctrl+Alt+S)",
                     false,
                     None,
                 )
@@ -255,7 +266,7 @@ pub fn render_nav_rail(
                     ui,
                     p,
                     Icon::Cloud,
-                    "Cloud của tôi (lưu trữ cá nhân)",
+                    "My Documents (Cloud của tôi)",
                     active == ActiveNav::Messages && !settings_open && is_cloud_active,
                     None,
                 )
@@ -270,8 +281,7 @@ pub fn render_nav_rail(
                          icon: Option<Icon>,
                          label: &str,
                          color: egui::Color32,
-                         icon_color: egui::Color32,
-                         has_chevron: bool|
+                         icon_color: egui::Color32|
      -> bool {
         let (r, resp) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), 36.0),
@@ -289,22 +299,19 @@ pub fn render_nav_rail(
                 icon_color,
             );
         }
-        ui.painter().text(
-            egui::pos2(r.left() + 44.0, r.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
+        let max_w = (r.right() - (r.left() + 44.0) - 12.0).max(40.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            label.to_string(),
             egui::FontId::proportional(14.0),
             color,
         );
-        if has_chevron {
-            icons::paint_icon(
-                ui.painter(),
-                egui::pos2(r.right() - 18.0, r.center().y),
-                12.0,
-                Icon::ChevronRight,
-                p.subtext,
-            );
-        }
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+        let galley = ui.painter().layout_job(job);
+        ui.painter().galley(
+            egui::pos2(r.left() + 44.0, r.center().y - galley.size().y * 0.5),
+            galley,
+            color,
+        );
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
     };
@@ -323,7 +330,7 @@ pub fn render_nav_rail(
     };
 
     if avatar_menu_open {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             avatar_menu_open = false;
         } else {
             let pop_resp = egui::Area::new(egui::Id::new("zalo_nav_avatar_popover"))
@@ -346,11 +353,14 @@ pub fn render_nav_rail(
                             egui::Frame::NONE
                                 .inner_margin(egui::Margin::symmetric(16, 4))
                                 .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(account_name)
-                                            .strong()
-                                            .size(15.0)
-                                            .color(p.text),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(account_name)
+                                                .strong()
+                                                .size(15.0)
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
                                     );
                                     ui.horizontal(|ui| {
                                         let (dot_r, _) = ui.allocate_exact_size(
@@ -377,7 +387,6 @@ pub fn render_nav_rail(
                                 "Hồ sơ của bạn",
                                 p.text,
                                 p.subtext,
-                                false,
                             ) {
                                 action = Some(NavRailAction::OpenProfile);
                                 avatar_menu_open = false;
@@ -388,7 +397,6 @@ pub fn render_nav_rail(
                                 "Cài đặt",
                                 p.text,
                                 p.subtext,
-                                false,
                             ) {
                                 action = Some(NavRailAction::OpenSettings);
                                 avatar_menu_open = false;
@@ -399,18 +407,16 @@ pub fn render_nav_rail(
                                 "Khóa màn hình (Ctrl+L)",
                                 p.text,
                                 p.subtext,
-                                false,
                             ) {
                                 action = Some(NavRailAction::LockScreen);
                                 avatar_menu_open = false;
                             }
                             if draw_menu_row(
                                 ui,
-                                Some(Icon::Info),
+                                Some(Icon::Keyboard),
                                 "Phím tắt (Ctrl+/)",
                                 p.text,
                                 p.subtext,
-                                false,
                             ) {
                                 action = Some(NavRailAction::OpenShortcuts);
                                 avatar_menu_open = false;
@@ -432,7 +438,6 @@ pub fn render_nav_rail(
                                         &acc.name,
                                         p.primary,
                                         p.primary,
-                                        false,
                                     ) {
                                         action = Some(NavRailAction::SwitchAccount(
                                             acc.user_id.clone(),
@@ -447,13 +452,12 @@ pub fn render_nav_rail(
                                 "Thêm tài khoản khác",
                                 p.primary,
                                 p.primary,
-                                false,
                             ) {
                                 action = Some(NavRailAction::AddAccountQr);
                                 avatar_menu_open = false;
                             }
                             draw_menu_div(ui);
-                            if draw_menu_row(ui, None, "Đăng xuất", p.danger, p.danger, false) {
+                            if draw_menu_row(ui, Some(Icon::Logout), "Đăng xuất", p.danger, p.danger) {
                                 action = Some(NavRailAction::Logout);
                                 avatar_menu_open = false;
                             }
@@ -470,7 +474,7 @@ pub fn render_nav_rail(
         }
     }
     if gear_menu_open {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             gear_menu_open = false;
         } else {
             let pop_resp = egui::Area::new(egui::Id::new("zalo_nav_gear_popover"))
@@ -496,7 +500,6 @@ pub fn render_nav_rail(
                                 "Thông tin tài khoản",
                                 p.text,
                                 p.subtext,
-                                false,
                             ) {
                                 action = Some(NavRailAction::OpenProfile);
                                 gear_menu_open = false;
@@ -507,7 +510,6 @@ pub fn render_nav_rail(
                                 "Cài đặt",
                                 p.text,
                                 p.subtext,
-                                false,
                             ) {
                                 action = Some(NavRailAction::OpenSettings);
                                 gear_menu_open = false;
@@ -516,10 +518,9 @@ pub fn render_nav_rail(
                             if draw_menu_row(
                                 ui,
                                 Some(Icon::Folder),
-                                "Dữ liệu",
+                                "Dữ liệu & Bộ nhớ",
                                 p.text,
                                 p.subtext,
-                                false,
                             ) {
                                 action = Some(NavRailAction::OpenDataStorage);
                                 gear_menu_open = false;
@@ -530,28 +531,26 @@ pub fn render_nav_rail(
                                 "Khóa màn hình (Ctrl+L)",
                                 p.text,
                                 p.subtext,
-                                false,
                             ) {
                                 action = Some(NavRailAction::LockScreen);
                                 gear_menu_open = false;
                             }
                             if draw_menu_row(
                                 ui,
-                                Some(Icon::Info),
+                                Some(Icon::Keyboard),
                                 "Phím tắt (Ctrl+/)",
                                 p.text,
                                 p.subtext,
-                                false,
                             ) {
                                 action = Some(NavRailAction::OpenShortcuts);
                                 gear_menu_open = false;
                             }
                             draw_menu_div(ui);
-                            if draw_menu_row(ui, None, "Đăng xuất", p.danger, p.danger, false) {
+                            if draw_menu_row(ui, Some(Icon::Logout), "Đăng xuất", p.danger, p.danger) {
                                 action = Some(NavRailAction::Logout);
                                 gear_menu_open = false;
                             }
-                            if draw_menu_row(ui, None, "Thoát", p.text, p.subtext, false) {
+                            if draw_menu_row(ui, Some(Icon::Close), "Thoát", p.text, p.subtext) {
                                 action = Some(NavRailAction::QuitApp);
                                 gear_menu_open = false;
                             }

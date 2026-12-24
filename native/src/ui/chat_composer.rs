@@ -233,10 +233,13 @@ impl ZaloLiteApp {
                                     if let Some(members) = self.group_members.get(&active_tid) {
                                         for m in members {
                                             if m.user_id != own_id {
-                                                let av = self
-                                                    .find_conv(0, &m.user_id)
-                                                    .map(|c| c.avatar_url.clone())
-                                                    .unwrap_or_default();
+                                                let av = if !m.avatar_url.is_empty() {
+                                                    m.avatar_url.clone()
+                                                } else {
+                                                    self.find_conv(0, &m.user_id)
+                                                        .map(|c| c.avatar_url.clone())
+                                                        .unwrap_or_default()
+                                                };
                                                 raw.push((
                                                     m.user_id.clone(),
                                                     m.display_name.clone(),
@@ -941,7 +944,7 @@ impl ZaloLiteApp {
                             self.link_msg.clear();
                         }
                         let urg_color = match self.composer_urgency {
-                            1 => egui::Color32::from_rgb(0xD9, 0x77, 0x06),
+                            1 => p.warn,
                             2 => p.danger,
                             _ => p.subtext,
                         };
@@ -972,7 +975,7 @@ impl ZaloLiteApp {
                             egui::vec2(32.0, 32.0),
                             p.subtext,
                             self.composer_popup.active == ComposerPopup::More,
-                            "Bình chọn, Nhắc hẹn, Ghi chú",
+                            "Bình chọn, Nhắc hẹn, Ghi chú, Giao việc, Vị trí, Thư mục",
                         )
                         .clicked()
                         {
@@ -1001,9 +1004,9 @@ impl ZaloLiteApp {
                         if self.composer_urgency == 1 || self.composer_urgency == 2 {
                             ui.add_space(6.0);
                             let (lbl, bg) = if self.composer_urgency == 2 {
-                                ("KHẨN CẤP", egui::Color32::from_rgb(0xDC, 0x26, 0x26))
+                                ("KHẨN CẤP", p.badge)
                             } else {
-                                ("QUAN TRỌNG", egui::Color32::from_rgb(0xD9, 0x77, 0x06))
+                                ("QUAN TRỌNG", p.warn)
                             };
                             theme::badge_pill(ui, lbl, bg);
                         }
@@ -1116,6 +1119,7 @@ impl ZaloLiteApp {
                         ui.add_space(4.0);
                     }
                     // Unified rounded input card with integrated Send pill (`composer_id` & `ime_busy_flag` read above).
+                    let enter_sends = self.ui_prefs.enter_sends_message;
                     let (plain_enter, ime_commit) = ctx.input(|i| {
                         let ime = ime_busy_flag
                             || i.events.iter().any(|e| {
@@ -1130,7 +1134,13 @@ impl ZaloLiteApp {
                                     repeat: false,
                                     modifiers,
                                     ..
-                                } if !modifiers.shift && !modifiers.ctrl && !modifiers.alt
+                                } if if enter_sends {
+                                    !modifiers.shift && !modifiers.ctrl && !modifiers.alt
+                                } else {
+                                    (modifiers.ctrl || (cfg!(target_os = "macos") && modifiers.command))
+                                        && !modifiers.shift
+                                        && !modifiers.alt
+                                }
                             )
                         });
                         (enter, ime)
@@ -1197,7 +1207,11 @@ impl ZaloLiteApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let hint = if !self.staged_attachments.is_empty() {
-                                    "Chú thích đính kèm (tùy chọn), Enter gửi, Esc hủy...".to_string()
+                                    if enter_sends {
+                                        "Chú thích đính kèm (tùy chọn), Enter gửi, Esc hủy...".to_string()
+                                    } else {
+                                        "Chú thích đính kèm (tùy chọn), Ctrl+Enter gửi, Esc hủy...".to_string()
+                                    }
                                 } else if active_tt == 1 {
                                     format!(
                                         "Nhập @, tin nhắn tới {}",
@@ -1236,16 +1250,24 @@ impl ZaloLiteApp {
                                     .id_salt("composer_scroll")
                                     .max_height(104.0)
                                     .show(ui, |ui| {
+                                        let ret_shortcut = if enter_sends {
+                                            egui::KeyboardShortcut::new(
+                                                egui::Modifiers::SHIFT,
+                                                egui::Key::Enter,
+                                            )
+                                        } else {
+                                            egui::KeyboardShortcut::new(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::Enter,
+                                            )
+                                        };
                                         ui.add(
                                             egui::TextEdit::multiline(&mut self.composer_text)
                                                 .id(composer_id)
                                                 .frame(false)
                                                 .desired_rows(1)
                                                 .layouter(&mut composer_layouter)
-                                                .return_key(Some(egui::KeyboardShortcut::new(
-                                                    egui::Modifiers::SHIFT,
-                                                    egui::Key::Enter,
-                                                )))
+                                                .return_key(Some(ret_shortcut))
                                                 .desired_width(te_width)
                                                 .hint_text(hint),
                                         )
@@ -1342,7 +1364,13 @@ impl ZaloLiteApp {
                                             );
                                             if send_resp
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text("Gửi tin nhắn (Enter)")
+                                                .on_hover_text(if enter_sends {
+                                                    "Gửi tin nhắn (Enter)"
+                                                } else if cfg!(target_os = "macos") {
+                                                    "Gửi tin nhắn (Cmd+Enter)"
+                                                } else {
+                                                    "Gửi tin nhắn (Ctrl+Enter)"
+                                                })
                                                 .clicked()
                                             {
                                                 send_now = true;
@@ -1385,9 +1413,6 @@ impl ZaloLiteApp {
                                         .clicked()
                                         {
                                             self.composer_popup.toggle(ComposerPopup::Emoji);
-                                            if self.composer_popup.active != ComposerPopup::None {
-                                                self.focus_composer_next_frame = true;
-                                            }
                                         }
                                     },
                                 );

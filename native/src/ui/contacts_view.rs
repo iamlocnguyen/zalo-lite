@@ -150,10 +150,10 @@ pub fn render_contacts_workspace(
             let inv_badge = state.group_invites.len();
             for (tab, icon, title, badge_cnt) in [
                 (ContactsTab::Friends, Icon::Contacts, "Danh sách bạn bè", 0usize),
-                (ContactsTab::Groups, Icon::UsersPlus, "Danh sách nhóm", 0usize),
-                (ContactsTab::OfficialAccounts, Icon::Important, "Tài khoản OA", 0usize),
+                (ContactsTab::Groups, Icon::UsersPlus, "Danh sách nhóm và cộng đồng", 0usize),
+                (ContactsTab::OfficialAccounts, Icon::Verified, "Tài khoản OA", 0usize),
                 (ContactsTab::FriendRequests, Icon::UserPlus, "Lời mời kết bạn", req_badge),
-                (ContactsTab::GroupInvites, Icon::Pin, "Lời mời vào nhóm", inv_badge),
+                (ContactsTab::GroupInvites, Icon::Bell, "Lời mời vào nhóm và cộng đồng", inv_badge),
             ] {
                 let selected = state.tab == tab;
                 let (rect, resp) = ui.allocate_exact_size(
@@ -248,9 +248,9 @@ pub fn render_contacts_workspace(
             let (hdr_icon, hdr_title) = match state.tab {
                 ContactsTab::Friends => (Icon::Contacts, "Danh sách bạn bè"),
                 ContactsTab::Groups => (Icon::UsersPlus, "Danh sách nhóm và cộng đồng"),
-                ContactsTab::OfficialAccounts => (Icon::Important, "Tài khoản chính thức (OA)"),
+                ContactsTab::OfficialAccounts => (Icon::Verified, "Tài khoản chính thức (OA)"),
                 ContactsTab::FriendRequests => (Icon::UserPlus, "Lời mời kết bạn"),
-                ContactsTab::GroupInvites => (Icon::Pin, "Lời mời vào nhóm và cộng đồng"),
+                ContactsTab::GroupInvites => (Icon::Bell, "Lời mời vào nhóm và cộng đồng"),
             };
             let full_w = ui.available_width();
             let hdr_frame = egui::Frame::NONE
@@ -404,7 +404,7 @@ fn render_friends_tab(
         .inner_margin(egui::Margin::symmetric(16, 14))
         .show(ui, |ui| {
             // Top filter bar inside the unified Zalo PC Friends card
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 egui::Frame::NONE
                     .fill(p.input_bg)
                     .corner_radius(5.0)
@@ -539,14 +539,6 @@ fn render_friends_tab(
                                     menu_open_click = true;
                                 }
                                 ui.add_space(12.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(disp.as_ref())
-                                            .size(14.5)
-                                            .color(p.text),
-                                    )
-                                    .truncate(),
-                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -585,7 +577,7 @@ fn render_friends_tab(
                                                 ui.close();
                                             }
                                             ui.separator();
-                                            if theme::menu_row(ui, p, None, "Hủy kết bạn", true, false).clicked() {
+                                            if theme::menu_row(ui, p, Some(Icon::Trash), "Hủy kết bạn", true, false).clicked() {
                                                 actions.push(ContactsAction::RemoveFriend(
                                                     f.thread_id.clone(),
                                                 ));
@@ -595,6 +587,19 @@ fn render_friends_tab(
                                         if more.clicked() || more.hovered() {
                                             menu_open_click = true;
                                         }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(disp.as_ref())
+                                                            .size(14.5)
+                                                            .color(p.text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
                                     },
                                 );
                             });
@@ -695,19 +700,26 @@ fn render_groups_tab(
         let link_w = (ui.available_width() - 160.0).clamp(220.0, 440.0);
         let lr = ui.add(
             egui::TextEdit::singleline(&mut state.join_link_input)
-                .hint_text("Dán link nhóm https://zalo.me/g/... để tham gia")
+                .hint_text("Dán link nhóm https://zalo.me/g/... hoặc zalo.me/g/...")
                 .desired_width(link_w),
         );
         let enter = lr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let trimmed = state.join_link_input.trim().to_string();
-        let valid_link = trimmed.starts_with("https://zalo.me/");
+        let normalized = if trimmed.starts_with("zalo.me/") {
+            format!("https://{trimmed}")
+        } else if trimmed.starts_with("http://zalo.me/") {
+            trimmed.replacen("http://", "https://", 1)
+        } else {
+            trimmed.clone()
+        };
+        let valid_link = normalized.starts_with("https://zalo.me/");
         ui.add_enabled_ui(valid_link, |ui| {
             if theme::secondary_button(ui, p, "Tham gia bằng link")
-                .on_disabled_hover_text("Link nhóm phải bắt đầu bằng https://zalo.me/")
+                .on_disabled_hover_text("Link nhóm phải bắt đầu bằng https://zalo.me/ hoặc zalo.me/")
                 .clicked()
                 || (enter && valid_link)
             {
-                actions.push(ContactsAction::JoinGroupByLink(trimmed.clone()));
+                actions.push(ContactsAction::JoinGroupByLink(normalized));
                 state.join_link_input.clear();
             }
         });
@@ -1049,18 +1061,23 @@ fn render_requests_tab(
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for req in chunk {
-                            ui.allocate_ui(egui::vec2(card_w, 126.0), |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
                                 theme::card_frame(p).show(ui, |ui| {
                                     ui.set_width((card_w - 26.0).max(160.0));
                                     ui.horizontal(|ui| {
-                                        let av_url = lookup_conv_avatar(conversations, 0, &req.user_id);
+                                        let av_url = if !req.avatar.is_empty() {
+                                            req.avatar.as_str()
+                                        } else {
+                                            lookup_conv_avatar(conversations, 0, &req.user_id)
+                                        };
                                         let av_tex = queue_avatar_if_missing(
                                             av_url,
                                             avatar_cache,
                                             queued_avatars,
                                             actions,
                                         );
-                                        theme::draw_avatar_ex(
+                                        if theme::draw_clickable_avatar_ex(
                                             ui,
                                             p,
                                             &req.display_name,
@@ -1069,18 +1086,34 @@ fn render_requests_tab(
                                             false,
                                             av_tex,
                                             None,
-                                        );
+                                            "Xem hồ sơ",
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(ContactsAction::ViewUserProfile(
+                                                req.user_id.clone(),
+                                            ));
+                                        }
                                         ui.add_space(6.0);
                                         ui.vertical(|ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&req.display_name)
-                                                        .strong()
-                                                        .size(14.5)
-                                                        .color(p.text),
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&req.display_name)
+                                                            .strong()
+                                                            .size(14.5)
+                                                            .color(p.text),
+                                                    )
+                                                    .truncate()
+                                                    .sense(egui::Sense::click()),
                                                 )
-                                                .truncate(),
-                                            );
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                actions.push(ContactsAction::ViewUserProfile(
+                                                    req.user_id.clone(),
+                                                ));
+                                            }
                                             ui.colored_label(
                                                 p.muted,
                                                 egui::RichText::new("Muốn kết bạn với bạn").small(),
@@ -1101,7 +1134,7 @@ fn render_requests_tab(
                                                             .small()
                                                             .color(p.subtext),
                                                     )
-                                                    .truncate(),
+                                                    .wrap(),
                                                 );
                                             });
                                     }
@@ -1169,18 +1202,23 @@ fn render_requests_tab(
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for s in chunk {
-                            ui.allocate_ui(egui::vec2(card_w, 92.0), |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
                                 theme::card_frame(p).show(ui, |ui| {
                                     ui.set_width((card_w - 26.0).max(160.0));
                                     ui.horizontal(|ui| {
-                                        let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
+                                        let av_url = if !s.avatar.is_empty() {
+                                            s.avatar.as_str()
+                                        } else {
+                                            lookup_conv_avatar(conversations, 0, &s.user_id)
+                                        };
                                         let av_tex = queue_avatar_if_missing(
                                             av_url,
                                             avatar_cache,
                                             queued_avatars,
                                             actions,
                                         );
-                                        theme::draw_avatar_ex(
+                                        if theme::draw_clickable_avatar_ex(
                                             ui,
                                             p,
                                             &s.display_name,
@@ -1189,17 +1227,33 @@ fn render_requests_tab(
                                             false,
                                             av_tex,
                                             None,
-                                        );
+                                            "Xem hồ sơ",
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(ContactsAction::ViewUserProfile(
+                                                s.user_id.clone(),
+                                            ));
+                                        }
                                         ui.add_space(6.0);
                                         ui.vertical(|ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&s.display_name)
-                                                        .strong()
-                                                        .color(p.text),
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&s.display_name)
+                                                            .strong()
+                                                            .color(p.text),
+                                                    )
+                                                    .truncate()
+                                                    .sense(egui::Sense::click()),
                                                 )
-                                                .truncate(),
-                                            );
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                actions.push(ContactsAction::ViewUserProfile(
+                                                    s.user_id.clone(),
+                                                ));
+                                            }
                                             if !s.message.trim().is_empty() {
                                                 ui.add(
                                                     egui::Label::new(
@@ -1234,24 +1288,38 @@ fn render_requests_tab(
                     .color(p.text),
             );
             ui.add_space(6.0);
-            if !state.suggestions.is_empty() {
+            if state.suggestions.is_empty() {
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(12.0);
+                        ui.colored_label(p.muted, "Chưa có gợi ý kết bạn nào.");
+                        ui.add_space(12.0);
+                    });
+                });
+            } else {
                 let items: Vec<_> = state.suggestions.iter().take(15).collect();
                 for chunk in items.chunks(cols) {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for s in chunk {
-                            ui.allocate_ui(egui::vec2(card_w, 66.0), |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
                                 theme::card_frame(p).show(ui, |ui| {
                                     ui.set_width((card_w - 26.0).max(160.0));
                                     ui.horizontal(|ui| {
-                                        let av_url = lookup_conv_avatar(conversations, 0, &s.user_id);
+                                        let av_url = if !s.avatar.is_empty() {
+                                            s.avatar.as_str()
+                                        } else {
+                                            lookup_conv_avatar(conversations, 0, &s.user_id)
+                                        };
                                         let av_tex = queue_avatar_if_missing(
                                             av_url,
                                             avatar_cache,
                                             queued_avatars,
                                             actions,
                                         );
-                                        theme::draw_avatar_ex(
+                                        if theme::draw_clickable_avatar_ex(
                                             ui,
                                             p,
                                             &s.display_name,
@@ -1260,7 +1328,14 @@ fn render_requests_tab(
                                             false,
                                             av_tex,
                                             None,
-                                        );
+                                            "Xem hồ sơ",
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(ContactsAction::ViewUserProfile(
+                                                s.user_id.clone(),
+                                            ));
+                                        }
                                         ui.add_space(4.0);
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -1273,14 +1348,23 @@ fn render_requests_tab(
                                                 ui.with_layout(
                                                     egui::Layout::left_to_right(egui::Align::Center),
                                                     |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&s.display_name)
-                                                                    .strong()
-                                                                    .color(p.text),
+                                                        if ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&s.display_name)
+                                                                        .strong()
+                                                                        .color(p.text),
+                                                                )
+                                                                .truncate()
+                                                                .sense(egui::Sense::click()),
                                                             )
-                                                            .truncate(),
-                                                        );
+                                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                            .clicked()
+                                                        {
+                                                            actions.push(ContactsAction::ViewUserProfile(
+                                                                s.user_id.clone(),
+                                                            ));
+                                                        }
                                                     },
                                                 );
                                             },
@@ -1340,7 +1424,11 @@ fn render_group_invites_tab(
                 theme::card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        let av_url = lookup_conv_avatar(conversations, 1, &inv.group_id);
+                        let av_url = if !inv.avatar.is_empty() {
+                            inv.avatar.as_str()
+                        } else {
+                            lookup_conv_avatar(conversations, 1, &inv.group_id)
+                        };
                         let av_tex = queue_avatar_if_missing(
                             av_url,
                             avatar_cache,
@@ -1358,26 +1446,31 @@ fn render_group_invites_tab(
                             None,
                         );
                         ui.add_space(6.0);
-                        ui.vertical(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&inv.group_name).strong().color(p.text),
-                                )
-                                .truncate(),
-                            );
-                            ui.colored_label(
-                                p.subtext,
-                                egui::RichText::new(format!(
-                                    "Người mời: {} • {} thành viên",
-                                    inv.inviter_name, inv.total_member
-                                ))
-                                .small(),
-                            );
-                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if theme::primary_button(ui, p, "Tham gia").clicked() {
                                 actions.push(ContactsAction::JoinGroupInvite(inv.group_id.clone()));
                             }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&inv.group_name).strong().color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "Người mời: {} • {} thành viên",
+                                                inv.inviter_name, inv.total_member
+                                            ))
+                                            .small()
+                                            .color(p.subtext),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
                         });
                     });
                 });

@@ -337,8 +337,10 @@ pub struct GroupMember {
     #[serde(default)]
     pub display_name: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub avatar_url: String,
+    /// `0` = member, `1` = deputy (phó nhóm), `2` = owner (trưởng nhóm).
+    #[serde(default)]
+    pub role: i32,
 }
 
 /// Mention span sent alongside group messages.
@@ -397,6 +399,8 @@ pub struct FoundUser {
     pub display_name: String,
     #[serde(default)]
     pub phone: String,
+    #[serde(default)]
+    pub avatar: String,
 }
 
 /// Sticker metadata returned by `GET /api/stickers/search`.
@@ -522,8 +526,9 @@ pub struct SentFriendRequest {
     #[serde(default)]
     pub message: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub time: i64,
+    #[serde(default)]
+    pub avatar: String,
 }
 
 /// Online friend status returned by `GET /api/friends/online`.
@@ -547,8 +552,9 @@ pub struct FriendRecommItem {
     #[serde(default)]
     pub message: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub time: i64,
+    #[serde(default)]
+    pub avatar: String,
 }
 
 /// Pending group invitation returned by `GET /api/groups/invitations`.
@@ -563,6 +569,8 @@ pub struct GroupInviteItem {
     pub inviter_name: String,
     #[serde(default)]
     pub total_member: i64,
+    #[serde(default)]
+    pub avatar: String,
 }
 
 /// Pending group member awaiting admin approval (`GET /api/groups/:id/pending`).
@@ -594,7 +602,6 @@ pub struct OwnProfile {
     #[serde(default)]
     pub dob: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub cover: String,
 }
 
@@ -615,7 +622,6 @@ pub struct UserProfileDetail {
     pub zalo_name: String,
     pub alias: String,
     pub avatar: String,
-    #[allow(dead_code)]
     pub cover: String,
     pub bio: String,
     pub phone: String,
@@ -675,6 +681,14 @@ pub struct PrivacySettings {
     #[serde(default)]
     pub add_friend_via_qr: i32,
     #[serde(default)]
+    pub add_friend_via_group: i32,
+    #[serde(default)]
+    pub add_friend_via_contact: i32,
+    #[serde(default)]
+    pub display_on_recommend_friend: i32,
+    #[serde(default)]
+    pub view_birthday: i32,
+    #[serde(default)]
     pub receive_message: i32,
     #[serde(default)]
     #[allow(dead_code)]
@@ -682,7 +696,6 @@ pub struct PrivacySettings {
     #[serde(default)]
     pub quick_message: i32,
     #[serde(default)]
-    #[allow(dead_code)]
     pub archived_chat: i32,
 }
 
@@ -748,7 +761,7 @@ pub struct ThreadDraftRecord {
 
 /// Shared lightweight UI visibility/mute snapshot read directly by the 24/7 WebSocket thread
 /// so background Windows notifications fire even when `eframe::App::update()` is paused while hidden.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SharedNotifyState {
     pub hidden_or_unfocused: bool,
     pub active_thread: Option<(i32, String)>,
@@ -757,7 +770,26 @@ pub struct SharedNotifyState {
     pub conv_avatars: std::collections::HashMap<(i32, String), String>,
     pub mute_sound: bool,
     pub use_zalo_popup_notif: bool,
+    pub enable_desktop_notif: bool,
+    pub hide_notif_preview: bool,
     pub is_dark_theme: bool,
+}
+
+impl Default for SharedNotifyState {
+    fn default() -> Self {
+        Self {
+            hidden_or_unfocused: false,
+            active_thread: None,
+            muted_threads: std::collections::HashSet::new(),
+            conv_names: std::collections::HashMap::new(),
+            conv_avatars: std::collections::HashMap::new(),
+            mute_sound: false,
+            use_zalo_popup_notif: true,
+            enable_desktop_notif: true,
+            hide_notif_preview: false,
+            is_dark_theme: false,
+        }
+    }
 }
 
 /// Decoded image bytes captured from clipboard for staging before upload.
@@ -921,6 +953,11 @@ pub enum UiEvent {
     OwnQrLoaded {
         size: [usize; 2],
         rgba: Vec<u8>,
+        raw_bytes: Vec<u8>,
+    },
+    GroupLeft {
+        group_id: String,
+        message: String,
     },
     OwnQrFailed(String),
     PrivacySettingsLoaded(PrivacySettings),

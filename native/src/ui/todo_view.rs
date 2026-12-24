@@ -11,6 +11,7 @@ pub enum TodoFilterTab {
     #[default]
     Open,
     MineAssigned,
+    Following,
     Done,
     All,
 }
@@ -23,6 +24,8 @@ pub struct TodoWorkspaceState {
     pub items: Vec<TodoItem>,
     pub loading: bool,
     pub create_modal_open: bool,
+    pub edit_task_id: Option<String>,
+    pub confirm_delete_id: Option<String>,
     pub draft_title: String,
     pub draft_desc: String,
     pub draft_due_days: i64, // 0 = no deadline, 1 = today, 2 = tomorrow, 7 = +7 days
@@ -43,14 +46,29 @@ impl TodoWorkspaceState {
         thread_name: String,
     ) {
         self.create_modal_open = true;
+        self.edit_task_id = None;
         self.draft_title = title.chars().take(120).collect();
         self.draft_desc.clear();
-        self.draft_due_days = 1;
+        self.draft_due_days = 0;
         self.draft_thread_type = thread_type;
         self.draft_thread_id = thread_id;
         self.draft_thread_name = thread_name;
         self.draft_assignee_id.clear();
         self.draft_assignee_name.clear();
+    }
+
+    /// Opens the modal pre-populated to edit an existing task.
+    pub fn open_edit_modal(&mut self, item: &TodoItem) {
+        self.create_modal_open = true;
+        self.edit_task_id = Some(item.id.clone());
+        self.draft_title = item.title.clone();
+        self.draft_desc = item.description.clone();
+        self.draft_due_days = 0;
+        self.draft_thread_type = item.thread_type;
+        self.draft_thread_id = item.thread_id.clone();
+        self.draft_thread_name = item.thread_name.clone();
+        self.draft_assignee_id = item.assignee_id.clone();
+        self.draft_assignee_name = item.assignee_name.clone();
     }
 }
 
@@ -86,6 +104,17 @@ pub fn render_todo_workspace(
     let mut actions = Vec::new();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
+    let is_assigned_to_me = |t: &TodoItem| {
+        t.assignee_id.is_empty() || (!own_uid.is_empty() && t.assignee_id == own_uid)
+    };
+    let is_assigned_by_me = |t: &TodoItem| {
+        !own_uid.is_empty()
+            && t.creator_id == own_uid
+            && !t.assignee_id.is_empty()
+            && t.assignee_id != own_uid
+    };
+    let is_following = |t: &TodoItem| !is_assigned_to_me(t) && !is_assigned_by_me(t);
+
     let sb_resp = egui::SidePanel::left("todo_sidebar")
         .exact_width(theme::SIDEBAR_W)
         .resizable(false)
@@ -112,8 +141,19 @@ pub fn render_todo_workspace(
                             .color(p.text),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::primary_button(ui, p, "+ Giao việc").clicked() {
-                            state.open_create_modal(String::new(), 0, String::new(), String::new());
+                        if icons::icon_button(
+                            ui,
+                            p,
+                            Icon::RotateRight,
+                            15.0,
+                            egui::vec2(28.0, 28.0),
+                            p.subtext,
+                            false,
+                            "Làm mới danh sách công việc",
+                        )
+                        .clicked()
+                        {
+                            actions.push(TodoAction::Refresh);
                         }
                     });
                 },
@@ -126,18 +166,28 @@ pub fn render_todo_workspace(
             );
             ui.add_space(10.0);
 
-            let open_cnt = state.items.iter().filter(|t| t.status == 0).count();
+            let open_cnt = state
+                .items
+                .iter()
+                .filter(|t| t.status == 0 && is_assigned_to_me(t))
+                .count();
             let mine_cnt = state
                 .items
                 .iter()
-                .filter(|t| t.status == 0 && t.creator_id == own_uid)
+                .filter(|t| t.status == 0 && is_assigned_by_me(t))
+                .count();
+            let follow_cnt = state
+                .items
+                .iter()
+                .filter(|t| t.status == 0 && is_following(t))
                 .count();
             let done_cnt = state.items.iter().filter(|t| t.status == 1).count();
             let all_cnt = state.items.len();
 
             for (tab, label, count) in [
-                (TodoFilterTab::Open, "Cần làm", open_cnt),
+                (TodoFilterTab::Open, "Tôi cần làm", open_cnt),
                 (TodoFilterTab::MineAssigned, "Tôi giao", mine_cnt),
+                (TodoFilterTab::Following, "Theo dõi", follow_cnt),
                 (TodoFilterTab::Done, "Đã hoàn thành", done_cnt),
                 (TodoFilterTab::All, "Tất cả công việc", all_cnt),
             ] {
@@ -167,13 +217,9 @@ pub fn render_todo_workspace(
                 );
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     state.filter = tab;
+                    state.confirm_delete_id = None;
                 }
                 ui.add_space(4.0);
-            }
-
-            ui.add_space(8.0);
-            if theme::secondary_button(ui, p, "Làm mới danh sách").clicked() {
-                actions.push(TodoAction::Refresh);
             }
         });
     let sb_rect = sb_resp.response.rect;
@@ -191,8 +237,9 @@ pub fn render_todo_workspace(
         .frame(egui::Frame::NONE.fill(p.bg_canvas))
         .show(ctx, |ui| {
             let hdr_title = match state.filter {
-                TodoFilterTab::Open => "Cần làm",
+                TodoFilterTab::Open => "Tôi cần làm",
                 TodoFilterTab::MineAssigned => "Tôi giao",
+                TodoFilterTab::Following => "Theo dõi",
                 TodoFilterTab::Done => "Đã hoàn thành",
                 TodoFilterTab::All => "Tất cả công việc",
             };
@@ -200,22 +247,25 @@ pub fn render_todo_workspace(
                 .fill(p.surface)
                 .inner_margin(egui::Margin::symmetric(22, 0))
                 .show(ui, |ui| {
-                    ui.set_min_height(theme::CONTACTS_HEADER_H);
-                    ui.horizontal(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-                        icons::paint_icon(ui.painter(), ir.center(), 18.0, Icon::Todo, p.subtext);
-                        ui.label(
-                            egui::RichText::new(hdr_title)
-                                .strong()
-                                .size(16.0)
-                                .color(p.text),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::primary_button(ui, p, "+ Tạo công việc").clicked() {
-                                state.open_create_modal(String::new(), 0, String::new(), String::new());
-                            }
-                        });
-                    });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), theme::CONTACTS_HEADER_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                            icons::paint_icon(ui.painter(), ir.center(), 18.0, Icon::Todo, p.subtext);
+                            ui.label(
+                                egui::RichText::new(hdr_title)
+                                    .strong()
+                                    .size(16.0)
+                                    .color(p.text),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::primary_button(ui, p, "+ Giao việc").clicked() {
+                                    state.open_create_modal(String::new(), 0, String::new(), String::new());
+                                }
+                            });
+                        },
+                    );
                 })
                 .response;
             ui.painter().hline(
@@ -267,8 +317,9 @@ pub fn render_todo_workspace(
                 .items
                 .iter()
                 .filter(|item| match state.filter {
-                    TodoFilterTab::Open => item.status == 0,
-                    TodoFilterTab::MineAssigned => item.status == 0 && item.creator_id == own_uid,
+                    TodoFilterTab::Open => item.status == 0 && is_assigned_to_me(item),
+                    TodoFilterTab::MineAssigned => item.status == 0 && is_assigned_by_me(item),
+                    TodoFilterTab::Following => item.status == 0 && is_following(item),
                     TodoFilterTab::Done => item.status == 1,
                     TodoFilterTab::All => true,
                 })
@@ -279,6 +330,7 @@ pub fn render_todo_workspace(
                     theme::fold_vietnamese_ascii(&item.title).contains(&q_folded)
                         || theme::fold_vietnamese_ascii(&item.description).contains(&q_folded)
                         || theme::fold_vietnamese_ascii(&item.thread_name).contains(&q_folded)
+                        || theme::fold_vietnamese_ascii(&item.assignee_name).contains(&q_folded)
                 })
                 .cloned()
                 .collect();
@@ -310,6 +362,7 @@ pub fn render_todo_workspace(
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for item in filtered {
                     let mut done = item.status == 1;
+                    let confirming = state.confirm_delete_id.as_deref() == Some(item.id.as_str());
                     theme::card_frame(p).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -319,81 +372,129 @@ pub fn render_todo_workspace(
                                     done,
                                 });
                             }
-                            ui.vertical(|ui| {
-                                let title_txt = if item.status == 1 {
-                                    egui::RichText::new(&item.title)
-                                        .strikethrough()
-                                        .color(p.muted)
-                                        .size(14.5)
-                                } else {
-                                    egui::RichText::new(&item.title)
-                                        .strong()
-                                        .color(p.text)
-                                        .size(14.5)
-                                };
-                                ui.label(title_txt);
-                                if !item.description.trim().is_empty() {
-                                    ui.colored_label(
-                                        p.subtext,
-                                        egui::RichText::new(&item.description).small(),
-                                    );
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    if let Some((due_str, overdue)) =
-                                        format_due_label(item.due_ts, now_ms)
-                                    {
-                                        let bg = if overdue && item.status == 0 {
-                                            p.danger
-                                        } else {
-                                            p.primary
-                                        };
-                                        theme::badge_pill(
-                                            ui,
-                                            &format!("Hạn: {due_str}"),
-                                            bg,
-                                        );
-                                    }
-                                    if !item.assignee_name.trim().is_empty() {
-                                        ui.colored_label(
-                                            p.subtext,
-                                            egui::RichText::new(format!(
-                                                "Người nhận: {}",
-                                                item.assignee_name
-                                            ))
-                                            .small(),
-                                        );
-                                    }
-                                    if !item.thread_id.is_empty() {
-                                        let tlabel = if item.thread_name.trim().is_empty() {
-                                            "Mở hội thoại".to_string()
-                                        } else {
-                                            format!("Hội thoại: {}", item.thread_name)
-                                        };
-                                        if theme::ghost_button(ui, p, &tlabel).clicked() {
-                                            actions.push(TodoAction::OpenConversation {
-                                                thread_type: item.thread_type,
-                                                thread_id: item.thread_id.clone(),
-                                                name: item.thread_name.clone(),
-                                            });
-                                        }
-                                    }
-                                });
-                            });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if icons::icon_button(
-                                    ui,
-                                    p,
-                                    Icon::Close,
-                                    13.0,
-                                    egui::vec2(26.0, 26.0),
-                                    p.muted,
-                                    false,
-                                    "Xóa công việc",
-                                )
-                                .clicked()
-                                {
-                                    actions.push(TodoAction::DeleteTask(item.id.clone()));
+                                if confirming {
+                                    if theme::ghost_button(ui, p, "Hủy").clicked() {
+                                        state.confirm_delete_id = None;
+                                    }
+                                    if theme::danger_button(ui, p, "Xóa").clicked() {
+                                        actions.push(TodoAction::DeleteTask(item.id.clone()));
+                                        state.confirm_delete_id = None;
+                                    }
+                                } else {
+                                    if icons::icon_button(
+                                        ui,
+                                        p,
+                                        Icon::Trash,
+                                        14.0,
+                                        egui::vec2(26.0, 26.0),
+                                        p.muted,
+                                        false,
+                                        "Xóa công việc",
+                                    )
+                                    .clicked()
+                                    {
+                                        state.confirm_delete_id = Some(item.id.clone());
+                                    }
+                                    if icons::icon_button(
+                                        ui,
+                                        p,
+                                        Icon::Edit,
+                                        13.5,
+                                        egui::vec2(26.0, 26.0),
+                                        p.muted,
+                                        false,
+                                        "Chỉnh sửa công việc",
+                                    )
+                                    .clicked()
+                                    {
+                                        state.open_edit_modal(&item);
+                                    }
                                 }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                                    ui.vertical(|ui| {
+                                        let title_txt = if item.status == 1 {
+                                            egui::RichText::new(&item.title)
+                                                .strikethrough()
+                                                .color(p.muted)
+                                                .size(14.5)
+                                        } else {
+                                            egui::RichText::new(&item.title)
+                                                .strong()
+                                                .color(p.text)
+                                                .size(14.5)
+                                        };
+                                        ui.add(egui::Label::new(title_txt).wrap());
+                                        if !item.description.trim().is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&item.description)
+                                                        .small()
+                                                        .color(p.subtext),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            if let Some((due_str, overdue)) =
+                                                format_due_label(item.due_ts, now_ms)
+                                            {
+                                                let bg = if overdue && item.status == 0 {
+                                                    p.danger
+                                                } else {
+                                                    p.primary
+                                                };
+                                                theme::badge_pill(
+                                                    ui,
+                                                    &format!("Hạn: {due_str}"),
+                                                    bg,
+                                                );
+                                            }
+                                            if !item.creator_name.trim().is_empty()
+                                                && item.creator_id != own_uid
+                                            {
+                                                ui.colored_label(
+                                                    p.muted,
+                                                    egui::RichText::new(format!(
+                                                        "Người giao: {}",
+                                                        item.creator_name
+                                                    ))
+                                                    .small(),
+                                                );
+                                            }
+                                            if !item.assignee_name.trim().is_empty() {
+                                                ui.colored_label(
+                                                    p.subtext,
+                                                    egui::RichText::new(format!(
+                                                        "Người nhận: {}",
+                                                        item.assignee_name
+                                                    ))
+                                                    .small(),
+                                                );
+                                            }
+                                            if !item.thread_id.is_empty() {
+                                                let raw_tlabel = if item.thread_name.trim().is_empty() {
+                                                    "Mở hội thoại".to_string()
+                                                } else {
+                                                    format!("Hội thoại: {}", item.thread_name)
+                                                };
+                                                let tlabel = if raw_tlabel.chars().count() > 36 {
+                                                    let s: String = raw_tlabel.chars().take(35).collect();
+                                                    format!("{s}…")
+                                                } else {
+                                                    raw_tlabel
+                                                };
+                                                if theme::ghost_button(ui, p, &tlabel).clicked() {
+                                                    actions.push(TodoAction::OpenConversation {
+                                                        thread_type: item.thread_type,
+                                                        thread_id: item.thread_id.clone(),
+                                                        name: item.thread_name.clone(),
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
                             });
                         });
                     });
@@ -423,7 +524,12 @@ pub fn render_create_todo_modal(
         open = false;
     }
 
-    egui::Window::new("Giao việc mới")
+    let modal_title = if state.edit_task_id.is_some() {
+        "Chỉnh sửa công việc"
+    } else {
+        "Giao việc mới"
+    };
+    egui::Window::new(modal_title)
         .id(egui::Id::new("zalo_create_todo_modal"))
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -494,10 +600,13 @@ pub fn render_create_todo_modal(
             });
             if !state.draft_thread_name.is_empty() {
                 ui.add_space(4.0);
-                ui.colored_label(
-                    p.subtext,
-                    egui::RichText::new(format!("Liên kết hội thoại: {}", state.draft_thread_name))
-                        .small(),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("Liên kết hội thoại: {}", state.draft_thread_name))
+                            .small()
+                            .color(p.subtext),
+                    )
+                    .truncate(),
                 );
             }
             ui.add_space(10.0);
@@ -505,8 +614,11 @@ pub fn render_create_todo_modal(
                 let can_save = !state.draft_title.trim().is_empty();
                 ui.add_enabled_ui(can_save, |ui| {
                     if theme::primary_button(ui, p, "Lưu công việc").clicked() {
+                        let existing = state.edit_task_id.as_deref().and_then(|eid| {
+                            state.items.iter().find(|it| it.id == eid)
+                        });
                         let due_ts = if state.draft_due_days <= 0 {
-                            0
+                            existing.map(|e| e.due_ts).unwrap_or(0)
                         } else {
                             let days_add = match state.draft_due_days {
                                 1 => 0,
@@ -525,7 +637,7 @@ pub fn render_create_todo_modal(
                                 })
                         };
                         emit = Some(TodoAction::CreateTask(Box::new(TodoItem {
-                            id: String::new(),
+                            id: state.edit_task_id.clone().unwrap_or_default(),
                             title: state.draft_title.trim().to_string(),
                             description: state.draft_desc.trim().to_string(),
                             thread_type: state.draft_thread_type,
@@ -533,13 +645,17 @@ pub fn render_create_todo_modal(
                             thread_name: state.draft_thread_name.clone(),
                             assignee_id: state.draft_assignee_id.clone(),
                             assignee_name: state.draft_assignee_name.clone(),
-                            creator_id: own_uid.to_string(),
-                            creator_name: String::new(),
+                            creator_id: existing
+                                .map(|e| e.creator_id.clone())
+                                .unwrap_or_else(|| own_uid.to_string()),
+                            creator_name: existing
+                                .map(|e| e.creator_name.clone())
+                                .unwrap_or_default(),
                             due_ts,
-                            status: 0,
-                            created_at_ms: 0,
+                            status: existing.map(|e| e.status).unwrap_or(0),
+                            created_at_ms: existing.map(|e| e.created_at_ms).unwrap_or(0),
                             updated_at_ms: 0,
-                            remote_id: String::new(),
+                            remote_id: existing.map(|e| e.remote_id.clone()).unwrap_or_default(),
                         })));
                     }
                 });
@@ -549,8 +665,9 @@ pub fn render_create_todo_modal(
             });
         });
 
-    if emit.is_some() || !open {
+    if emit.is_some() || !open || !state.create_modal_open {
         state.create_modal_open = false;
+        state.edit_task_id = None;
     }
     emit
 }

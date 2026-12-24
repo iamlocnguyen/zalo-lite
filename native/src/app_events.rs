@@ -898,13 +898,25 @@ impl ZaloLiteApp {
                     self.settings_modal.bio_input = profile.bio.clone();
                     self.settings_modal.profile = Some(profile);
                 }
-                UiEvent::OwnQrLoaded { size, rgba } => {
+                UiEvent::OwnQrLoaded { size, rgba, raw_bytes } => {
                     if self.settings_modal.open || self.profile_modal_open {
                         let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
                         let tex = ctx.load_texture("my_qr_code", color_img, egui::TextureOptions::LINEAR);
                         self.settings_modal.qr_texture = Some(tex);
+                        self.settings_modal.qr_raw_bytes = raw_bytes;
                         self.settings_modal.qr_error = None;
                     }
+                }
+                UiEvent::GroupLeft { group_id, message } => {
+                    if self
+                        .active_thread
+                        .as_ref()
+                        .is_some_and(|(tt, tid, _)| *tt == 1 && tid == &group_id)
+                    {
+                        self.active_thread = None;
+                        self.drawer.open = false;
+                    }
+                    self.toast(message);
                 }
                 UiEvent::OwnQrFailed(err) => {
                     self.settings_modal.qr_error = Some(err.clone());

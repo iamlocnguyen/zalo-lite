@@ -192,7 +192,7 @@ impl SidebarState {
                 if fold_strangers && !sc.hidden {
                     stranger_count += 1;
                     if !sc.muted {
-                        stranger_unread += sc.unread_count;
+                        stranger_unread += sc.unread_count.max(0);
                     }
                     stranger_latest_ts = stranger_latest_ts.max(sc.last_message_ts);
                 }
@@ -401,7 +401,12 @@ pub fn render_sidebar(
     let mut queued_avatars = std::mem::take(&mut state.queued_avatars);
     queued_avatars.clear();
 
-    if !sctx.is_modal_open && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
+    if !sctx.is_modal_open
+        && ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || (cfg!(target_os = "macos") && i.modifiers.command);
+            cmd && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::K)
+        })
+    {
         actions.push(SidebarAction::FocusMessagesTab);
         state.focus_conv_search_next_frame = true;
     }
@@ -620,9 +625,13 @@ pub fn render_sidebar(
                             }
                             if search_focused
                                 && !state.conv_search.is_empty()
-                                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                                && ctx.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                                })
                             {
                                 state.conv_search.clear();
+                                state.global_search_tab = 0;
+                                state.global_search_date_range = 0;
                             }
                             if search_focused
                                 && !state.conv_search.trim().is_empty()
@@ -749,6 +758,8 @@ pub fn render_sidebar(
                 if !state.global_search_last_q.is_empty() {
                     state.global_search_last_q.clear();
                     state.global_search_results.clear();
+                    state.global_search_tab = 0;
+                    state.global_search_date_range = 0;
                 }
                 let other_unread = state.other_unread;
                 ui.horizontal(|ui| {
@@ -1334,7 +1345,7 @@ pub fn render_sidebar(
                                         ui.close();
                                     }
                                     if c.muted {
-                                        if theme::menu_row(ui, p, Some(Icon::VolumeOn), "Bật thông báo", false, false).clicked() {
+                                        if theme::menu_row(ui, p, Some(Icon::Bell), "Bật thông báo", false, false).clicked() {
                                             actions.push(SidebarAction::ToggleMuteDuration(
                                                 c.thread_type,
                                                 c.thread_id.clone(),
@@ -1379,7 +1390,17 @@ pub fn render_sidebar(
                                             }
                                         });
                                     }
-                                    if theme::menu_row(ui, p, Some(Icon::Chat), "Đánh dấu chưa đọc", false, false).clicked() {
+                                    if c.unread_count > 0 {
+                                        if theme::menu_row(ui, p, Some(Icon::DoubleCheck), "Đánh dấu đã đọc", false, false).clicked() {
+                                            actions.push(SidebarAction::ContextOp {
+                                                thread_type: c.thread_type,
+                                                thread_id: c.thread_id.clone(),
+                                                op: "unread",
+                                                val: false,
+                                            });
+                                            ui.close();
+                                        }
+                                    } else if theme::menu_row(ui, p, Some(Icon::Chat), "Đánh dấu chưa đọc", false, false).clicked() {
                                         actions.push(SidebarAction::ContextOp {
                                             thread_type: c.thread_type,
                                             thread_id: c.thread_id.clone(),
@@ -1393,7 +1414,7 @@ pub fn render_sidebar(
                                     } else {
                                         "Lưu trữ hội thoại"
                                     };
-                                    if theme::menu_row(ui, p, Some(Icon::Folder), arch_lbl, false, false).clicked() {
+                                    if theme::menu_row(ui, p, Some(Icon::Archive), arch_lbl, false, false).clicked() {
                                         actions.push(SidebarAction::ContextOp {
                                             thread_type: c.thread_type,
                                             thread_id: c.thread_id.clone(),
@@ -1416,9 +1437,14 @@ pub fn render_sidebar(
                                         });
                                         ui.close();
                                     }
-                                    if !sctx.labels.is_empty() {
-                                        ui.menu_button("Phân loại", |ui| {
-                                            ui.set_min_width(175.0);
+                                    ui.menu_button("Phân loại", |ui| {
+                                        ui.set_min_width(180.0);
+                                        if sctx.labels.is_empty() {
+                                            if theme::menu_row(ui, p, Some(Icon::Tag), "Quản lý thẻ phân loại", false, false).clicked() {
+                                                actions.push(SidebarAction::OpenLabelModal);
+                                                ui.close();
+                                            }
+                                        } else {
                                             for l in sctx.labels {
                                                 let assigned =
                                                     l.conversations.iter().any(|id| id == &c.thread_id);
@@ -1440,8 +1466,8 @@ pub fn render_sidebar(
                                                     ui.close();
                                                 }
                                             }
-                                        });
-                                    }
+                                        }
+                                    });
                                     if c.thread_type == 0 && !is_cloud {
                                         ui.separator();
                                         if theme::menu_row(ui, p, Some(Icon::Info), "Xem thông tin", false, false).clicked() {
@@ -1460,7 +1486,7 @@ pub fn render_sidebar(
                                         }
                                     }
                                     ui.separator();
-                                    if theme::menu_row(ui, p, None, "Xóa lịch sử trò chuyện", true, false).clicked() {
+                                    if theme::menu_row(ui, p, Some(Icon::Trash), "Xóa lịch sử trò chuyện", true, false).clicked() {
                                         actions.push(SidebarAction::ConfirmDeleteChat(
                                             c.thread_type,
                                             c.thread_id.clone(),
@@ -1530,6 +1556,7 @@ pub fn render_sidebar(
                                         });
                                     }
                                     let inner = row_rect.shrink2(egui::vec2(8.0, 12.0));
+                                    let mut more_btn_rect = egui::Rect::NOTHING;
                                     ui.scope_builder(
                                         egui::UiBuilder::new().max_rect(inner),
                                         |ui| {
@@ -1556,7 +1583,7 @@ pub fn render_sidebar(
                                                     } else {
                                                         None
                                                     };
-                                                    theme::draw_avatar_ex(
+                                                    theme::draw_avatar_with_cutout(
                                                         ui,
                                                         p,
                                                         conv_disp,
@@ -1565,6 +1592,7 @@ pub fn render_sidebar(
                                                         is_cloud,
                                                         avatar_tex,
                                                         peer_online,
+                                                        row_bg_solid,
                                                     );
                                                 }
                                                 let text_col_w = ui.available_width().max(60.0);
@@ -1597,6 +1625,7 @@ pub fn render_sidebar(
                                                                         more_menu_open,
                                                                         "Tùy chọn hội thoại",
                                                                     );
+                                                                    more_btn_rect = more_btn.rect;
                                                                     egui::Popup::menu(&more_btn)
                                                                         .id(more_popup_id)
                                                                         .show(|ui| {
@@ -1834,8 +1863,8 @@ pub fn render_sidebar(
                                     if hovered {
                                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
-                                    let pointer_in_row =
-                                        interact_pos.is_some_and(|pt| hit_rect.contains(pt));
+                                    let pointer_in_row = interact_pos
+                                        .is_some_and(|pt| hit_rect.contains(pt) && !more_btn_rect.contains(pt));
                                     if !modal_or_popup_open
                                         && ui.is_enabled()
                                         && primary_pressed

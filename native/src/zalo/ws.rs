@@ -3312,7 +3312,7 @@ fn maybe_toast_notification(msg: &ChatMessage, shared_notify: &Arc<Mutex<SharedN
     }
     let key = (msg.thread_type, msg.thread_id.clone());
     let notify_info = shared_notify.lock().ok().and_then(|st| {
-        if st.muted_threads.contains(&key) {
+        if !st.enable_desktop_notif || st.muted_threads.contains(&key) {
             return None;
         }
         let is_active = !st.hidden_or_unfocused && st.active_thread.as_ref() == Some(&key);
@@ -3362,11 +3362,16 @@ fn maybe_toast_notification(msg: &ChatMessage, shared_notify: &Arc<Mutex<SharedN
             avatar_url,
             !st.mute_sound,
             st.use_zalo_popup_notif,
+            st.hide_notif_preview,
             st.is_dark_theme,
         ))
     });
-    if let Some((title, conv_name, avatar_url, play_sound, use_zalo_popup, is_dark)) = notify_info {
-        let preview = if !msg.text.trim().is_empty() {
+    if let Some((title, conv_name, avatar_url, play_sound, use_zalo_popup, hide_preview, is_dark)) =
+        notify_info
+    {
+        let preview = if hide_preview {
+            "Bạn có tin nhắn mới".to_string()
+        } else if !msg.text.trim().is_empty() {
             msg.text.clone()
         } else if !msg.file_name.trim().is_empty() {
             format!("[Tệp] {}", msg.file_name)

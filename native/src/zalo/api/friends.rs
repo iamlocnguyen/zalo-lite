@@ -112,11 +112,19 @@ pub fn get_sent_friend_requests(
                 .pointer("/fReqInfo/time")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
+            let avatar = item
+                .get("avatar")
+                .or_else(|| item.get("avt"))
+                .or_else(|| item.get("fullAvt"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             out.push(SentFriendRequest {
                 user_id: uid.clone(),
                 display_name: name,
                 message: msg,
                 time,
+                avatar,
             });
         }
     }
@@ -311,6 +319,13 @@ pub fn get_friend_recommendations(
                     .unwrap_or("")
                     .to_string(),
                 time: info.get("recommTime").and_then(|v| v.as_i64()).unwrap_or(0),
+                avatar: info
+                    .get("avatar")
+                    .or_else(|| info.get("avt"))
+                    .or_else(|| info.get("fullAvt"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             };
             if rtype == 2 {
                 incoming.push(entry);
