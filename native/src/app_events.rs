@@ -168,7 +168,11 @@ impl ZaloLiteApp {
                         .active_thread
                         .as_ref()
                         .map(|(at, aid, _)| (*at, aid.clone()));
+                    let viewing_active_window =
+                        !self.hidden_to_tray && !self.was_minimized && self.window_focused;
                     let mut active_dirty = false;
+                    let mut saw_live_active_self = false;
+                    let mut saw_live_active_non_self = false;
                     let mut missing_conv = false;
                     let mut existing_ids: HashSet<String> = HashSet::new();
                     if active_key.is_some() {
@@ -183,6 +187,13 @@ impl ZaloLiteApp {
                         if is_active && existing_ids.insert(message.msg_id.clone()) {
                             self.messages.push(message.clone());
                             active_dirty = true;
+                            if live {
+                                if message.is_self {
+                                    saw_live_active_self = true;
+                                } else {
+                                    saw_live_active_non_self = true;
+                                }
+                            }
                         }
                         let base_preview = if !message.text.is_empty() {
                             message.text.clone()
@@ -218,7 +229,7 @@ impl ZaloLiteApp {
                                 c.last_message_ts = message.ts;
                                 c.last_message_preview = preview_str;
                             }
-                            if live && !message.is_self && !is_active {
+                            if live && !message.is_self && !(is_active && viewing_active_window) {
                                 c.unread_count += 1;
                             }
                         } else {
@@ -231,6 +242,13 @@ impl ZaloLiteApp {
                         if self.messages.len() > MAX_EXPANDED_MESSAGES {
                             let excess = self.messages.len() - MAX_EXPANDED_MESSAGES;
                             self.messages.drain(0..excess);
+                        }
+                        if live && !self.is_viewing_history_window {
+                            if self.chat_scroll.at_bottom || saw_live_active_self {
+                                self.scroll_to_bottom = true;
+                            } else if saw_live_active_non_self {
+                                self.chat_scroll.new_while_scrolled_up += 1;
+                            }
                         }
                     }
                     self.conversations.sort_by(|a, b| {

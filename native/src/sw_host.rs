@@ -854,13 +854,15 @@ impl<A: SwApp> ApplicationHandler<HostEvent> for SoftwareHost<A> {
                 when,
                 cumulative_pass_nr,
             } => {
-                let cur = self.egui_ctx.cumulative_pass_nr_for(ViewportId::ROOT);
-                if cur == cumulative_pass_nr || cur == cumulative_pass_nr.saturating_add(1) {
-                    let now = Instant::now();
-                    if when <= now {
-                        self.next_repaint_at = None;
-                        self.wake_or_redraw(event_loop);
-                    } else {
+                let now = Instant::now();
+                if when <= now {
+                    // Immediate wakeups (e.g. WebSocket arrivals) must never be dropped when
+                    // multiple UI passes ran before the event loop drained user_event.
+                    self.next_repaint_at = None;
+                    self.wake_or_redraw(event_loop);
+                } else {
+                    let cur = self.egui_ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+                    if cur == cumulative_pass_nr || cur == cumulative_pass_nr.saturating_add(1) {
                         self.next_repaint_at = Some(match self.next_repaint_at {
                             Some(prev) => prev.min(when),
                             None => when,

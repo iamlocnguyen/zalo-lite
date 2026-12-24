@@ -2,8 +2,6 @@
 //! with Windows Schannel (`native-tls`). Handles binary 4-byte headers, cipher key handoff,
 //! periodic keep-alive pings, AES-GCM/zlib event decoding, and exponential-backoff reconnects.
 use std::collections::{HashMap, VecDeque};
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -23,24 +21,60 @@ use crate::models::{
 };
 use crate::zalo::auth::{value_to_string, ZaloSession};
 use crate::zalo::crypto::decode_ws_event_data;
-use crate::zalo::dpapi::data_dir;
 use crate::zalo::store::{ChatStore, IncomingMessage};
 
 /// Default max pages fetched per startup `requestOldMessages` cycle.
 const DEFAULT_OLD_MSG_PAGES: u32 = 40;
 /// Expanded page cap when the user triggers a full resync (`ws_force_resync`).
 const FULL_OLD_MSG_PAGES: u32 = 200;
+/// Maximum consecutive automatic continuations when a `cmd 510/511` backfill hits the page cap while `more=1`.
+const MAX_CAP_CONTINUATIONS: u32 = 3;
+/// Periodic lightweight server-queue catch-up interval (`cmd 510/511`, never wakes the phone).
+const RESYNC_INTERVAL: Duration = Duration::from_secs(180);
 /// Timeout after which an unanswered `cmd 510/511` batch unlocks `in_flight` so future resyncs are not blocked.
 const RESYNC_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Blocking I/O timeout applied to TLS/WS handshake and outbound socket writes.
+const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum wait for Zalo's `cmd=1, sub=1` cipher key after WS upgrade completes.
+const CIPHER_KEY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound on keep-alive ping interval so half-open connections are detected quickly.
+const MAX_PING_INTERVAL_MS: u64 = 20_000;
+/// Extra grace window added beyond `2 * ping_every` before forcing a liveness reconnect.
+const DEAD_TIMEOUT_GRACE: Duration = Duration::from_secs(10);
+/// Minimum spacing between rate-limited malformed-frame diagnostics in `error.log`.
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Appends metadata-only WebSocket errors to `%LOCALAPPDATA%\ZaloLite\error.log`.
+/// Rate-limiter for malformed or unexpected WebSocket frames so `error.log` never floods.
+#[derive(Default)]
+struct FrameDropLogState {
+    last_logged: Option<Instant>,
+    suppressed: u64,
+}
+
+impl FrameDropLogState {
+    /// Logs `reason` if the cooldown elapsed, otherwise increments the suppressed counter.
+    fn log(&mut self, reason: &str) {
+        let can_log = self
+            .last_logged
+            .is_none_or(|t| t.elapsed() >= DROP_LOG_INTERVAL);
+        if can_log {
+            if self.suppressed > 0 {
+                ws_log_error(&format!("{reason} (suppressed={})", self.suppressed));
+                self.suppressed = 0;
+            } else {
+                ws_log_error(reason);
+            }
+            self.last_logged = Some(Instant::now());
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+    }
+}
+
+/// Appends metadata-only WebSocket diagnostics to `%LOCALAPPDATA%\ZaloLite\error.log`.
 /// Never logs secrets, cookies, keys, or message content.
 fn ws_log_error(msg: &str) {
-    let path = data_dir().join("error.log");
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-        let _ = writeln!(f, "[{ts}] [ws] {msg}");
-    }
+    crate::append_error_log("ws", msg);
 }
 
 /// Completed file upload notification delivered by Zalo over WebSocket (`cmd=601, act_type="file_done"`).
@@ -330,8 +364,10 @@ impl WsCommandHub {
 
 /// Spawns the direct Zalo WebSocket listener thread for an authenticated `ZaloSession`.
 /// Stops cleanly when `stop_flag` is set to `true` or when Zalo kicks the session (close 3000/3003).
-/// Pulls recent messages (`cmd 510`/`511`) on initial handshake AND on socket reconnects once
-/// `cipher_key` is ready (never launching `cmd 590`, which stays reserved for `DEC-012`).
+/// Pulls recent messages (`cmd 510`/`511`) on initial handshake (with a one-shot `lastId=null`
+/// fallback if a stored cursor yields `total=0`), on socket reconnects (also invoking
+/// `on_reconnect_catchup`), on manual `force_resync`, and periodically every `RESYNC_INTERVAL`
+/// once `cipher_key` is ready (never launching `cmd 590`, which stays reserved for `DEC-012`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_zalo_ws_listener(
     session: ZaloSession,
@@ -346,10 +382,16 @@ pub fn spawn_zalo_ws_listener(
     stop_flag: Arc<AtomicBool>,
     startup_backfill: Arc<AtomicBool>,
     force_resync: Arc<AtomicBool>,
+    on_reconnect_catchup: Arc<dyn Fn() + Send + Sync>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut url_idx: usize = 0;
         let mut backoff_secs: u64 = 2;
+        let mut connected_count: u64 = 0;
+        // One-shot cold-start probes when a persisted queue cursor returns `total=0`
+        // so messages hidden behind a previously skewed cursor recover silently.
+        let mut u_null_fallback_done = false;
+        let mut g_null_fallback_done = false;
 
         while !stop_flag.load(Ordering::Relaxed) {
             let base_ws = &session.ws_urls[url_idx % session.ws_urls.len()];
@@ -423,19 +465,31 @@ pub fn spawn_zalo_ws_listener(
                     }))
                 });
             let ws_result = match tcp_conn {
-                Ok(tcp) => tungstenite::client_tls_with_config(req, tcp, None, Some(connector))
-                    .map_err(|e| format!("{e}")),
+                Ok(tcp) => {
+                    // Bound blocking TLS and WS upgrade I/O so stalled hosts never wedge the listener thread.
+                    let _ = tcp.set_nodelay(true);
+                    let _ = tcp.set_read_timeout(Some(HANDSHAKE_IO_TIMEOUT));
+                    let _ = tcp.set_write_timeout(Some(HANDSHAKE_IO_TIMEOUT));
+                    tungstenite::client_tls_with_config(req, tcp, None, Some(connector))
+                        .map_err(|e| format!("{e}"))
+                }
                 Err(e) => Err(format!("{e}")),
             };
 
             match ws_result {
                 Ok((mut socket, _resp)) => {
                     backoff_secs = 2;
-                    // 1s read timeout keeps ping & RPC responsive without over-polling Schannel TLS.
-                    set_read_timeout(socket.get_mut(), Some(Duration::from_secs(1)));
+                    // 1s read timeout keeps ping, stop_flag & RPC responsive; write timeout guards stalled sends.
+                    set_stream_timeouts(
+                        socket.get_mut(),
+                        Some(Duration::from_secs(1)),
+                        Some(HANDSHAKE_IO_TIMEOUT),
+                    );
 
+                    let connected_at = Instant::now();
                     let (out_tx, out_rx) = sync_channel::<OutgoingWsRequest>(32);
                     let mut hub_attached = false;
+                    let mut key_logged = false;
                     let mut pending_rpcs: VecDeque<PendingWsRequest> = VecDeque::new();
                     let mut cipher_key: Option<String> = None;
                     let mut online_emitted = false;
@@ -447,21 +501,54 @@ pub fn spawn_zalo_ws_listener(
                     let mut resync_seq: u64 = 0;
                     let mut user_pages: u32 = 0;
                     let mut group_pages: u32 = 0;
+                    let mut user_cap_cont: u32 = 0;
+                    let mut group_cap_cont: u32 = 0;
+                    let mut last_user_page_cursor: Option<String> = None;
+                    let mut last_group_page_cursor: Option<String> = None;
+                    let mut u_sent_with_cursor = false;
+                    let mut g_sent_with_cursor = false;
+                    let mut u_req_last_id: Option<String> = None;
+                    let mut g_req_last_id: Option<String> = None;
                     let mut active_old_msg_cap: u32 = DEFAULT_OLD_MSG_PAGES;
                     let mut user_in_flight = false;
                     let mut group_in_flight = false;
                     let mut evict_notified = false;
                     let mut last_ping = Instant::now();
                     let mut last_rx = Instant::now();
-                    let ping_every = Duration::from_millis(session.ping_interval_ms);
-                    let dead_timeout =
-                        Duration::from_millis(session.ping_interval_ms.saturating_mul(2) + 15_000);
+                    let mut drop_log = FrameDropLogState::default();
+                    let ping_every = Duration::from_millis(
+                        session.ping_interval_ms.clamp(5_000, MAX_PING_INTERVAL_MS),
+                    );
+                    let dead_timeout = ping_every.saturating_mul(2) + DEAD_TIMEOUT_GRACE;
                     let mut kicked = false;
+                    ws_log_error(&format!(
+                        "ws connected host={host} ping_ms={} dead_ms={}",
+                        ping_every.as_millis(),
+                        dead_timeout.as_millis()
+                    ));
 
                     while !stop_flag.load(Ordering::Relaxed) {
+                        if cipher_key.is_some() && !key_logged {
+                            key_logged = true;
+                            ws_log_error(&format!(
+                                "ws cipher_key ready host={host} took_ms={}",
+                                connected_at.elapsed().as_millis()
+                            ));
+                        }
+                        if cipher_key.is_none() && connected_at.elapsed() >= CIPHER_KEY_TIMEOUT {
+                            ws_log_error(&format!(
+                                "ws cipher_key timeout host={host} elapsed_ms={}, reconnecting",
+                                connected_at.elapsed().as_millis()
+                            ));
+                            break;
+                        }
                         if cipher_key.is_some() && !hub_attached {
                             ws_hub.attach_sender(out_tx.clone());
                             hub_attached = true;
+                            connected_count = connected_count.saturating_add(1);
+                            if connected_count > 1 {
+                                on_reconnect_catchup();
+                            }
                         }
                         if cipher_key.is_some() && !online_emitted {
                             online_emitted = true;
@@ -514,12 +601,18 @@ pub fn spawn_zalo_ws_listener(
                                 .map(|t| t.elapsed() >= RESYNC_IN_FLIGHT_TIMEOUT)
                                 .unwrap_or(false)
                         {
+                            ws_log_error(&format!(
+                                "ws backfill in_flight timed out (u={user_in_flight} g={group_in_flight})"
+                            ));
                             user_in_flight = false;
                             group_in_flight = false;
+                            last_user_page_cursor = None;
+                            last_group_page_cursor = None;
+                            active_old_msg_cap = DEFAULT_OLD_MSG_PAGES;
                         }
 
-                        // Consume per-socket/startup/manual backfill flags only after `cipher_key` is ready
-                        // and while `cmd 590` `syncMessages` is not actively running.
+                        // Consume per-socket/startup/manual/periodic backfill flags only after `cipher_key`
+                        // is ready and while `cmd 590` `syncMessages` is not actively running.
                         if cipher_key.is_some() {
                             if backfill_due {
                                 backfill_due = false;
@@ -528,7 +621,14 @@ pub fn spawn_zalo_ws_listener(
                             if force_resync.swap(false, Ordering::AcqRel) {
                                 backfill_deferred = true;
                                 active_old_msg_cap = FULL_OLD_MSG_PAGES;
-                            } else if startup_backfill.swap(false, Ordering::AcqRel) {
+                                user_cap_cont = 0;
+                                group_cap_cont = 0;
+                            } else if startup_backfill.swap(false, Ordering::AcqRel)
+                                || (!user_in_flight
+                                    && !group_in_flight
+                                    && last_resync
+                                        .is_some_and(|t| t.elapsed() >= RESYNC_INTERVAL))
+                            {
                                 backfill_deferred = true;
                             }
                         }
@@ -543,6 +643,8 @@ pub fn spawn_zalo_ws_listener(
                             // using persisted SQLite `(lastActionId, preIds)` cursors when available.
                             user_pages = 1;
                             group_pages = 1;
+                            last_user_page_cursor = None;
+                            last_group_page_cursor = None;
                             user_in_flight = true;
                             group_in_flight = true;
                             let (u_last, u_pre, g_last, g_pre) = store
@@ -564,6 +666,10 @@ pub fn spawn_zalo_ws_listener(
                             resync_seq = resync_seq.wrapping_add(1);
                             let g_id = format!("req_{resync_seq}");
                             resync_seq = resync_seq.wrapping_add(1);
+                            u_sent_with_cursor = u_last.is_some();
+                            g_sent_with_cursor = g_last.is_some();
+                            u_req_last_id = u_last.clone();
+                            g_req_last_id = g_last.clone();
                             let u_res = send_old_messages_request(
                                 &mut socket,
                                 510,
@@ -584,6 +690,13 @@ pub fn spawn_zalo_ws_listener(
                                 ws_log_error(&format!("requestOldMessages send failed: {e}"));
                                 break;
                             }
+                            ws_log_error(&format!(
+                                "ws backfill sent u_last={} u_pre={} g_last={} g_pre={} cap={active_old_msg_cap}",
+                                u_last.as_deref().unwrap_or("null"),
+                                u_pre.len(),
+                                g_last.as_deref().unwrap_or("null"),
+                                g_pre.len()
+                            ));
                             last_resync = Some(Instant::now());
                         }
                         if cipher_key.is_some() && last_ping.elapsed() >= ping_every {
@@ -614,25 +727,62 @@ pub fn spawn_zalo_ws_listener(
                                     &file_done_reg,
                                     &ws_hub,
                                     &mut pending_rpcs,
+                                    user_in_flight,
+                                    group_in_flight,
+                                    &mut drop_log,
                                 ) {
                                     FrameOutcome::OldMessagesPage {
                                         cmd,
                                         next_cursor,
                                         evicted,
+                                        total,
                                     } => {
                                         if evicted && !evict_notified {
                                             evict_notified = true;
                                             let _ = ui_tx.send(UiEvent::QueueEvicted);
                                             ctx.request_repaint();
                                         }
-                                        let (page_counter, in_flight) = if cmd == 511 {
-                                            (&mut group_pages, &mut group_in_flight)
+                                        let (
+                                            page_counter,
+                                            in_flight,
+                                            last_cursor,
+                                            cap_cont,
+                                            sent_with_cursor,
+                                            req_last_id,
+                                            null_fallback_done,
+                                        ) = if cmd == 511 {
+                                            (
+                                                &mut group_pages,
+                                                &mut group_in_flight,
+                                                &mut last_group_page_cursor,
+                                                &mut group_cap_cont,
+                                                &mut g_sent_with_cursor,
+                                                &mut g_req_last_id,
+                                                &mut g_null_fallback_done,
+                                            )
                                         } else {
-                                            (&mut user_pages, &mut user_in_flight)
+                                            (
+                                                &mut user_pages,
+                                                &mut user_in_flight,
+                                                &mut last_user_page_cursor,
+                                                &mut user_cap_cont,
+                                                &mut u_sent_with_cursor,
+                                                &mut u_req_last_id,
+                                                &mut u_null_fallback_done,
+                                            )
                                         };
                                         if let Some(cursor) = next_cursor {
-                                            if *page_counter < active_old_msg_cap {
+                                            if last_cursor.as_deref() == Some(cursor.as_str()) {
+                                                ws_log_error(&format!(
+                                                    "cmd={cmd} stalled cursor while more=1, stopping pagination"
+                                                ));
+                                                *in_flight = false;
+                                                *last_cursor = None;
+                                                *cap_cont = 0;
+                                            } else if *page_counter < active_old_msg_cap {
                                                 *page_counter += 1;
+                                                *last_cursor = Some(cursor.clone());
+                                                last_resync = Some(Instant::now());
                                                 let req_id = format!("req_{resync_seq}");
                                                 resync_seq = resync_seq.wrapping_add(1);
                                                 if let Err(e) = send_old_messages_request(
@@ -649,13 +799,57 @@ pub fn spawn_zalo_ws_listener(
                                                     break;
                                                 }
                                             } else {
-                                                ws_log_error(&format!(
-                                                    "cmd={cmd} reached page cap ({active_old_msg_cap}) while more=1"
-                                                ));
                                                 *in_flight = false;
+                                                *last_cursor = None;
+                                                if *cap_cont < MAX_CAP_CONTINUATIONS {
+                                                    *cap_cont += 1;
+                                                    backfill_deferred = true;
+                                                    ws_log_error(&format!(
+                                                        "cmd={cmd} reached page cap ({active_old_msg_cap}) while more=1, scheduling continuation {}/{MAX_CAP_CONTINUATIONS}",
+                                                        *cap_cont
+                                                    ));
+                                                } else {
+                                                    ws_log_error(&format!(
+                                                        "cmd={cmd} reached page cap ({active_old_msg_cap}) and max continuations while more=1"
+                                                    ));
+                                                }
+                                            }
+                                        } else if total == 0 && *sent_with_cursor && !*null_fallback_done {
+                                            // One-shot cold-start probe without lastId/preIds to recover
+                                            // queue messages if a persisted cursor previously jumped ahead.
+                                            *null_fallback_done = true;
+                                            *sent_with_cursor = false;
+                                            *page_counter = 1;
+                                            *last_cursor = None;
+                                            *in_flight = true;
+                                            last_resync = Some(Instant::now());
+                                            let req_id = format!("req_{resync_seq}");
+                                            resync_seq = resync_seq.wrapping_add(1);
+                                            ws_log_error(&format!(
+                                                "ws backfill fallback cmd={cmd} prev_last_id={} -> sending lastId=null preIds=[]",
+                                                req_last_id.as_deref().unwrap_or("none")
+                                            ));
+                                            *req_last_id = None;
+                                            if let Err(e) = send_old_messages_request(
+                                                &mut socket,
+                                                cmd,
+                                                true,
+                                                None,
+                                                &[],
+                                                &req_id,
+                                            ) {
+                                                ws_log_error(&format!(
+                                                    "fallback requestOldMessages(cmd={cmd}) failed: {e}"
+                                                ));
+                                                break;
                                             }
                                         } else {
                                             *in_flight = false;
+                                            *last_cursor = None;
+                                            *cap_cont = 0;
+                                        }
+                                        if !user_in_flight && !group_in_flight {
+                                            active_old_msg_cap = DEFAULT_OLD_MSG_PAGES;
                                         }
                                     }
                                     FrameOutcome::None => {}
@@ -742,13 +936,20 @@ pub fn spawn_zalo_ws_listener(
     })
 }
 
-fn set_read_timeout(stream: &mut tungstenite::stream::MaybeTlsStream<TcpStream>, dur: Option<Duration>) {
+/// Applies read and write socket timeouts on both plain TCP and Schannel TLS streams.
+fn set_stream_timeouts(
+    stream: &mut tungstenite::stream::MaybeTlsStream<TcpStream>,
+    read_dur: Option<Duration>,
+    write_dur: Option<Duration>,
+) {
     match stream {
         tungstenite::stream::MaybeTlsStream::Plain(tcp) => {
-            let _ = tcp.set_read_timeout(dur);
+            let _ = tcp.set_read_timeout(read_dur);
+            let _ = tcp.set_write_timeout(write_dur);
         }
         tungstenite::stream::MaybeTlsStream::NativeTls(tls) => {
-            let _ = tls.get_mut().set_read_timeout(dur);
+            let _ = tls.get_mut().set_read_timeout(read_dur);
+            let _ = tls.get_mut().set_write_timeout(write_dur);
         }
         _ => {}
     }
@@ -800,16 +1001,20 @@ enum FrameOutcome {
         cmd: u16,
         next_cursor: Option<String>,
         evicted: bool,
+        total: usize,
     },
 }
 
 /// Persists any valid `lastActionId` cursor from decoded `504`/`524`/`544`/`510`/`511`/`501`/`521`
-/// frames so subsequent restarts resume from the exact server action position without `cmd 590`.
-fn persist_frame_action_cursors(
+/// frames when allowed by caller guards (`allow_user`, `allow_group`), preventing live frames from
+/// jumping past an in-flight `cmd 510/511` backfill or advancing past failed DB writes.
+fn persist_frame_action_cursors_filtered(
     decoded: &Value,
     cmd: u16,
     account_id: &str,
     store: &Arc<Mutex<ChatStore>>,
+    allow_user: bool,
+    allow_group: bool,
 ) {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let primary_id = value_to_string(decoded.pointer("/data/lastActionId"))
@@ -817,22 +1022,26 @@ fn persist_frame_action_cursors(
     let other_id = value_to_string(decoded.pointer("/data/lastActionIdOther"));
     let mut updates: Vec<(&'static str, String)> = Vec::new();
     match cmd {
-        510 | 501 | 551 => {
+        510 | 501 | 551 if allow_user => {
             if let Some(id) = primary_id {
                 updates.push(("510_0", id));
             }
         }
-        511 | 521 => {
+        511 | 521 if allow_group => {
             if let Some(id) = primary_id {
                 updates.push(("511_0", id));
             }
         }
         504 | 524 | 544 => {
-            if let Some(id) = primary_id {
-                updates.push(("510_0", id));
+            if allow_user {
+                if let Some(id) = primary_id {
+                    updates.push(("510_0", id));
+                }
             }
-            if let Some(id) = other_id {
-                updates.push(("511_0", id));
+            if allow_group {
+                if let Some(id) = other_id {
+                    updates.push(("511_0", id));
+                }
             }
         }
         _ => {}
@@ -876,6 +1085,9 @@ fn handle_binary_frame(
     file_done_reg: &PendingFileDoneRegistry,
     ws_hub: &WsCommandHub,
     pending_rpcs: &mut VecDeque<PendingWsRequest>,
+    user_in_flight: bool,
+    group_in_flight: bool,
+    drop_log: &mut FrameDropLogState,
 ) -> FrameOutcome {
     if bytes.len() < 5 {
         return FrameOutcome::None;
@@ -884,17 +1096,23 @@ fn handle_binary_frame(
     let cmd = u16::from_le_bytes([bytes[1], bytes[2]]);
     let sub_cmd = bytes[3];
     let Ok(payload_str) = std::str::from_utf8(&bytes[4..]) else {
+        drop_log.log(&format!("dropped non-utf8 ws frame cmd={cmd} sub={sub_cmd} ver={version} len={}", bytes.len()));
         return FrameOutcome::None;
     };
     if payload_str.is_empty() {
         return FrameOutcome::None;
     }
     let Ok(parsed) = serde_json::from_str::<Value>(payload_str) else {
+        drop_log.log(&format!("dropped invalid-json ws frame cmd={cmd} sub={sub_cmd} ver={version} len={}", payload_str.len()));
         return FrameOutcome::None;
     };
 
     if pending_rpcs.iter().any(|p| p.cmd == cmd) {
         resolve_pending_ws_request(cmd, &parsed, cipher_key.as_deref(), pending_rpcs);
+    }
+
+    if version != 1 && !matches!(cmd, 590..=592) {
+        drop_log.log(&format!("unexpected ws frame version={version} cmd={cmd} sub={sub_cmd}"));
     }
 
     // Cipher key handshake frame
@@ -905,13 +1123,13 @@ fn handle_binary_frame(
         return FrameOutcome::None;
     }
 
-    // Sync / multi-event push frames (cmd=504 or cmd=524, sub_cmd=0) carry BOTH 1-on-1 `msgs` and `groupMsgs`.
-    if version == 1 && (cmd == 504 || cmd == 524) && sub_cmd == 0 {
+    // Sync / multi-event push frames (cmd=504 or cmd=524, sub_cmd=0/1) carry BOTH 1-on-1 `msgs` and `groupMsgs`.
+    if version == 1 && (cmd == 504 || cmd == 524) && (sub_cmd == 0 || sub_cmd == 1) {
         let enc_type = parsed.get("encrypt").and_then(|v| v.as_i64()).unwrap_or(-1);
         let decoded = match decode_ws_event_data(&parsed, cipher_key.as_deref()) {
             Ok(d) => d,
             Err(e) => {
-                ws_log_error(&format!("decode_ws_event_data failed cmd=504 enc={enc_type}: {e}"));
+                ws_log_error(&format!("decode_ws_event_data failed cmd={cmd} sub={sub_cmd} enc={enc_type}: {e}"));
                 return FrameOutcome::None;
             }
         };
@@ -930,12 +1148,13 @@ fn handle_binary_frame(
 
         let mut saved_count = 0usize;
         let mut skipped_count = 0usize;
+        let mut db_errs = 0usize;
         for (list_key, is_group) in [("msgs", false), ("groupMsgs", true)] {
             if let Some(arr) = decoded
                 .pointer(&format!("/data/{list_key}"))
                 .and_then(|v| v.as_array())
             {
-                let (saved, skipped) = process_ws_message_list(
+                let (saved, skipped, errs) = process_ws_message_list(
                     arr,
                     is_group,
                     allow_toast,
@@ -947,15 +1166,16 @@ fn handle_binary_frame(
                 );
                 saved_count += saved;
                 skipped_count += skipped;
+                db_errs += errs;
             }
         }
-        if total_in_frame > 0 || saved_count > 0 || skipped_count > 0 {
-            let more_val = decoded
-                .pointer("/data/more")
-                .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
-                .unwrap_or(-1);
+        let more_val = decoded
+            .pointer("/data/more")
+            .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
+            .unwrap_or(-1);
+        if total_in_frame > 0 || saved_count > 0 || skipped_count > 0 || db_errs > 0 {
             ws_log_error(&format!(
-                "sync cmd={cmd} msgs={u_len} groupMsgs={g_len} saved={saved_count} skipped={skipped_count} more={more_val}"
+                "sync cmd={cmd} sub={sub_cmd} msgs={u_len} groupMsgs={g_len} saved={saved_count} skipped={skipped_count} db_errs={db_errs} more={more_val}"
             ));
         }
         let receipt_changed = process_clear_unreads_and_receipts(
@@ -969,29 +1189,60 @@ fn handle_binary_frame(
             let _ = ui_tx.send(UiEvent::ContactsSynced);
             ctx.request_repaint();
         }
-        persist_frame_action_cursors(&decoded, cmd, &session.uid, store);
+        // Only advance cursors when DB writes succeeded and the frame does not signal more queued items.
+        if db_errs == 0 && more_val <= 0 {
+            persist_frame_action_cursors_filtered(
+                &decoded,
+                cmd,
+                &session.uid,
+                store,
+                !user_in_flight,
+                !group_in_flight,
+            );
+        }
         return FrameOutcome::None;
     }
 
     // Combined queue / status sync frame (cmd=544): carries clearUnreads, delivereds, seens, groupSeens, msgs, groupMsgs, pageMsgs.
     if version == 1 && cmd == 544 && (sub_cmd == 0 || sub_cmd == 1) {
+        let enc_type = parsed.get("encrypt").and_then(|v| v.as_i64()).unwrap_or(-1);
         let decoded = match decode_ws_event_data(&parsed, cipher_key.as_deref()) {
             Ok(d) => d,
             Err(e) => {
-                ws_log_error(&format!("decode_ws_event_data failed cmd=544: {e}"));
+                ws_log_error(&format!("decode_ws_event_data failed cmd=544 sub={sub_cmd} enc={enc_type}: {e}"));
                 return FrameOutcome::None;
             }
         };
+        let u_len = decoded
+            .pointer("/data/msgs")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let p_len = decoded
+            .pointer("/data/pageMsgs")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let g_len = decoded
+            .pointer("/data/groupMsgs")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let total_in_frame = u_len + p_len + g_len;
+        // Treat small 544 pushes as live; duplicate historical rows return Ok(false) so they never toast.
+        let allow_live = total_in_frame <= 3;
         let mut saved_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut db_errs = 0usize;
         for (list_key, is_group) in [("msgs", false), ("pageMsgs", false), ("groupMsgs", true)] {
             if let Some(arr) = decoded
                 .pointer(&format!("/data/{list_key}"))
                 .and_then(|v| v.as_array())
             {
-                let (saved, _) = process_ws_message_list(
+                let (saved, skipped, errs) = process_ws_message_list(
                     arr,
                     is_group,
-                    false,
+                    allow_live,
                     session,
                     store,
                     ui_tx,
@@ -999,7 +1250,18 @@ fn handle_binary_frame(
                     shared_notify,
                 );
                 saved_count += saved;
+                skipped_count += skipped;
+                db_errs += errs;
             }
+        }
+        let more_val = decoded
+            .pointer("/data/more")
+            .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
+            .unwrap_or(-1);
+        if total_in_frame > 0 || saved_count > 0 || skipped_count > 0 || db_errs > 0 {
+            ws_log_error(&format!(
+                "sync cmd=544 sub={sub_cmd} msgs={u_len} pageMsgs={p_len} groupMsgs={g_len} saved={saved_count} skipped={skipped_count} db_errs={db_errs} more={more_val}"
+            ));
         }
         let receipt_changed = process_clear_unreads_and_receipts(
             &decoded,
@@ -1012,7 +1274,16 @@ fn handle_binary_frame(
             let _ = ui_tx.send(UiEvent::ContactsSynced);
             ctx.request_repaint();
         }
-        persist_frame_action_cursors(&decoded, cmd, &session.uid, store);
+        if db_errs == 0 && more_val <= 0 {
+            persist_frame_action_cursors_filtered(
+                &decoded,
+                cmd,
+                &session.uid,
+                store,
+                !user_in_flight,
+                !group_in_flight,
+            );
+        }
         return FrameOutcome::None;
     }
 
@@ -1045,6 +1316,7 @@ fn handle_binary_frame(
                         cmd,
                         next_cursor: None,
                         evicted: false,
+                        total: 0,
                     }
                 } else {
                     FrameOutcome::None
@@ -1059,12 +1331,13 @@ fn handle_binary_frame(
                     cmd,
                     next_cursor: None,
                     evicted: has_queue_eviction(&decoded),
+                    total: 0,
                 }
             } else {
                 FrameOutcome::None
             };
         };
-        let (saved_count, none_count) = process_ws_message_list(
+        let (saved_count, none_count, db_errs) = process_ws_message_list(
             msgs,
             is_group,
             is_live_msg,
@@ -1074,23 +1347,53 @@ fn handle_binary_frame(
             ctx,
             shared_notify,
         );
-        persist_frame_action_cursors(&decoded, cmd, &session.uid, store);
-        if saved_count > 0 || none_count > 0 {
-            ws_log_error(&format!(
-                "sync cmd={cmd} sub={sub_cmd} total={} saved={saved_count} skipped={none_count}",
-                msgs.len()
-            ));
+        let has_more = is_old_msg
+            && decoded
+                .pointer("/data/more")
+                .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
+                .unwrap_or(0)
+                != 0;
+        let evicted = is_old_msg && has_queue_eviction(&decoded);
+        if db_errs == 0 {
+            // Never let live frames leapfrog an active `cmd 510/511` backfill cursor.
+            let allow_u = (is_old_msg && cmd == 510) || (is_live_msg && !user_in_flight);
+            let allow_g = (is_old_msg && cmd == 511) || (is_live_msg && !group_in_flight);
+            persist_frame_action_cursors_filtered(
+                &decoded,
+                cmd,
+                &session.uid,
+                store,
+                allow_u,
+                allow_g,
+            );
+        }
+        let resp_last_id = is_old_msg
+            .then(|| {
+                value_to_string(decoded.pointer("/data/lastActionId"))
+                    .or_else(|| value_to_string(decoded.pointer("/data/actionId")))
+            })
+            .flatten();
+        if is_old_msg || saved_count > 0 || none_count > 0 || db_errs > 0 {
+            if is_old_msg {
+                ws_log_error(&format!(
+                    "sync cmd={cmd} sub={sub_cmd} total={} saved={saved_count} skipped={none_count} db_errs={db_errs} more={} evict={} resp_last_id={}",
+                    msgs.len(),
+                    i32::from(has_more),
+                    i32::from(evicted),
+                    resp_last_id.as_deref().unwrap_or("none")
+                ));
+            } else {
+                ws_log_error(&format!(
+                    "sync cmd={cmd} sub={sub_cmd} total={} saved={saved_count} skipped={none_count} db_errs={db_errs}",
+                    msgs.len()
+                ));
+            }
         }
         if is_old_msg && saved_count > 0 {
             let _ = ui_tx.send(UiEvent::ContactsSynced);
             ctx.request_repaint();
         }
         if is_old_msg {
-            let has_more = decoded
-                .pointer("/data/more")
-                .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
-                .unwrap_or(0)
-                != 0;
             let next_cursor = if has_more {
                 value_to_string(decoded.pointer("/data/lastActionId"))
                     .filter(|s| !s.is_empty() && s != "0")
@@ -1100,7 +1403,8 @@ fn handle_binary_frame(
             return FrameOutcome::OldMessagesPage {
                 cmd,
                 next_cursor,
-                evicted: has_queue_eviction(&decoded),
+                evicted,
+                total: msgs.len(),
             };
         }
         return FrameOutcome::None;
@@ -1427,13 +1731,17 @@ fn handle_binary_frame(
         return FrameOutcome::None;
     }
 
-    // Log unknown message-range commands so protocol changes are immediately visible in error.log.
-    if (500..=599).contains(&cmd)
-        && !matches!(
-            cmd,
-            501 | 551 | 521 | 504 | 524 | 510 | 511 | 502 | 522 | 544 | 590 | 591 | 592
-        )
-    {
+    // Log unhandled message-range `(cmd, sub_cmd)` pairs so protocol/sub-command changes are visible.
+    let is_handled_5xx = matches!(
+        (cmd, sub_cmd),
+        (501 | 551 | 521, 0)
+            | (504 | 524, 0 | 1)
+            | (510 | 511, 1)
+            | (502 | 522, 0)
+            | (544, 0 | 1)
+            | (590..=592, _)
+    );
+    if (500..=599).contains(&cmd) && !is_handled_5xx {
         let keys: Vec<String> = decode_ws_event_data(&parsed, cipher_key.as_deref())
             .ok()
             .and_then(|d| d.get("data").and_then(|v| v.as_object()).map(|o| o.keys().cloned().collect()))
@@ -1510,7 +1818,7 @@ fn resolve_pending_ws_request(
 }
 
 /// Normalizes, deduplicates into SQLite, and emits UI updates for a slice of raw WS message objects.
-/// Returns `(saved_count, skipped_count)`.
+/// Returns `(saved_count, skipped_count, db_err_count)`.
 #[allow(clippy::too_many_arguments)]
 fn process_ws_message_list(
     msgs: &[Value],
@@ -1521,9 +1829,10 @@ fn process_ws_message_list(
     ui_tx: &Sender<UiEvent>,
     ctx: &egui::Context,
     shared_notify: &Arc<Mutex<SharedNotifyState>>,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let mut saved_count = 0usize;
     let mut skipped_count = 0usize;
+    let mut db_err_count = 0usize;
     let mut backfill_batch: Vec<IncomingMessage> = Vec::new();
     let mut backfill_touches: Vec<(i32, String, i64)> = Vec::new();
     let mut any_ui_event = false;
@@ -1595,7 +1904,10 @@ fn process_ws_message_list(
                     any_ui_event = true;
                 }
                 Ok(false) => {}
-                Err(e) => ws_log_error(&format!("save_message failed: {e}")),
+                Err(e) => {
+                    db_err_count += 1;
+                    ws_log_error(&format!("save_message failed: {e}"));
+                }
             }
         } else {
             skipped_count += 1;
@@ -1620,13 +1932,16 @@ fn process_ws_message_list(
                     any_ui_event = true;
                 }
             }
-            Err(e) => ws_log_error(&format!("save_synced_batch failed: {e}")),
+            Err(e) => {
+                db_err_count += 1;
+                ws_log_error(&format!("save_synced_batch failed: {e}"));
+            }
         }
     }
     if any_ui_event {
         ctx.request_repaint();
     }
-    (saved_count, skipped_count)
+    (saved_count, skipped_count, db_err_count)
 }
 
 fn is_self_id(id: &str, own_uid: &str, self_aliases: &[String]) -> bool {

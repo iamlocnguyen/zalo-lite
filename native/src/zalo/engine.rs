@@ -60,6 +60,8 @@ pub struct ZaloEngine {
     runtime_started_uid: Mutex<Option<String>>,
     sync_in_flight: Arc<AtomicBool>,
     sync_cancel: Arc<AtomicBool>,
+    silent_catchup_in_flight: Arc<AtomicBool>,
+    last_silent_catchup: Mutex<Option<Instant>>,
     sync_contacts_lock: Mutex<()>,
     group_history_exhausted: RwLock<HashSet<String>>,
     renewed_media_attempted: RwLock<HashSet<String>>,
@@ -100,6 +102,8 @@ impl ZaloEngine {
             runtime_started_uid: Mutex::new(None),
             sync_in_flight: Arc::new(AtomicBool::new(false)),
             sync_cancel: Arc::new(AtomicBool::new(false)),
+            silent_catchup_in_flight: Arc::new(AtomicBool::new(false)),
+            last_silent_catchup: Mutex::new(None),
             sync_contacts_lock: Mutex::new(()),
             group_history_exhausted: RwLock::new(HashSet::new()),
             renewed_media_attempted: RwLock::new(HashSet::new()),
@@ -169,7 +173,7 @@ impl ZaloEngine {
         }
     }
 
-    fn start_ws(&self, session: ZaloSession) {
+    fn start_ws(self: &Arc<Self>, session: ZaloSession) {
         self.stop_ws_and_wait();
         self.sync_cancel.store(false, Ordering::Release);
         self.ws_force_resync.store(false, Ordering::Release);
@@ -179,6 +183,17 @@ impl ZaloEngine {
         }
         let bridge_opt = self.ui_bridge.lock().ok().and_then(|g| g.clone());
         if let Some((tx, ctx, shared_notify)) = bridge_opt {
+            let weak_eng = Arc::downgrade(self);
+            let sess_cb = session.clone();
+            let on_reconnect_catchup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let Some(eng) = weak_eng.upgrade() else {
+                    return;
+                };
+                let sess_run = sess_cb.clone();
+                thread::spawn(move || {
+                    eng.run_silent_catchup_if_due(&sess_run, false);
+                });
+            });
             let handle = spawn_zalo_ws_listener(
                 session,
                 Arc::clone(&self.account),
@@ -192,6 +207,7 @@ impl ZaloEngine {
                 stop_flag,
                 Arc::clone(&self.ws_startup_backfill),
                 Arc::clone(&self.ws_force_resync),
+                on_reconnect_catchup,
             );
             if let Ok(mut g) = self.ws_thread.lock() {
                 *g = Some(handle);
@@ -290,13 +306,14 @@ impl ZaloEngine {
                     }
                     let sess_bg = sess.clone();
                     self.start_ws(sess);
-                    self.emit_state("online", "Đã kết nối Zalo (100% Rust)", None);
+                    // Keep status as reconnecting until ws.rs receives cipher_key and emits "online".
+                    self.emit_state("reconnecting", "Đang kết nối realtime Zalo...", None);
                     let eng = Arc::clone(self);
                     thread::spawn(move || {
                         let _ = eng.sync_contacts();
                         if run_silent_catchup {
-                            // Catch up group messages silently via server Group Cloud API (no cmd 590 phone prompt).
-                            eng.catchup_groups_recent_silent(&sess_bg);
+                            // Catch up messages silently via server HTTP APIs (no cmd 590 phone prompt).
+                            eng.run_silent_catchup_if_due(&sess_bg, true);
                         }
                         if run_resume_delta {
                             eng.sync_delta_background();
@@ -399,7 +416,11 @@ impl ZaloEngine {
                     }
                     eng.ws_startup_backfill.store(true, Ordering::Release);
                     eng.start_ws(sess);
-                    eng.emit_state("online", "Đăng nhập thành công (100% Rust)", None);
+                    eng.emit_state(
+                        "reconnecting",
+                        "Đăng nhập thành công, đang kết nối realtime...",
+                        None,
+                    );
                     let _ = eng.sync_contacts();
                     eng.emit_event(UiEvent::ContactsSynced);
                     eng.sync_delta_background();
@@ -638,7 +659,7 @@ impl ZaloEngine {
             confirm_timeout,
             |ev| {
                 let msg_opt = match ev {
-                    SyncProgressEvent::WaitingPhoneConfirm => Some(
+                    SyncProgressEvent::WaitingPhoneConfirm if !quiet => Some(
                         "Hãy mở Zalo trên điện thoại và bấm Xác nhận đồng bộ...".to_string(),
                     ),
                     SyncProgressEvent::LoadingCrypto if !quiet => {
@@ -2538,9 +2559,33 @@ impl ZaloEngine {
         }
     }
 
+    /// Runs silent HTTP catch-up if not already running and (unless `bypass_throttle` is `true`)
+    /// at least 60 seconds elapsed since the previous run. Never triggers `cmd 590`.
+    fn run_silent_catchup_if_due(&self, sess: &ZaloSession, bypass_throttle: bool) {
+        if !bypass_throttle {
+            if let Ok(guard) = self.last_silent_catchup.lock() {
+                if guard.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+                    return;
+                }
+            }
+        }
+        if self
+            .silent_catchup_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = SyncFlightGuard(&self.silent_catchup_in_flight);
+        if let Ok(mut guard) = self.last_silent_catchup.lock() {
+            *guard = Some(Instant::now());
+        }
+        self.catchup_groups_recent_silent(sess);
+    }
+
     /// Silently pulls server-cached last messages (`/api/preloadconvers/get-last-msgs`) across
-    /// all conversations and `/api/cm/getrecentv2` for up to 25 active/recent groups on cold start
-    /// without waking the user's phone (`0` `cmd 590` requests).
+    /// all conversations and `/api/cm/getrecentv2` (+ `/api/cm/getoldv2` up to 5 pages while new
+    /// rows are found) across every non-archived group without waking the user's phone (`0` `cmd 590`).
     fn catchup_groups_recent_silent(&self, sess: &ZaloSession) {
         let convs: Vec<Conversation> = self
             .store
@@ -2592,22 +2637,58 @@ impl ZaloEngine {
         let group_ids: Vec<String> = convs
             .into_iter()
             .filter(|c| c.thread_type == 1 && !c.archived)
-            .take(25)
             .map(|c| c.thread_id)
             .collect();
+        let mut groups_scanned = 0usize;
+        let mut groups_with_new = 0usize;
+        let mut group_saved_total = 0usize;
+        let mut groups_err = 0usize;
+        let mut first_err: Option<String> = None;
         for gid in group_ids {
             if self.sync_cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let _ = account::fetch_group_history_pages(&self.http, sess, &gid, 1, |page| {
+            groups_scanned += 1;
+            let mut this_group_saved = 0usize;
+            let res = account::fetch_group_history_pages(&self.http, sess, &gid, 5, |page| {
+                if self.sync_cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
                 let max_ts = page.iter().map(|m| m.ts).max().unwrap_or(0);
                 let touches = [(1, gid.clone(), max_ts)];
-                if let Ok(mut db) = self.store.lock() {
-                    let _ = db.save_synced_batch(&sess.uid, &touches, &page);
-                }
-                false
+                let saved_now = self
+                    .store
+                    .lock()
+                    .ok()
+                    .and_then(|mut db| db.save_synced_batch(&sess.uid, &touches, page).ok())
+                    .unwrap_or(0);
+                this_group_saved += saved_now;
+                // Stop paginating this group once a page contains zero new messages.
+                saved_now > 0
             });
+            if let Err(err) = res {
+                groups_err += 1;
+                if first_err.is_none() {
+                    first_err = Some(format!("gid={gid}: {err}"));
+                }
+            }
+            if this_group_saved > 0 {
+                groups_with_new += 1;
+                group_saved_total += this_group_saved;
+            }
             thread::sleep(Duration::from_millis(80));
+        }
+        if group_saved_total > 0 {
+            self.emit_event(UiEvent::ContactsSynced);
+        }
+        if let Some(sample) = first_err {
+            sync::session::ws_log_sync_err(&format!(
+                "[catchup] groups scanned={groups_scanned} with_new={groups_with_new} saved={group_saved_total} errs={groups_err} first_err={sample}"
+            ));
+        } else {
+            sync::session::ws_log_sync_err(&format!(
+                "[catchup] groups scanned={groups_scanned} with_new={groups_with_new} saved={group_saved_total} errs=0"
+            ));
         }
     }
 
